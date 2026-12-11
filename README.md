@@ -5,3 +5,46 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 ## 文档
 
 - 设计文档（v0.2）：[DESIGN.md](./DESIGN.md)
+
+## 本地运行
+
+需要 Node.js 22.13.0 或更高版本，以及 pnpm 12.4.2。在仓库根目录运行以下命令。
+
+```sh
+pnpm install
+pnpm dev:server
+```
+
+服务默认监听 `http://127.0.0.1:8090`。用 `curl http://127.0.0.1:8090/healthz` 检查服务。
+
+```sh
+pnpm typecheck
+pnpm build
+pnpm test
+pnpm start:server
+```
+
+## 配置
+
+| 环境变量 | 默认值及用途 |
+| --- | --- |
+| `HOST`, `PORT` | `127.0.0.1`, `8090`。办公室试用时，可将 `HOST` 设为可达的局域网地址。 |
+| `SQLITE_PATH`, `STORAGE_ROOT` | `data/relay.sqlite`, `data/files`。备份时保留 SQLite 数据与附件目录。 |
+| `MAX_FILE_BYTES` | `104857600`（100 MiB）。限制单件附件的字节数。 |
+| `WEB_DIST_DIR` | 可选。指定已构建 SPA 的目录。 |
+| `AUTH_MODE` | `local`。`oidc` 在适配器接入之前会拒绝启动。 |
+| `LOCAL_USERS` | `leader_a:领导A,member_b:成员B,member_c:成员C`。仅在用户表为空时播种。 |
+| `LOCAL_ALLOW_SELF_REGISTER` | `true`。设为 `false` 后仅能登录已存在的账号。 |
+| `LOCAL_TEAM_PASSCODE` | 可选。设置后，本地登录要求团队口令。口令授权所有已知本地账号，仅适用于受信任的试用团队。 |
+| `COOKIE_SECURE` | `false`。通过 HTTPS 访问时可设为 `true`。 |
+| `DEV_AUTH_BYPASS` | `false`。仅在非生产环境启用 `X-Dev-User`，生产环境启用时会拒绝启动。 |
+
+## 客户端接入
+
+- 用 `POST /auth/local/login` 提交 JSON `{ username, displayName?, passcode? }`。浏览器使用返回的 `agent_relay_session` Cookie。`POST /auth/logout` 撤销会话。
+- 用 `POST /api/v1/me/tokens` 提交 `{ name, expiresAt? }` 签发插件令牌。保存首次响应中的 `plaintext`，后续使用 `Authorization: Bearer <token>`。用 `DELETE /api/v1/me/tokens/:tokenId` 撤销令牌。
+- 创建议题、追加节点和上传附件时必须发送 `Idempotency-Key`。其他 POST 可选择发送。同一键跨请求全局唯一，已成功请求用同一键重试会重播原响应，另一个请求用同一键会返回 `409`。令牌创建重播只返回元数据。本地登录重播沿用原会话，缺少有效的原 Cookie 时会轮换会话凭据。
+- 议题详情返回 `{ thread, nodes, files }`。`thread` 内含 `members` 和 `liveState`。追加节点使用 `{ kind, bodyText?, packet?, replyToSeq?, mentions?, fileIds? }`。`handoff` 要求 `packet`，`note` 要求 `bodyText`。读取节点可用 `?sinceSeq=N&kind=handoff` 拉取正式接力增量。
+- 上传附件发送原始字节、`Content-Type: application/octet-stream` 和 URL 编码后的 `X-Filename`，可提供 `X-Mime-Type`。上传返回 `{ file }`，再将 `file.id` 放入节点的 `fileIds`。下载路径为 `/api/v1/files/:fileId/download`。
+- `POST /api/v1/threads/:id/read` 接受 `{ lastReadSeq }`。`GET /api/v1/sync/summary?threadIds=...` 返回收到请求用户的全局未读总数，`threadIds` 仅筛选响应中的各议题摘要。
+- 共享包导出 REST 请求与响应的 Zod schema。调用 `renderRelayContextEnvelope` 或 `renderHandoffMarkdown` 时，传入 `thread`、`nodes`、`mode` 及 `fromSeq` / `toSeq`，并可用 `localFilePaths` 提供已下载附件的本地路径。

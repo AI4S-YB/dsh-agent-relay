@@ -1,0 +1,19 @@
+{
+  "name": "@local/agent-relay-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "@local/agent-relay-shared": "workspace:*",
+    "better-sqlite3": "^12.6.0",
+    "hono": "^4.11.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13"
+  }
+}

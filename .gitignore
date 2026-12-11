@@ -1,6 +1,8 @@
 # Node / pnpm
 node_modules/
 dist/
+.local/
+data/
 .turbo/
 .vite/
 

@@ -1,0 +1,43 @@
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
+import type { RelayDatabase } from './database.js'
+import { conflict, hashRequest } from './http.js'
+
+interface StoredResult {
+  scope: string
+  actorId: string
+  requestHash: string
+  httpStatus: ContentfulStatusCode
+  responseJson: string
+}
+
+export function idempotent<T, S extends ContentfulStatusCode>(
+  db: RelayDatabase, key: string | undefined, scope: string, actorId: string, request: unknown,
+  status: S, action: () => T, forReplay: (body: T) => T = body => body,
+): { body: T; status: S; replayed: boolean } {
+  return db.transaction(() => {
+    const requestHash = key === undefined ? '' : hashRequest(request)
+    if (key !== undefined) {
+      const stored = db.prepare<[string], StoredResult>(`
+        SELECT scope, actor_id AS actorId, request_hash AS requestHash,
+          http_status AS httpStatus, response_json AS responseJson
+        FROM idempotency_keys WHERE key = ?
+      `).get(key)
+      if (stored) {
+        if (stored.scope !== scope || stored.actorId !== actorId || stored.requestHash !== requestHash) {
+          throw conflict('Idempotency-Key already used with a different request')
+        }
+        return { body: JSON.parse(stored.responseJson) as T, status: stored.httpStatus as S, replayed: true }
+      }
+    }
+    const body = action()
+    if (key !== undefined) {
+      const at = new Date().toISOString()
+      db.prepare(`
+        INSERT INTO idempotency_keys
+          (key, scope, actor_id, request_hash, status, http_status, response_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'complete', ?, ?, ?, ?)
+      `).run(key, scope, actorId, requestHash, status, JSON.stringify(forReplay(body)), at, at)
+    }
+    return { body, status, replayed: false }
+  }).immediate()
+}

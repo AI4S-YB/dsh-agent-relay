@@ -1,0 +1,171 @@
+import { z } from 'zod'
+
+const text = z.string().trim().min(1)
+const verbatim = z.string().refine(value => value.trim().length > 0, 'Must contain text')
+const id = z.string().min(1)
+const seq = z.number().int().positive()
+const cursor = z.number().int().nonnegative()
+const timestamp = z.iso.datetime()
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
+export const usernameSchema = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/)
+export const threadStatusSchema = z.enum(['open', 'resolved', 'archived'])
+export const nodeKindSchema = z.enum(['handoff', 'note'])
+
+const ruledOutItem = z.strictObject({ option: text, rejectedBecause: text })
+export const handoffPacketV1Schema = z.strictObject({
+  schemaVersion: z.literal(1),
+  conclusion: text,
+  ask: z.array(z.strictObject({ toUserIds: z.array(id).optional(), text })).optional(),
+  locked: z.array(text).optional(),
+  openAssumptions: z.array(text).optional(),
+  ruledOut: z.array(ruledOutItem).optional(),
+  supersedes: z.array(z.strictObject({ targetSeq: seq, whatChanged: text })).optional(),
+  excerpts: z.array(z.strictObject({
+    speaker: z.enum(['human', 'agent', 'external']),
+    sourceTurnSeq: cursor.optional(),
+    label: text,
+    content: verbatim,
+    redacted: z.boolean().optional(),
+  })).optional(),
+})
+
+export const fileReferenceSchema = z.strictObject({
+  fileId: id, filename: text, nodeSeq: seq, sha256, sizeBytes: cursor,
+})
+const sourcedText = z.strictObject({ text, sourceSeq: seq })
+export const threadLiveStateSchema = z.strictObject({
+  latestHandoffSeq: cursor,
+  latestConclusion: text.nullable(),
+  activeLocked: z.array(sourcedText.extend({ supersededBySeq: seq.optional() })),
+  activeOpenAssumptions: z.array(sourcedText),
+  ruledOut: z.array(ruledOutItem.extend({ sourceSeq: seq, supersededBySeq: seq.optional() })),
+  latestFiles: z.array(fileReferenceSchema),
+})
+
+export const userSchema = z.strictObject({
+  id, username: usernameSchema, displayName: text, email: z.email().nullable(), createdAt: timestamp,
+})
+export const userResponseSchema = z.strictObject({ user: userSchema })
+export const usersResponseSchema = z.strictObject({ users: z.array(userSchema) })
+export const authModeSchema = z.strictObject({
+  authMode: z.enum(['local', 'oidc']), allowSelfRegister: z.boolean(),
+  passcodeRequired: z.boolean(), devHeaderEnabled: z.boolean(),
+})
+export const localLoginSchema = z.strictObject({ username: usernameSchema, displayName: text.optional(), passcode: z.string().optional() })
+export const okResponseSchema = z.strictObject({ ok: z.literal(true) })
+export const apiTokenSchema = z.strictObject({
+  id, name: text, lastUsedAt: timestamp.nullable(), expiresAt: timestamp.nullable(),
+  revokedAt: timestamp.nullable(), createdAt: timestamp,
+})
+export const createTokenSchema = z.strictObject({ name: text, expiresAt: timestamp.optional() })
+export const revokeTokenSchema = z.strictObject({ tokenId: id })
+export const tokenResponseSchema = z.strictObject({ token: apiTokenSchema, plaintext: z.string().optional() })
+export const tokensResponseSchema = z.strictObject({ tokens: z.array(apiTokenSchema) })
+
+export const threadMemberSchema = z.strictObject({
+  threadId: id, userId: id, role: z.enum(['owner', 'member']), lastReadSeq: cursor,
+  joinedAt: timestamp, user: userSchema,
+})
+export const nodeFileSchema = z.strictObject({
+  id, threadId: id, nodeId: id.nullable(), filename: text, mimeType: z.string().nullable(),
+  sha256, sizeBytes: cursor, uploadedBy: id, createdAt: timestamp,
+})
+export const fileResponseSchema = z.strictObject({ file: nodeFileSchema })
+export const uploadFileHeadersSchema = z.strictObject({ filename: text, mimeType: z.string().optional() })
+
+const newNodeFields = {
+  replyToSeq: seq.optional(), mentions: z.array(id).optional(), fileIds: z.array(id).optional(),
+}
+export const appendNodeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...newNodeFields, kind: z.literal('handoff'), bodyText: z.string().optional(), packet: handoffPacketV1Schema }),
+  z.strictObject({ ...newNodeFields, kind: z.literal('note'), bodyText: verbatim }),
+])
+const nodeFields = {
+  id, threadId: id, seq, authorId: id, author: userSchema, replyToSeq: seq.nullable(),
+  mentions: z.array(id), createdAt: timestamp, files: z.array(nodeFileSchema),
+}
+export const threadNodeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...nodeFields, kind: z.literal('handoff'), bodyText: z.string(), packet: handoffPacketV1Schema }),
+  z.strictObject({ ...nodeFields, kind: z.literal('note'), bodyText: verbatim, packet: z.null() }),
+])
+export const nodeResponseSchema = z.strictObject({ node: threadNodeSchema })
+export const nodesResponseSchema = z.strictObject({ nodes: z.array(threadNodeSchema) })
+
+export const nodeSummarySchema = z.strictObject({
+  seq, kind: nodeKindSchema, authorId: id, authorDisplayName: text, preview: z.string(), createdAt: timestamp,
+})
+const unreadFields = {
+  latestSeq: cursor, lastReadSeq: cursor, unreadCount: cursor, hasUnreadMention: z.boolean(),
+}
+export const threadSchema = z.strictObject({
+  id, title: text, createdBy: id, status: threadStatusSchema, ...unreadFields,
+  latestNodeSummary: nodeSummarySchema.nullable(), members: z.array(threadMemberSchema),
+  liveState: threadLiveStateSchema, createdAt: timestamp, updatedAt: timestamp,
+})
+export const threadResponseSchema = z.strictObject({ thread: threadSchema })
+export const threadsResponseSchema = z.strictObject({ threads: z.array(threadSchema) })
+export const threadDetailResponseSchema = threadResponseSchema.extend({
+  nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
+})
+export const createThreadSchema = z.strictObject({ title: text, memberIds: z.array(id).optional(), initialNode: appendNodeSchema.optional() })
+export const updateThreadSchema = z.strictObject({ title: text.optional(), status: threadStatusSchema.optional() })
+  .refine(input => input.title !== undefined || input.status !== undefined, 'Provide title or status')
+export const addMembersSchema = z.strictObject({ memberIds: z.array(id).min(1) })
+export const membersResponseSchema = z.strictObject({ members: z.array(threadMemberSchema) })
+export const markReadSchema = z.strictObject({ lastReadSeq: cursor })
+export const markReadResponseSchema = markReadSchema
+const querySeq = z.string().regex(/^\d+$/).transform(Number).pipe(cursor)
+export const listNodesQuerySchema = z.strictObject({ sinceSeq: querySeq.optional(), kind: nodeKindSchema.optional() })
+export const listThreadsQuerySchema = z.strictObject({ status: threadStatusSchema.optional() })
+export const syncSummaryQuerySchema = z.strictObject({ threadIds: z.string().optional() })
+export const syncThreadSchema = z.strictObject({
+  threadId: id, title: text, status: threadStatusSchema, ...unreadFields, latestNode: nodeSummarySchema.nullable(),
+})
+export const syncSummarySchema = z.strictObject({
+  totalUnreadThreads: cursor, totalUnreadNodes: cursor, threads: z.array(syncThreadSchema),
+})
+export const errorResponseSchema = z.strictObject({
+  error: z.strictObject({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
+})
+
+export type HandoffPacketV1 = z.infer<typeof handoffPacketV1Schema>
+export type ThreadLiveState = z.infer<typeof threadLiveStateSchema>
+export type FileReference = z.infer<typeof fileReferenceSchema>
+export type User = z.infer<typeof userSchema>
+export type AuthMode = z.infer<typeof authModeSchema>
+export type LocalLoginRequest = z.infer<typeof localLoginSchema>
+export type ApiToken = z.infer<typeof apiTokenSchema>
+export type CreateTokenRequest = z.infer<typeof createTokenSchema>
+export type RevokeTokenRequest = z.infer<typeof revokeTokenSchema>
+export type TokenResponse = z.infer<typeof tokenResponseSchema>
+export type ThreadStatus = z.infer<typeof threadStatusSchema>
+export type NodeKind = z.infer<typeof nodeKindSchema>
+export type ThreadMember = z.infer<typeof threadMemberSchema>
+export type NodeFile = z.infer<typeof nodeFileSchema>
+export type AppendNodeRequest = z.infer<typeof appendNodeSchema>
+export type ThreadNode = z.infer<typeof threadNodeSchema>
+export type NodeSummary = z.infer<typeof nodeSummarySchema>
+export type Thread = z.infer<typeof threadSchema>
+export type ThreadDetailResponse = z.infer<typeof threadDetailResponseSchema>
+export type CreateThreadRequest = z.infer<typeof createThreadSchema>
+export type UpdateThreadRequest = z.infer<typeof updateThreadSchema>
+export type AddMembersRequest = z.infer<typeof addMembersSchema>
+export type MarkReadRequest = z.infer<typeof markReadSchema>
+export type SyncThread = z.infer<typeof syncThreadSchema>
+export type SyncSummary = z.infer<typeof syncSummarySchema>
+export type ErrorResponse = z.infer<typeof errorResponseSchema>
+export type UserResponse = z.infer<typeof userResponseSchema>
+export type UsersResponse = z.infer<typeof usersResponseSchema>
+export type OkResponse = z.infer<typeof okResponseSchema>
+export type TokensResponse = z.infer<typeof tokensResponseSchema>
+export type FileResponse = z.infer<typeof fileResponseSchema>
+export type UploadFileHeaders = z.infer<typeof uploadFileHeadersSchema>
+export type NodeResponse = z.infer<typeof nodeResponseSchema>
+export type NodesResponse = z.infer<typeof nodesResponseSchema>
+export type ThreadResponse = z.infer<typeof threadResponseSchema>
+export type ThreadsResponse = z.infer<typeof threadsResponseSchema>
+export type MembersResponse = z.infer<typeof membersResponseSchema>
+export type MarkReadResponse = z.infer<typeof markReadResponseSchema>
+export type ListNodesQuery = z.input<typeof listNodesQuerySchema>
+export type ListThreadsQuery = z.input<typeof listThreadsQuerySchema>
+export type SyncSummaryQuery = z.input<typeof syncSummaryQuerySchema>

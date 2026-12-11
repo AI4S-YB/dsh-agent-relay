@@ -1,0 +1,22 @@
+{
+  "name": "agent-relay",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.4.2",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.check.json",
+    "build": "pnpm -r build",
+    "test": "pnpm build && node --import tsx --test packages/shared/test/*.test.ts packages/server/test/*.test.ts",
+    "dev:server": "pnpm --filter @local/agent-relay-shared build && node --watch --import tsx packages/server/src/main.ts",
+    "start:server": "node packages/server/dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}
