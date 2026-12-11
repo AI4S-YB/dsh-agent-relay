@@ -1,0 +1,19 @@
+# Node / pnpm
+node_modules/
+dist/
+.turbo/
+.vite/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# SQLite
+*.sqlite*
+
+# macOS
+.DS_Store
+
+# Packages
+*.tgz
