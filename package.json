@@ -8,9 +8,9 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.check.json && pnpm --filter @local/agent-relay-web typecheck",
+    "typecheck": "tsc -p tsconfig.check.json && pnpm --filter @local/agent-relay-web typecheck && pnpm --filter @local/dsh-agent-relay typecheck",
     "build": "pnpm -r build",
-    "test": "pnpm build && node --import tsx --test packages/shared/test/*.test.ts packages/server/test/*.test.ts && pnpm --filter @local/agent-relay-web test",
+    "test": "pnpm build && node --import tsx --test packages/shared/test/*.test.ts packages/server/test/*.test.ts && pnpm --filter @local/agent-relay-web test && pnpm --filter @local/dsh-agent-relay test",
     "dev:web": "pnpm --filter @local/agent-relay-web dev",
     "dev:server": "pnpm --filter @local/agent-relay-shared build && node --watch --import tsx packages/server/src/main.ts",
     "start:server": "node packages/server/dist/main.js"

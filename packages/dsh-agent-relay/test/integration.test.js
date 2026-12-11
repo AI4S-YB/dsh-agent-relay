@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { stat, readFile, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+import { createApp } from '../../server/dist/app.js'
+import { readConfig } from '../../server/dist/config.js'
+import { renderRelayContextEnvelope, threadDetailResponseSchema } from '../../shared/dist/index.js'
+import { createRuntime } from '../src/host/runtime.js'
+import { rpc } from '../src/host/contracts.js'
+import { withScratch } from '../scripts/check.mjs'
+
+const require = createRequire(new URL('../../server/package.json', import.meta.url))
+const { serve } = await import(pathToFileURL(require.resolve('@hono/node-server')))
+const signal = () => AbortSignal.timeout(15_000)
+const close = server => new Promise(resolve => server.close(resolve))
+
+async function seed(origin, username) {
+  const login = await fetch(origin + '/auth/local/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username }) })
+  const response = await fetch(origin + '/api/v1/me/tokens', { method: 'POST',
+    headers: { Cookie: login.headers.get('set-cookie').split(';')[0], 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'test relay' }) })
+  assert.equal(response.status, 201)
+  return { user: (await login.json()).user, token: (await response.json()).plaintext }
+}
+
+test('real Relay REST integration covers confirmations, file verification, full/delta sync, prompt target and origin safety',
+  () => withScratch('relay-integration-', async dir => {
+    const config = readConfig({ SQLITE_PATH: ':memory:', LOCAL_USERS: 'a:Test A,b:Test B', STORAGE_ROOT: join(dir, 'storage') })
+    const application = createApp(config)
+    const relay = serve({ fetch: application.app.fetch, hostname: '127.0.0.1', port: 0 })
+    const received = []
+    const candidate = createServer((request, response) => {
+      received.push({ path: request.url, bearer: request.headers.authorization !== undefined })
+      response.setHeader('Content-Type', 'application/json')
+      response.end('{"ok":true}')
+    })
+    candidate.listen(0, '127.0.0.1')
+    try {
+      for (const server of [relay, candidate]) if (!server.listening) await once(server, 'listening')
+      const origin = 'http://127.0.0.1:' + relay.address().port
+      const userA = await seed(origin, 'a')
+      const userB = await seed(origin, 'b')
+      const agents = new Map(['source', 'target'].map(id => [id, { id, session: { id } }]))
+      const prompts = []
+      let token
+      let corrupt = false
+      const creds = { resolve: async () => token && { value: token }, describe: async () => ({ configured: !!token, writable: true }),
+        set: async (_ref, value) => { token = value } }
+      let raw = { serverUrl: origin, filesRoot: join(dir, 'inbox'), pollIntervalSeconds: 5 }
+      const editor = { edit: async (_entry, change) => { raw = change(raw) } }
+      const runtime = createRuntime({ agents, fiber: { entry: {} }, get: name => ({ credentials: creds, configEditor: editor,
+        workingDirectory: { get: () => dir } })[name], sessionController: {
+        resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async value => { prompts.push(value); return { accepted: true } },
+        events: async () => ({ records: [] }),
+      } }, raw, 'AGENT_RELAY_TOKEN', (path, options) => corrupt && path.endsWith('/download') ? new Response('YYYY') : fetch(path, options))
+      async function call(method, request) {
+        const parsed = rpc[method].request.parse(request)
+        const agent = request.sessionId ? await runtime.resolveAgent(request.sessionId, signal()) : undefined
+        const methods = agent ? runtime.session : runtime.settings
+        const result = await methods[method](parsed, signal(), agent)
+        return rpc[method].result.parse(runtime.ok(result))
+      }
+      const before = await call('getConfig', {})
+      assert.equal(before.credential.bound, false)
+      await assert.rejects(call('saveConfig', { config: before.config, expectedFingerprint: 'a'.repeat(64) }), { code: 'configuration_conflict' })
+      assert.equal((await call('saveConfig', { config: before.config, expectedFingerprint: before.fingerprint })).reloadRequired, false)
+      await assert.rejects(call('saveCredential', { token: 'wrong-token' }), { code: 'authorization_required' })
+      assert.equal(token, undefined)
+      assert.equal((await call('saveCredential', { token: userA.token })).user.id, userA.user.id)
+      assert.equal((await call('testConnection', {})).identity, 'ok')
+      const probe = await call('testConnection', { serverUrl: 'http://127.0.0.1:' + candidate.address().port })
+      assert.equal(probe.identity, 'skipped_unsaved_origin')
+      assert.deepEqual(received, [{ path: '/healthz', bearer: false }])
+      await assert.rejects(call('status', { sessionId: 'unknown' }), { code: 'session_not_accessible' })
+      const source = { sessionId: 'source' }
+      const target = { sessionId: 'target' }
+      assert.equal((await call('getSessionTurns', source)).turns.length, 0)
+      assert.equal((await call('listThreads', source)).users.length, 2)
+      const filename = '案例.txt'
+      const path = join(dir, filename)
+      await writeFile(path, 'test')
+      const packet = { schemaVersion: 1, conclusion: 'Original', locked: ['Budget'], excerpts: [
+        { speaker: 'human', label: 'Quote', sourceTurnSeq: 7, content: '  Keep whitespace\n' },
+      ] }
+      const draft = { kind: 'new', title: 'Thread <1>', memberIds: [userB.user.id], packet, attachmentPaths: [filename] }
+      const oldPreview = await call('prepareHandoff', { ...source, draft })
+      await writeFile(path, 'edit')
+      await assert.rejects(call('commitHandoff', { ...source, confirmationCode: oldPreview.confirmationCode }), { code: 'attachment_changed' })
+      assert.equal((await call('listThreads', source)).threads.length, 0)
+      await writeFile(path, 'test')
+      const preview = await call('prepareHandoff', { ...source, draft })
+      assert.equal(preview.preview.recipients[0].id, userB.user.id)
+      await assert.rejects(call('commitHandoff', { ...target, confirmationCode: preview.confirmationCode }), { code: 'confirmation_expired' })
+      const receive = await call('commitHandoff', { ...source, confirmationCode: preview.confirmationCode })
+      const threadId = receive.thread.id
+      assert.equal(receive.node.seq, 1)
+      await assert.rejects(call('commitHandoff', { ...source, confirmationCode: preview.confirmationCode }), { code: 'confirmation_expired' })
+      const linksPath = join(raw.filesRoot, '.session-links.json')
+      assert.equal((await stat(linksPath)).mode & 0o777, 0o600)
+      assert.equal((await call('pollSync', source)).linked.behindCount, 0)
+      const fullRequest = { ...source, targetSessionId: target.sessionId, threadId, mode: 'full', deliver: 'draft' }
+      corrupt = true
+      await assert.rejects(call('syncToSession', fullRequest), { code: 'attachment_checksum_mismatch' })
+      assert.equal(await runtime.getLink(target.sessionId), undefined)
+      corrupt = false
+      const full = await call('syncToSession', fullRequest)
+      assert.equal(full.syncedSeq, 1)
+      assert.deepEqual(full.quoteSummary, { label: '议题交接', title: 'Thread <1>', detail: '#1–#1', body: 'Original' })
+      assert.equal(full.downloadedFiles[0].sha256, createHash('sha256').update('test').digest('hex'))
+      assert.equal(await readFile(join(full.localDir, 'n1_' + filename), 'utf8'), 'test')
+      assert.match(await readFile(join(full.localDir, 'HANDOFF.md'), 'utf8'), /Original/)
+      const fullEnvelope = JSON.parse(await readFile(join(full.localDir, 'envelope.json'), 'utf8'))
+      assert.equal(full.envelopeText, renderRelayContextEnvelope(fullEnvelope))
+      const attachments = await call('getThreadDetail', { ...source, threadId })
+      assert.equal(attachments.syncedSeq, 1)
+      assert.ok(threadDetailResponseSchema.safeParse({ thread: attachments.thread, nodes: attachments.nodes, files: attachments.files }).success)
+      const append = await fetch(origin + '/api/v1/threads/' + threadId + '/nodes', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/json', 'Idempotency-Key': 'test-append-unique' },
+        body: JSON.stringify({ kind: 'handoff', packet: { ...packet, conclusion: 'Revised' }, mentions: [userA.user.id] }) })
+      assert.equal(append.status, 201)
+      assert.equal((await call('pollSync', target)).linked.behindCount, 1)
+      assert.equal((await call('postNote', { ...source, threadId, bodyText: 'Ack' })).node.kind, 'note')
+      const delta = await call('syncToSession', { ...fullRequest, mode: 'delta', deliver: 'prompt' })
+      assert.deepEqual([delta.fromSeq, delta.toSeq, delta.syncedSeq], [2, 3, 3])
+      assert.equal(prompts.length, 1)
+      assert.equal(prompts[0].sessionId, 'target')
+      assert.equal(prompts[0].mode, 'queue')
+      assert.equal(prompts[0].content[0].text, delta.envelopeText)
+      const deltaEnvelope = JSON.parse(await readFile(join(full.localDir, 'envelope.json'), 'utf8'))
+      assert.equal(delta.envelopeText, renderRelayContextEnvelope(deltaEnvelope))
+      assert.match(delta.envelopeText, /<node seq="2"/)
+      assert.doesNotMatch(delta.envelopeText, /<node seq="1"/)
+      assert.equal((await call('pollSync', target)).linked.behindCount, 0)
+      assert.equal((await runtime.getLink(source.sessionId)).syncedSeq, 1)
+      const appendedPreview = await call('prepareHandoff', { ...source, draft: { kind: 'append', threadId, packet } })
+      const appended = await call('commitHandoff', { ...source, confirmationCode: appendedPreview.confirmationCode })
+      assert.equal(appended.node.seq, 4)
+      const inlinePreview = await call('prepareHandoff', { ...source, draft: { kind: 'new', title: 'No attachments', packet } })
+      const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
+      assert.equal(inline.node.seq, 1)
+      assert.equal(inline.node.files.length, 0)
+    } finally {
+      await Promise.all([close(relay), close(candidate)])
+      application.close()
+    }
+  }))

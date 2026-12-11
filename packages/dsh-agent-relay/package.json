@@ -1,0 +1,54 @@
+{
+  "name": "@local/dsh-agent-relay",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "dsh": "0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src/host",
+    "cordis.patch.yml",
+    "skills"
+  ],
+  "dependencies": {
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5"
+  },
+  "scripts": {
+    "typecheck": "node scripts/check.mjs",
+    "build": "node scripts/build-client.mjs && node scripts/check.mjs",
+    "test": "node --test test/*.test.js",
+    "pack:check": "node scripts/check.mjs --pack",
+    "smoke:dsh": "node scripts/smoke-dsh.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-session-controller"
+      ]
+    }
+  }
+}

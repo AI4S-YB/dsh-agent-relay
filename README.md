@@ -11,7 +11,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 需要 Node.js 22.13.0 或更高版本，以及 pnpm 12.4.2。在仓库根目录运行以下命令。
 
 ```sh
-pnpm install
+pnpm install --no-frozen-lockfile
 pnpm dev:server
 ```
 
@@ -19,7 +19,7 @@ pnpm dev:server
 
 开发消息中心时，在另一个终端运行 `pnpm dev:web`，打开 Vite 输出的地址。可用 `RELAY_DEV_API_URL` 更换 API 代理目标。
 
-`pnpm build` 会先构建共享协议，再构建服务和 Web。试用部署可用 `WEB_DIST_DIR=packages/web/dist pnpm start:server`，然后访问服务地址。
+`pnpm build` 会构建共享协议、服务、Web 和 DSH 插件。试用部署可用 `WEB_DIST_DIR=packages/web/dist pnpm start:server`，然后访问服务地址。
 
 ```sh
 pnpm typecheck
@@ -27,6 +27,23 @@ pnpm build
 pnpm test
 pnpm start:server
 ```
+
+## DSH 插件
+
+插件适用 DSH `0.2.2-rc.5`。在仓库根目录构建、检查和打包。
+
+```sh
+pnpm --filter @local/dsh-agent-relay build
+pnpm --filter @local/dsh-agent-relay pack:check
+npm pack --ignore-scripts ./packages/dsh-agent-relay
+dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.0.tgz" --ignore-scripts
+```
+
+在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
+
+消息中心支持交接预览、留言和会话同步。附件和交接文件下载到 `<filesRoot>/<threadId>/`，会话关联保存在同一文件根目录的 `.session-links.json`。新开会话带入会创建并关联会话，再将交接内容放入该会话的队列。
+
+集成冒烟使用临时 Relay 服务和 DSH profile。先运行 `pnpm build`，再运行 `pnpm --filter @local/dsh-agent-relay smoke:dsh`。设置 `RELAY_SMOKE_CHROME` 可指定 Chrome 或 Chromium 可执行文件。
 
 ## 配置
 
