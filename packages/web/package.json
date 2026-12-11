@@ -1,0 +1,24 @@
+{
+  "name": "@local/agent-relay-web",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@local/agent-relay-shared": "workspace:*",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@local/agent-relay-server": "workspace:*",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "vite": "^7.0.0"
+  }
+}

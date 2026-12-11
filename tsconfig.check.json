@@ -8,6 +8,7 @@
       ]
     }
   },
+  "exclude": ["packages/web"],
   "include": [
     "packages/*/src/**/*.ts",
     "packages/*/test/**/*.ts"

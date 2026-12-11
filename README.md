@@ -17,6 +17,10 @@ pnpm dev:server
 
 服务默认监听 `http://127.0.0.1:8090`。用 `curl http://127.0.0.1:8090/healthz` 检查服务。
 
+开发消息中心时，在另一个终端运行 `pnpm dev:web`，打开 Vite 输出的地址。可用 `RELAY_DEV_API_URL` 更换 API 代理目标。
+
+`pnpm build` 会先构建共享协议，再构建服务和 Web。试用部署可用 `WEB_DIST_DIR=packages/web/dist pnpm start:server`，然后访问服务地址。
+
 ```sh
 pnpm typecheck
 pnpm build
