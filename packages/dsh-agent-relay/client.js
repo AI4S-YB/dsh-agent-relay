@@ -24,22 +24,112 @@ window.__ModuleLoader__.load({
     const button = (label, onClick, props = {}) => h('button', { type: 'button', onClick, ...props }, label)
     const field = (label, element) => h('label', { className: 'ar-field' }, h('span', null, label), element)
     const notice = (text, error = false) => text ? h('p', { role: error ? 'alert' : 'status' }, text) : null
-    const badge = text => h('span', { className: 'ar-badge' }, text)
+    const pill = (text, kind, props = {}) => h('span', { className: 'ar-pill ar-pill-' + kind, ...props }, text)
     const group = (...children) => h('div', { className: 'ar-row' }, ...children)
     const lines = text => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-    const styles = h('style', null, [
-      '.ar-panel,.ar-dock,.ar-card{color:var(--dsw-alias-label-primary,currentColor);font-size:14px;line-height:1.45;overflow-wrap:anywhere}',
-      '.ar-panel{padding:12px;min-width:0;height:100%;overflow:auto;box-sizing:border-box}',
-      '.ar-panel h2,.ar-panel h3,.ar-card h3{margin:.5em 0}.ar-panel h2{font-size:1.2em}.ar-panel h3{font-size:1em}',
-      '.ar-panel button,.ar-panel input,.ar-panel textarea,.ar-panel select,.ar-dock button,.ar-card button{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1,transparent);border:1px solid var(--dsw-alias-border-l1,#858585);border-radius:5px;padding:6px 8px;min-height:44px;box-sizing:border-box;max-width:100%}',
-      '.ar-panel textarea,.ar-panel select,.ar-panel input:not([type=checkbox]){width:100%;min-width:0}',
-      '.ar-panel button,.ar-dock button,.ar-card button,.ar-panel summary{cursor:pointer}.ar-panel button:disabled,.ar-dock button:disabled{opacity:.65;cursor:default}',
-      '.ar-panel :focus-visible,.ar-dock :focus-visible,.ar-card :focus-visible{outline:2px solid currentColor;outline-offset:2px}',
-      '.ar-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.ar-card,.ar-dock{border:1px solid var(--dsw-alias-border-l1,#858585);border-radius:5px;padding:8px;margin:8px 0}',
-      '.ar-field{display:grid;gap:4px;margin:8px 0;min-width:0}.ar-badge{display:inline-block;padding:0 4px;border:1px solid currentColor;border-radius:5px;font-size:.85em;margin-inline:3px}',
-      '.ar-panel pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}.ar-panel ul{padding-inline-start:1.5em}.ar-panel li{margin-block:5px}',
-      '.ar-panel fieldset{min-width:0;margin:8px 0;padding:8px}.ar-panel [aria-pressed=true]{border-color:currentColor;font-weight:700}.ar-panel a{color:inherit;text-decoration:underline}',
-    ].join(''))
+    function shortTime(iso) {
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return ''
+      const pad = number => String(number).padStart(2, '0')
+      return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+    }
+
+    const tabStyles = h('style', null, `
+      .ar-tab-title{display:inline-flex;align-items:center;gap:5px;padding-right:4px;white-space:nowrap}
+      /* Dockkit fades the last 30px of an active title to clear its overlaid close button. */
+      [data-dockkit-tab]:has([data-dockkit-tab-close]) .ar-tab-title{margin-inline-end:30px}
+      .ar-tab-count,.ar-pill.ar-pill-unread{display:inline-block;box-sizing:border-box;min-width:18px;padding:0 5px;
+        border:0;border-radius:999px;font-size:11px;line-height:16px;text-align:center;font-variant-numeric:tabular-nums;color:#fff;background:#1f5c43}
+      .ar-footer-count{margin-inline-start:5px}
+    `)
+
+    const styles = h('style', null, `
+      .ar-panel,.ar-dock,.ar-card{
+        --ar-muted:var(--dsw-alias-label-secondary,color-mix(in srgb,currentColor 58%,transparent));
+        --ar-border:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 13%,transparent));
+        --ar-fill:var(--dsw-alias-bg-layer-1,color-mix(in srgb,currentColor 3%,transparent));
+        --ar-hover:color-mix(in srgb,currentColor 7%,transparent);
+        color:var(--dsw-alias-label-primary,currentColor);font-size:13px;line-height:1.5;overflow-wrap:anywhere
+      }
+      .ar-panel{box-sizing:border-box;height:100%;min-width:0;overflow:auto;padding:0 10px 10px}
+      .ar-panel h2,.ar-panel h3,.ar-card h3{margin:0;font-weight:650}
+      .ar-panel h2{font-size:15px;line-height:1.4}
+      .ar-panel h3,.ar-card h3{font-size:13px}
+      .ar-panel p,.ar-card p,.ar-dock p{margin:4px 0}
+      .ar-panel :is(button,input:not([type=checkbox]),textarea,select),.ar-dock button,.ar-card button{
+        box-sizing:border-box;max-width:100%;min-height:30px;padding:5px 10px;
+        border:1px solid var(--ar-border);border-radius:6px;background:var(--ar-fill);font:inherit;font-size:12.5px;color:inherit
+      }
+      .ar-panel :is(textarea,select,input:not([type=checkbox])){width:100%;min-width:0}
+      .ar-panel textarea{resize:vertical}
+      .ar-panel button,.ar-dock button,.ar-card button,.ar-panel summary{cursor:pointer}
+      .ar-panel button:disabled,.ar-dock button:disabled{opacity:.65;cursor:default}
+      .ar-panel button.ar-btn-primary,.ar-dock button.ar-btn-primary{background:#1f5c43;color:#fff;border-color:transparent}
+      .ar-panel button.ar-btn-primary:hover:enabled,.ar-dock button.ar-btn-primary:hover:enabled{background:#194d38}
+      .ar-panel button.ar-btn-ghost{background:transparent;border-color:transparent}
+      .ar-panel button:not(.ar-btn-primary):hover:enabled,.ar-dock button:not(.ar-btn-primary):hover:enabled,.ar-card button:hover:enabled{background:var(--ar-hover)}
+      .ar-panel :focus-visible,.ar-dock :focus-visible,.ar-card :focus-visible{outline:2px solid CanvasText;outline-offset:2px}
+      .ar-panel a{color:inherit;text-decoration:underline}
+      .ar-row,.ar-toolbar,.ar-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .ar-toolbar{justify-content:space-between}
+      .ar-muted,.ar-meta{color:var(--ar-muted)}
+      .ar-meta{font-size:11.5px}
+      .ar-meta time,.ar-toolbar time{white-space:nowrap}
+      .ar-card,.ar-dock{border:1px solid var(--ar-border);border-radius:8px;background:var(--ar-fill);padding:8px 10px;margin:8px 0}
+      .ar-field{display:grid;gap:4px;margin:8px 0;min-width:0}
+      .ar-panel pre,.ar-copy{white-space:pre-wrap;overflow-wrap:anywhere}
+      .ar-panel pre{font:inherit}
+      .ar-panel ul{margin:4px 0;padding-inline-start:1.35em}
+      .ar-panel li{margin-block:2px}
+      .ar-panel fieldset{min-width:0;margin:8px 0;padding:8px;border:1px solid var(--ar-border);border-radius:8px}
+      .ar-panel summary{padding-block:3px;color:var(--ar-muted)}
+      .ar-panel summary:hover{color:inherit}
+      .ar-panel details + details{border-top:1px solid var(--ar-border)}
+      .ar-pill{display:inline-block;border-radius:4px;padding:0 5px;font-size:11.5px;line-height:1.6;
+        color:var(--ar-muted);background:color-mix(in srgb,currentColor 8%,transparent)}
+      .ar-pill-human,.ar-pill-agent,.ar-pill-external,.ar-pill-mention,.ar-pill-corrected{
+        background:color-mix(in srgb,var(--ar-tint) 13%,transparent);color:var(--ar-readable)
+      }
+      .ar-pill-human{--ar-tint:#0f766e;--ar-readable:light-dark(#0c5c55,#91e3d7)}
+      .ar-pill-agent,.ar-pill-mention{--ar-tint:#b45309;--ar-readable:light-dark(#854709,#ffce8b)}
+      .ar-pill-external{--ar-tint:#64748b;--ar-readable:light-dark(#39475b,#cbd5e1)}
+      .ar-pill-corrected{--ar-tint:#be5266;--ar-readable:light-dark(#8c3547,#ffc1cd)}
+      .ar-topbar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 0;
+        border-bottom:1px solid var(--ar-border);margin-bottom:8px}
+      .ar-segments{display:flex;flex-wrap:wrap;gap:2px;padding:2px;border-radius:8px;background:var(--ar-hover)}
+      .ar-panel .ar-segments button{padding:4px 8px;min-height:26px;border:1px solid transparent;background:transparent;color:var(--ar-muted)}
+      .ar-panel .ar-segments button[aria-pressed=true]{background:var(--ar-fill);border-color:var(--ar-border);color:inherit;font-weight:650}
+      .ar-topbar a{white-space:nowrap;font-size:12px;padding:5px 2px;color:var(--ar-muted)}
+      .ar-list{display:grid;gap:6px}
+      .ar-panel button.ar-thread-card{display:grid;gap:4px;width:100%;padding:8px 10px;border-radius:8px;text-align:start}
+      .ar-thread-title{flex:1 1 8em;min-width:0;font-size:13px;font-weight:650;line-height:1.4}
+      .ar-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+      .ar-thread-card .ar-meta time,.ar-node-kind{margin-inline-start:auto}
+      .ar-thread-head{display:grid;gap:5px;margin-block:4px 8px}
+      .ar-thread-head button{margin-inline-start:-6px}
+      .ar-boundary{border-inline-start:3px solid #1f5c43}
+      .ar-boundary p{margin:4px 0 8px}
+      .ar-redline,.ar-ask,.ar-supersede{margin:6px 0;padding:5px 8px;border-inline-start:2px solid var(--ar-tint);
+        border-radius:4px;background:color-mix(in srgb,var(--ar-tint) 9%,transparent)}
+      .ar-redline{--ar-tint:#be5266}.ar-ask{--ar-tint:#478b6b}.ar-supersede{--ar-tint:#387a9a}
+      .ar-correction{margin-inline-start:6px}
+      .ar-sync{margin-block:8px 10px}
+      .ar-sync-bar{align-items:stretch}
+      .ar-more-sessions{margin-top:4px}
+      .ar-node,.ar-note{margin:0}
+      .ar-node strong,.ar-note strong{color:var(--dsw-alias-label-primary,CanvasText)}
+      .ar-note{margin-inline-start:12px;padding:6px 8px;background:transparent}
+      .ar-section{margin-block:6px}
+      .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
+      .ar-section ul,.ar-redline ul{margin-block:2px 0}
+      .ar-node blockquote{margin:3px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+      .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
+      @media (pointer:coarse){
+        .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
+        .ar-dock button,.ar-card button,.ar-topbar a,.ar-panel summary{min-height:44px}
+      }
+    `)
+
 
     function useRequest(load, key, revision) {
       const [request, set] = React.useState({ key: null })
@@ -95,9 +185,9 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
         group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
           (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
-        button('一键同步增量（立即对齐）', () => sync('prompt'), { disabled: job.busy }),
+        button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
         button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
-        button('查看', () => onView(linked.threadId))),
+        button('查看', () => onView(linked.threadId), { className: 'ar-btn-ghost' })),
         notice(job.error, true))
     }
 
@@ -271,14 +361,14 @@ window.__ModuleLoader__.load({
         field('主机文件目录', h('input', { required: true, value: config.filesRoot, onChange: e => edit('filesRoot', e.target.value) })),
         field('轮询间隔（秒）', h('input', { type: 'number', required: true, min: 5, max: 120, value: config.pollIntervalSeconds,
           onChange: e => edit('pollIntervalSeconds', e.target.value === '' ? '' : Number(e.target.value)) })),
-        group(h('button', { disabled: job.busy || !initial.editable || !changed }, '保存配置'), button('测试连接', () =>
+        group(h('button', { className: 'ar-btn-primary', disabled: job.busy || !initial.editable || !changed }, '保存配置'), button('测试连接', () =>
           job.run(signal => services.call('testConnection', { serverUrl: config.serverUrl }, signal), setProbe), { disabled: job.busy }))),
         notice(connection),
         h('form', { onSubmit: event => { event.preventDefault(); job.run(signal => services.call('saveCredential', { token }, signal),
           () => { setToken(''); services.refresh(true); refresh() }) } },
         field('AGENT_RELAY_TOKEN', h('input', { value: token, type: 'password', autoComplete: 'new-password',
           onChange: e => setToken(e.target.value), placeholder: initial.credential.bound ? '已绑定 · 输入新令牌可替换' : '输入个人令牌' })),
-        h('button', { disabled: job.busy || !token.trim() || !initial.credential.writable || changed }, '验证并绑定令牌')),
+        h('button', { className: 'ar-btn-primary', disabled: job.busy || !token.trim() || !initial.credential.writable || changed }, '验证并绑定令牌')),
         notice(job.error, true))
     }
 
@@ -346,8 +436,8 @@ window.__ModuleLoader__.load({
           h('p', null, '摘录 ' + preview.preview.excerptsCount + ' 条，附件 ' + preview.preview.attachments.length + ' 个。确认在 5 分钟内有效。'),
           preview.preview.attachments.length ? h('ul', null, preview.preview.attachments.map((file, index) =>
             h('li', { key: index }, file.filename + ' · ' + file.sizeBytes + ' B · SHA-256 ' + file.sha256.slice(0, 12)))) : null,
-          notice(preview.preview.privacyNotice), group(button('确认发送', commit, { disabled: job.busy }),
-            button('返回编辑', () => setPreview(null), { disabled: job.busy }))) :
+          notice(preview.preview.privacyNotice), group(button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }),
+            button('返回编辑', () => setPreview(null), { className: 'ar-btn-ghost', disabled: job.busy }))) :
           h('form', { onSubmit: prepare },
             h('p', null, '议题成员可查看结论、摘录和附件。发送前请删除凭据、私聊及无关资料。'),
             field('发送到', h('select', { value: draft.kind, onChange: e => setDraft({ ...draft, kind: e.target.value, members: [] }) },
@@ -377,45 +467,85 @@ window.__ModuleLoader__.load({
               editText('locked', '已锁定红线', '每行一条'), editText('assumptions', '待核实前提', '每行一条'),
               editText('ruledOut', '已排除方案', '每行：方案 | 否决原因'), editText('supersedes', '修订', '每行：旧序号 | 修订内容')),
             editText('paths', '主机附件路径（可选）', '每行一个路径，也可使用相对于会话工作目录的路径'),
-            h('button', { disabled: job.busy || !data }, '预览交接')))
+            h('button', { className: 'ar-btn-primary', disabled: job.busy || !data }, '预览交接')))
     }
 
     // src/client/center.js
+    const ruledOutText = item => item.option + '：' + item.rejectedBecause
+    const time = (iso, props = {}) => h('time', { dateTime: iso, ...props }, shortTime(iso))
+
+    function detailList(label, entries, render) {
+      return entries.length ? h('details', null, h('summary', null, label + ' (' + entries.length + ')'),
+        h('ul', null, entries.map((entry, index) => h('li', { key: index }, render(entry))))) : null
+    }
+
     function Boundary({ state }) {
-      const entries = [['有效红线', state.activeLocked.filter(item => item.supersededBySeq === undefined).map(item => item.text)],
-        ['待核实前提', state.activeOpenAssumptions.map(item => item.text)],
-        ['已排除方案', state.ruledOut.map(item => item.option + '：' + item.rejectedBecause +
-          (item.supersededBySeq ? '（由 #' + item.supersededBySeq + ' 修订）' : ''))],
-        ['最新附件', state.latestFiles.map(file => '#' + file.nodeSeq + ' · ' + file.filename)]]
-      return h('section', { className: 'ar-card', style: { position: 'sticky', top: 0, background: 'var(--dsw-alias-bg-base, Canvas)' } },
-        h('h3', null, '边界卡'), h('p', null, state.latestConclusion ?? '暂无交接。'),
-        entries.map(([label, items]) => items.length ? h('details', { key: label, open: label === '有效红线' },
-          h('summary', null, label), h('ul', null, items.map((item, index) => h('li', { key: index }, item)))) : null))
+      const active = state.activeLocked.filter(item => item.supersededBySeq === undefined)
+      const corrected = state.activeLocked.filter(item => item.supersededBySeq !== undefined)
+      function entry(text, supersededBySeq) {
+        return supersededBySeq === undefined ? text : h(React.Fragment, null, h('s', { className: 'ar-muted' }, text),
+          pill('已由 #' + supersededBySeq + ' 修正', 'corrected ar-correction'))
+      }
+      return h('section', { className: 'ar-card ar-boundary' },
+        h('div', { className: 'ar-toolbar' }, h('h3', null, '边界卡'),
+          state.latestHandoffSeq > 0 ? h('span', { className: 'ar-meta' }, '更新自 #' + state.latestHandoffSeq) : null),
+        h('p', { className: 'ar-copy' }, state.latestConclusion ?? '暂无交接。'),
+        active.length ? h('div', { className: 'ar-redline' }, h('strong', null, '有效红线'),
+          h('ul', null, active.map((item, index) => h('li', { key: index }, item.text)))) : null,
+        detailList('待核实前提', state.activeOpenAssumptions, item => item.text),
+        detailList('已排除方案', state.ruledOut, item => entry(ruledOutText(item), item.supersededBySeq)),
+        detailList('已修正红线', corrected, item => entry(item.text, item.supersededBySeq)),
+        detailList('最新附件', state.latestFiles, file => '#' + file.nodeSeq + ' · ' + file.filename))
     }
 
-    function NodeStream({ nodes }) {
-      const provenance = { human: '本人原话', agent: '外部 Agent 推导', external: '外部摘录' }
-      return h(React.Fragment, null, notice(!nodes.length && '议题暂无动态。'), nodes.map(node =>
-        h('article', { className: 'ar-card', key: node.id },
-          h('h3', null, '#' + node.seq + ' · ' + node.author.displayName + ' · ' + (node.kind === 'note' ? '留言' : '交接')),
-          h('pre', null, node.packet?.conclusion ?? node.bodyText),
-          node.packet?.excerpts?.map((item, index) => h('details', { key: index },
-            h('summary', null, badge(provenance[item.speaker]), ' ', item.label, item.redacted ? ' · 已删节' : ''),
-            h('pre', null, item.content))),
-          node.files.length ? h('ul', null, node.files.map(file => h('li', { key: file.id }, file.filename))) : null)))
+    const provenance = { human: '本人原话', agent: '外部 Agent 推导 · 未核实', external: '外部摘录' }
+
+    function nodeSection(label, entries) {
+      return entries?.length ? h('section', { className: 'ar-section' }, h('h4', null, label),
+        h('ul', null, entries.map((entry, index) => h('li', { key: index }, entry)))) : null
     }
 
-    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revision, onChanged }) {
+    function NodeStream({ nodes, members }) {
+      const names = ids => ids.map(id => '@' + (members.get(id) ?? id)).join('、')
+      if (!nodes.length) return notice('议题暂无动态。')
+      return h('div', { className: 'ar-list', 'aria-label': '议题动态' }, nodes.map(node => {
+        const { packet } = node
+        const isNote = node.kind === 'note'
+        return h('article', { className: isNote ? 'ar-card ar-note' : 'ar-card ar-node', key: node.id },
+          h('div', { className: 'ar-meta' }, pill('#' + node.seq, 'sequence'),
+            h('strong', null, node.author.displayName), time(node.createdAt),
+            pill(isNote ? '轻回复 · 不入 Agent 上下文' : '交接', 'kind ar-node-kind')),
+          isNote && node.mentions.length ? h('p', { className: 'ar-muted' }, names(node.mentions)) : null,
+          h('p', { className: 'ar-copy' }, packet?.conclusion ?? node.bodyText),
+          packet?.ask?.map((ask, index) => h('div', { className: 'ar-ask ar-copy', key: index },
+            h('strong', null, (ask.toUserIds?.length ? names(ask.toUserIds) : '请成员处理') + '：'), ask.text)),
+          packet?.supersedes?.map((change, index) => h('div', { className: 'ar-supersede ar-copy', key: index },
+            h('strong', null, '修正 #' + change.targetSeq + '：'), change.whatChanged)),
+          nodeSection('已定红线', packet?.locked),
+          nodeSection('待核实前提', packet?.openAssumptions),
+          nodeSection('已排除方案', packet?.ruledOut?.map(ruledOutText)),
+          packet?.excerpts?.length ? h('details', null, h('summary', null, '过程原话锚点 (' + packet.excerpts.length + ')'),
+            packet.excerpts.map((item, index) => h('div', { key: index },
+              group(pill(provenance[item.speaker], item.speaker), h('span', null, item.label), item.redacted ? pill('已删节', 'status') : null),
+              h('blockquote', { className: 'ar-copy' }, item.content)))) : null,
+          node.files.length ? group(...node.files.map(file => pill('📎 ' + file.filename, 'file', { key: file.id }))) : null)
+      }))
+    }
+
+    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revision, onChanged, onBack }) {
       const result = useRequest(signal => services.call('getThreadDetail', { sessionId, threadId }, signal), threadId, revision)
       const [note, setNote] = React.useState('')
       const [target, setTarget] = React.useState('')
       const [delivery, setDelivery] = React.useState('')
       const job = useJob()
+      const noteJob = useJob()
+      const busy = job.busy || noteJob.busy
       const sessionList = services.useSessions()
       const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
         .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
       const request = { sessionId, threadId }
       function sync(deliver, targetSessionId) {
+        setDelivery('')
         const span = !targetSessionId && deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
         job.run(signal => services.call('syncToSession', { ...request, targetSessionId, mode: 'full', deliver }, signal), value => {
           if (deliver === 'draft') insertion(inputActions, value, span)
@@ -425,6 +555,7 @@ window.__ModuleLoader__.load({
         })
       }
       function start() {
+        setDelivery('')
         job.run(async signal => {
           const targetSessionId = await ctx.sessions.create()
           signal.throwIfAborted()
@@ -435,33 +566,58 @@ window.__ModuleLoader__.load({
           onChanged()
         })
       }
-      if (!result.data) return notice(result.error ?? '正在读取议题…', !!result.error)
-      const { thread, nodes } = result.data
+      const back = button('← 返回列表', onBack, { className: 'ar-btn-ghost' })
+      if (!result.data) return h(React.Fragment, null, back, notice(result.error ?? '正在读取议题…', !!result.error))
+      const { thread, nodes, syncedSeq } = result.data
+      const members = new Map(thread.members.map(member => [member.userId, member.user.displayName]))
       return h(React.Fragment, null,
-        h('h2', null, thread.title), notice(statusLabels[thread.status] + ' · 已同步 #' + result.data.syncedSeq + ' / #' + thread.latestSeq),
+        h('header', { className: 'ar-thread-head' },
+          h('div', { className: 'ar-toolbar' }, back,
+            h('div', { className: 'ar-meta' }, pill(statusLabels[thread.status], 'status'),
+              h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
+          h('h2', null, thread.title),
+          group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })))),
         h(Boundary, { state: thread.liveState }),
-        h('fieldset', null, h('legend', null, '带入会话'),
-          group(button('放入当前输入框', () => sync('draft'), { disabled: job.busy }),
-            button('立即让当前 Agent 对齐', () => sync('prompt'), { disabled: job.busy })),
-          field('已有会话', h('select', { value: target, onChange: event => setTarget(event.target.value) },
-            h('option', { value: '' }, sessionList?.phase === 'pending' ? '正在读取会话…' : '选择已有会话'),
-            items.map(item => h('option', { key: item.id, value: item.id },
-              (item.displayTitle || item.title || item.id) + ' · ' + new Date(item.updatedAt).toLocaleString())))),
-          group(button('带入并切换到已有会话', () => sync('prompt', target), { disabled: job.busy || !target }),
-            button('新开会话带入', start, { disabled: job.busy })), notice(delivery)),
-        notice(job.error, true),
-        h(NodeStream, { nodes }),
-        thread.status !== 'archived' ? h('form', { onSubmit: event => {
+        h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
+          h('div', { className: 'ar-row ar-sync-bar' },
+            button('带入当前会话并对齐', () => sync('prompt'), { className: 'ar-btn-primary', disabled: busy }),
+            button('放入输入框', () => sync('draft'), { disabled: busy || !inputActions })),
+          h('details', { className: 'ar-more-sessions' }, h('summary', null, '其他会话（切换 / 新开）'),
+            field('已有会话', h('select', { value: target, onChange: event => setTarget(event.target.value) },
+              h('option', { value: '' }, sessionList?.phase === 'pending' ? '正在读取会话…' : '选择已有会话'),
+              items.map(item => h('option', { key: item.id, value: item.id },
+                (item.displayTitle || item.title || item.id) + ' · ' + shortTime(item.updatedAt))))),
+            group(button('带入并切换到已有会话', () => sync('prompt', target), { disabled: busy || !items.some(item => item.id === target) }),
+              button('新开会话带入', start, { className: 'ar-btn-ghost', disabled: busy }))),
+          notice(delivery), notice(job.error, true)),
+        h(NodeStream, { nodes, members }),
+        thread.status !== 'archived' ? h('form', { className: 'ar-note-form', onSubmit: event => {
           event.preventDefault()
+          if (busy || !note.trim()) return
           const idempotencyKey = randomKey()
-          job.run(signal => services.call('postNote', { ...request, bodyText: note, idempotencyKey }, signal), () => { setNote(''); onChanged() })
-        } }, field('留言', h('textarea', { value: note, onChange: e => setNote(e.target.value), required: true, maxLength: 60000 })),
-        h('button', { disabled: job.busy || !note.trim() }, '发送留言')) : null)
+          noteJob.run(signal => services.call('postNote', { ...request, bodyText: note, idempotencyKey }, signal),
+            () => { setNote(''); onChanged() })
+        } }, h('textarea', { rows: 2, value: note, onChange: event => setNote(event.target.value), required: true, maxLength: 60000,
+          'aria-label': '轻回复', placeholder: '发一句轻回复（不入 Agent 上下文）…' }),
+        h('button', { className: 'ar-btn-primary', disabled: busy || !note.trim() }, '发送留言'), notice(noteJob.error, true)) : null)
+    }
+
+    function ThreadCard({ thread, onOpen }) {
+      const latest = thread.latestNodeSummary
+      return h('button', { type: 'button', className: 'ar-thread-card', onClick: onOpen },
+        h('span', { className: 'ar-row' }, h('strong', { className: 'ar-thread-title' }, thread.title),
+          thread.hasUnreadMention ? pill('@我', 'mention') : null,
+          thread.unreadCount > 0 ? pill(thread.unreadCount, 'unread', { 'aria-label': '未读 ' + thread.unreadCount + ' 条' }) : null),
+        h('span', { className: 'ar-preview ar-muted' }, latest ? '#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview : '暂无节点'),
+        h('span', { className: 'ar-meta' }, h('span', null, thread.members.map(member => member.user.displayName).join('、')),
+          pill(statusLabels[thread.status], 'status'), time(thread.updatedAt)))
     }
 
     function Center({ services, ctx, sessionId, inputActions }) {
       const [view, setView] = React.useState('center')
       const [threadId, setThread] = React.useState(null)
+      const panelRef = React.useRef(null)
+      React.useLayoutEffect(() => { panelRef.current.scrollTop = 0 }, [view, threadId])
       const revision = services.useVersion()
       const summary = services.usePoll(sessionId)
       const configured = summary.configured
@@ -477,24 +633,23 @@ window.__ModuleLoader__.load({
         viewThread(route.threadId)
       }, [revision, sessionId])
       const base = summary.serverUrl
-      return h('section', { className: 'ar-panel', 'aria-label': '消息中心' }, styles,
-        group(button('消息中心', () => { setView('center'); setThread(null) }, { 'aria-pressed': view === 'center' }),
-          button('从当前会话打包发出', () => setView('pack'), { 'aria-pressed': view === 'pack' }),
-          base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer' }, '打开完整 Web') : null),
+      return h('section', { ref: panelRef, className: 'ar-panel', 'aria-label': '消息中心' }, styles,
+        h('nav', { className: 'ar-topbar', 'aria-label': '消息中心导航' },
+          h('div', { className: 'ar-segments' }, button('消息中心', () => viewThread(null), { 'aria-pressed': view === 'center' }),
+            button('打包发出', () => setView('pack'), { 'aria-pressed': view === 'pack' })),
+          base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '打开完整 Web' }, 'Web ↗') : null),
         h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
         notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
         notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
         configured && view === 'pack' ? h(Pack, { services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
-          setView('center'); setThread(id); services.refresh()
+          viewThread(id)
+          services.refresh()
         } }) : null,
         configured && view === 'center' && threadId ? h(ThreadDetail, { key: threadId, services, ctx, sessionId, inputActions, threadId,
-          revision, onChanged: () => services.refresh() }) : null,
-        configured && view === 'center' && !threadId ? h(React.Fragment, null,
-          h('h2', null, '议题'), notice(results.loading && '正在读取议题…'), notice(results.data?.threads.length === 0 && '暂无议题。'),
-          results.data?.threads.map(thread => h('div', { key: thread.id, className: 'ar-card' },
-            button(thread.title, () => setThread(thread.id)), ' ', statusLabels[thread.status],
-            thread.unreadCount > 0 ? badge('未读 ' + thread.unreadCount) : null,
-            thread.hasUnreadMention ? badge('@我') : null))) : null)
+          revision, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
+        configured && view === 'center' && !threadId ? h('div', { className: 'ar-list', 'aria-label': '议题列表' },
+          notice(results.loading && '正在读取议题…'), notice(results.data?.threads.length === 0 && '暂无议题。'),
+          results.data?.threads.map(thread => h(ThreadCard, { key: thread.id, thread, onOpen: () => viewThread(thread.id) }))) : null)
     }
 
     // src/client/entry.js
@@ -507,13 +662,14 @@ window.__ModuleLoader__.load({
           const { totalUnreadThreads } = services.usePoll(sessionId)
           return h('button', { type: 'button', className: 'dsh-button dsh-button--ghost',
             title: '消息中心', 'aria-label': totalUnreadThreads ? '消息中心 · ' + totalUnreadThreads + ' 个未读议题' : '消息中心',
-            onClick: () => services.open(), disabled: !sessionId }, wide ? '消息中心' : '消息',
-            totalUnreadThreads > 0 ? badge(totalUnreadThreads) : null)
+            onClick: () => services.open(), disabled: !sessionId }, tabStyles, wide ? '消息中心' : '消息',
+            totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count ar-footer-count', 'aria-hidden': true }, totalUnreadThreads) : null)
         }
         function Title({ sessionId }) {
           const active = services.useActive()
           const { totalUnreadThreads } = services.usePoll(active === sessionId ? sessionId : undefined)
-          return h('span', null, '消息中心', totalUnreadThreads > 0 ? badge(totalUnreadThreads) : null)
+          return h('span', { className: 'ar-tab-title' }, tabStyles, '消息中心',
+            totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count', 'aria-label': totalUnreadThreads + ' 个未读议题' }, totalUnreadThreads) : null)
         }
         function Dock({ sessionId, inputActions }) {
           const active = services.useActive()

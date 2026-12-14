@@ -24,13 +24,13 @@ function SettingsForm({ initial, services, refresh }) {
     field('主机文件目录', h('input', { required: true, value: config.filesRoot, onChange: e => edit('filesRoot', e.target.value) })),
     field('轮询间隔（秒）', h('input', { type: 'number', required: true, min: 5, max: 120, value: config.pollIntervalSeconds,
       onChange: e => edit('pollIntervalSeconds', e.target.value === '' ? '' : Number(e.target.value)) })),
-    group(h('button', { disabled: job.busy || !initial.editable || !changed }, '保存配置'), button('测试连接', () =>
+    group(h('button', { className: 'ar-btn-primary', disabled: job.busy || !initial.editable || !changed }, '保存配置'), button('测试连接', () =>
       job.run(signal => services.call('testConnection', { serverUrl: config.serverUrl }, signal), setProbe), { disabled: job.busy }))),
     notice(connection),
     h('form', { onSubmit: event => { event.preventDefault(); job.run(signal => services.call('saveCredential', { token }, signal),
       () => { setToken(''); services.refresh(true); refresh() }) } },
     field('AGENT_RELAY_TOKEN', h('input', { value: token, type: 'password', autoComplete: 'new-password',
       onChange: e => setToken(e.target.value), placeholder: initial.credential.bound ? '已绑定 · 输入新令牌可替换' : '输入个人令牌' })),
-    h('button', { disabled: job.busy || !token.trim() || !initial.credential.writable || changed }, '验证并绑定令牌')),
+    h('button', { className: 'ar-btn-primary', disabled: job.busy || !token.trim() || !initial.credential.writable || changed }, '验证并绑定令牌')),
     notice(job.error, true))
 }

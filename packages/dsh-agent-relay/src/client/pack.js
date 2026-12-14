@@ -61,8 +61,8 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
       h('p', null, '摘录 ' + preview.preview.excerptsCount + ' 条，附件 ' + preview.preview.attachments.length + ' 个。确认在 5 分钟内有效。'),
       preview.preview.attachments.length ? h('ul', null, preview.preview.attachments.map((file, index) =>
         h('li', { key: index }, file.filename + ' · ' + file.sizeBytes + ' B · SHA-256 ' + file.sha256.slice(0, 12)))) : null,
-      notice(preview.preview.privacyNotice), group(button('确认发送', commit, { disabled: job.busy }),
-        button('返回编辑', () => setPreview(null), { disabled: job.busy }))) :
+      notice(preview.preview.privacyNotice), group(button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }),
+        button('返回编辑', () => setPreview(null), { className: 'ar-btn-ghost', disabled: job.busy }))) :
       h('form', { onSubmit: prepare },
         h('p', null, '议题成员可查看结论、摘录和附件。发送前请删除凭据、私聊及无关资料。'),
         field('发送到', h('select', { value: draft.kind, onChange: e => setDraft({ ...draft, kind: e.target.value, members: [] }) },
@@ -92,5 +92,5 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
           editText('locked', '已锁定红线', '每行一条'), editText('assumptions', '待核实前提', '每行一条'),
           editText('ruledOut', '已排除方案', '每行：方案 | 否决原因'), editText('supersedes', '修订', '每行：旧序号 | 修订内容')),
         editText('paths', '主机附件路径（可选）', '每行一个路径，也可使用相对于会话工作目录的路径'),
-        h('button', { disabled: job.busy || !data }, '预览交接')))
+        h('button', { className: 'ar-btn-primary', disabled: job.busy || !data }, '预览交接')))
 }

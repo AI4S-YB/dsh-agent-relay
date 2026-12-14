@@ -16,22 +16,112 @@ const message = error => errors[error?.message] ?? '消息中心操作失败（'
 const button = (label, onClick, props = {}) => h('button', { type: 'button', onClick, ...props }, label)
 const field = (label, element) => h('label', { className: 'ar-field' }, h('span', null, label), element)
 const notice = (text, error = false) => text ? h('p', { role: error ? 'alert' : 'status' }, text) : null
-const badge = text => h('span', { className: 'ar-badge' }, text)
+const pill = (text, kind, props = {}) => h('span', { className: 'ar-pill ar-pill-' + kind, ...props }, text)
 const group = (...children) => h('div', { className: 'ar-row' }, ...children)
 const lines = text => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-const styles = h('style', null, [
-  '.ar-panel,.ar-dock,.ar-card{color:var(--dsw-alias-label-primary,currentColor);font-size:14px;line-height:1.45;overflow-wrap:anywhere}',
-  '.ar-panel{padding:12px;min-width:0;height:100%;overflow:auto;box-sizing:border-box}',
-  '.ar-panel h2,.ar-panel h3,.ar-card h3{margin:.5em 0}.ar-panel h2{font-size:1.2em}.ar-panel h3{font-size:1em}',
-  '.ar-panel button,.ar-panel input,.ar-panel textarea,.ar-panel select,.ar-dock button,.ar-card button{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1,transparent);border:1px solid var(--dsw-alias-border-l1,#858585);border-radius:5px;padding:6px 8px;min-height:44px;box-sizing:border-box;max-width:100%}',
-  '.ar-panel textarea,.ar-panel select,.ar-panel input:not([type=checkbox]){width:100%;min-width:0}',
-  '.ar-panel button,.ar-dock button,.ar-card button,.ar-panel summary{cursor:pointer}.ar-panel button:disabled,.ar-dock button:disabled{opacity:.65;cursor:default}',
-  '.ar-panel :focus-visible,.ar-dock :focus-visible,.ar-card :focus-visible{outline:2px solid currentColor;outline-offset:2px}',
-  '.ar-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.ar-card,.ar-dock{border:1px solid var(--dsw-alias-border-l1,#858585);border-radius:5px;padding:8px;margin:8px 0}',
-  '.ar-field{display:grid;gap:4px;margin:8px 0;min-width:0}.ar-badge{display:inline-block;padding:0 4px;border:1px solid currentColor;border-radius:5px;font-size:.85em;margin-inline:3px}',
-  '.ar-panel pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}.ar-panel ul{padding-inline-start:1.5em}.ar-panel li{margin-block:5px}',
-  '.ar-panel fieldset{min-width:0;margin:8px 0;padding:8px}.ar-panel [aria-pressed=true]{border-color:currentColor;font-weight:700}.ar-panel a{color:inherit;text-decoration:underline}',
-].join(''))
+function shortTime(iso) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = number => String(number).padStart(2, '0')
+  return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+}
+
+const tabStyles = h('style', null, `
+  .ar-tab-title{display:inline-flex;align-items:center;gap:5px;padding-right:4px;white-space:nowrap}
+  /* Dockkit fades the last 30px of an active title to clear its overlaid close button. */
+  [data-dockkit-tab]:has([data-dockkit-tab-close]) .ar-tab-title{margin-inline-end:30px}
+  .ar-tab-count,.ar-pill.ar-pill-unread{display:inline-block;box-sizing:border-box;min-width:18px;padding:0 5px;
+    border:0;border-radius:999px;font-size:11px;line-height:16px;text-align:center;font-variant-numeric:tabular-nums;color:#fff;background:#1f5c43}
+  .ar-footer-count{margin-inline-start:5px}
+`)
+
+const styles = h('style', null, `
+  .ar-panel,.ar-dock,.ar-card{
+    --ar-muted:var(--dsw-alias-label-secondary,color-mix(in srgb,currentColor 58%,transparent));
+    --ar-border:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 13%,transparent));
+    --ar-fill:var(--dsw-alias-bg-layer-1,color-mix(in srgb,currentColor 3%,transparent));
+    --ar-hover:color-mix(in srgb,currentColor 7%,transparent);
+    color:var(--dsw-alias-label-primary,currentColor);font-size:13px;line-height:1.5;overflow-wrap:anywhere
+  }
+  .ar-panel{box-sizing:border-box;height:100%;min-width:0;overflow:auto;padding:0 10px 10px}
+  .ar-panel h2,.ar-panel h3,.ar-card h3{margin:0;font-weight:650}
+  .ar-panel h2{font-size:15px;line-height:1.4}
+  .ar-panel h3,.ar-card h3{font-size:13px}
+  .ar-panel p,.ar-card p,.ar-dock p{margin:4px 0}
+  .ar-panel :is(button,input:not([type=checkbox]),textarea,select),.ar-dock button,.ar-card button{
+    box-sizing:border-box;max-width:100%;min-height:30px;padding:5px 10px;
+    border:1px solid var(--ar-border);border-radius:6px;background:var(--ar-fill);font:inherit;font-size:12.5px;color:inherit
+  }
+  .ar-panel :is(textarea,select,input:not([type=checkbox])){width:100%;min-width:0}
+  .ar-panel textarea{resize:vertical}
+  .ar-panel button,.ar-dock button,.ar-card button,.ar-panel summary{cursor:pointer}
+  .ar-panel button:disabled,.ar-dock button:disabled{opacity:.65;cursor:default}
+  .ar-panel button.ar-btn-primary,.ar-dock button.ar-btn-primary{background:#1f5c43;color:#fff;border-color:transparent}
+  .ar-panel button.ar-btn-primary:hover:enabled,.ar-dock button.ar-btn-primary:hover:enabled{background:#194d38}
+  .ar-panel button.ar-btn-ghost{background:transparent;border-color:transparent}
+  .ar-panel button:not(.ar-btn-primary):hover:enabled,.ar-dock button:not(.ar-btn-primary):hover:enabled,.ar-card button:hover:enabled{background:var(--ar-hover)}
+  .ar-panel :focus-visible,.ar-dock :focus-visible,.ar-card :focus-visible{outline:2px solid CanvasText;outline-offset:2px}
+  .ar-panel a{color:inherit;text-decoration:underline}
+  .ar-row,.ar-toolbar,.ar-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .ar-toolbar{justify-content:space-between}
+  .ar-muted,.ar-meta{color:var(--ar-muted)}
+  .ar-meta{font-size:11.5px}
+  .ar-meta time,.ar-toolbar time{white-space:nowrap}
+  .ar-card,.ar-dock{border:1px solid var(--ar-border);border-radius:8px;background:var(--ar-fill);padding:8px 10px;margin:8px 0}
+  .ar-field{display:grid;gap:4px;margin:8px 0;min-width:0}
+  .ar-panel pre,.ar-copy{white-space:pre-wrap;overflow-wrap:anywhere}
+  .ar-panel pre{font:inherit}
+  .ar-panel ul{margin:4px 0;padding-inline-start:1.35em}
+  .ar-panel li{margin-block:2px}
+  .ar-panel fieldset{min-width:0;margin:8px 0;padding:8px;border:1px solid var(--ar-border);border-radius:8px}
+  .ar-panel summary{padding-block:3px;color:var(--ar-muted)}
+  .ar-panel summary:hover{color:inherit}
+  .ar-panel details + details{border-top:1px solid var(--ar-border)}
+  .ar-pill{display:inline-block;border-radius:4px;padding:0 5px;font-size:11.5px;line-height:1.6;
+    color:var(--ar-muted);background:color-mix(in srgb,currentColor 8%,transparent)}
+  .ar-pill-human,.ar-pill-agent,.ar-pill-external,.ar-pill-mention,.ar-pill-corrected{
+    background:color-mix(in srgb,var(--ar-tint) 13%,transparent);color:var(--ar-readable)
+  }
+  .ar-pill-human{--ar-tint:#0f766e;--ar-readable:light-dark(#0c5c55,#91e3d7)}
+  .ar-pill-agent,.ar-pill-mention{--ar-tint:#b45309;--ar-readable:light-dark(#854709,#ffce8b)}
+  .ar-pill-external{--ar-tint:#64748b;--ar-readable:light-dark(#39475b,#cbd5e1)}
+  .ar-pill-corrected{--ar-tint:#be5266;--ar-readable:light-dark(#8c3547,#ffc1cd)}
+  .ar-topbar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 0;
+    border-bottom:1px solid var(--ar-border);margin-bottom:8px}
+  .ar-segments{display:flex;flex-wrap:wrap;gap:2px;padding:2px;border-radius:8px;background:var(--ar-hover)}
+  .ar-panel .ar-segments button{padding:4px 8px;min-height:26px;border:1px solid transparent;background:transparent;color:var(--ar-muted)}
+  .ar-panel .ar-segments button[aria-pressed=true]{background:var(--ar-fill);border-color:var(--ar-border);color:inherit;font-weight:650}
+  .ar-topbar a{white-space:nowrap;font-size:12px;padding:5px 2px;color:var(--ar-muted)}
+  .ar-list{display:grid;gap:6px}
+  .ar-panel button.ar-thread-card{display:grid;gap:4px;width:100%;padding:8px 10px;border-radius:8px;text-align:start}
+  .ar-thread-title{flex:1 1 8em;min-width:0;font-size:13px;font-weight:650;line-height:1.4}
+  .ar-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  .ar-thread-card .ar-meta time,.ar-node-kind{margin-inline-start:auto}
+  .ar-thread-head{display:grid;gap:5px;margin-block:4px 8px}
+  .ar-thread-head button{margin-inline-start:-6px}
+  .ar-boundary{border-inline-start:3px solid #1f5c43}
+  .ar-boundary p{margin:4px 0 8px}
+  .ar-redline,.ar-ask,.ar-supersede{margin:6px 0;padding:5px 8px;border-inline-start:2px solid var(--ar-tint);
+    border-radius:4px;background:color-mix(in srgb,var(--ar-tint) 9%,transparent)}
+  .ar-redline{--ar-tint:#be5266}.ar-ask{--ar-tint:#478b6b}.ar-supersede{--ar-tint:#387a9a}
+  .ar-correction{margin-inline-start:6px}
+  .ar-sync{margin-block:8px 10px}
+  .ar-sync-bar{align-items:stretch}
+  .ar-more-sessions{margin-top:4px}
+  .ar-node,.ar-note{margin:0}
+  .ar-node strong,.ar-note strong{color:var(--dsw-alias-label-primary,CanvasText)}
+  .ar-note{margin-inline-start:12px;padding:6px 8px;background:transparent}
+  .ar-section{margin-block:6px}
+  .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
+  .ar-section ul,.ar-redline ul{margin-block:2px 0}
+  .ar-node blockquote{margin:3px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+  .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
+  @media (pointer:coarse){
+    .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
+    .ar-dock button,.ar-card button,.ar-topbar a,.ar-panel summary{min-height:44px}
+  }
+`)
+
 
 function useRequest(load, key, revision) {
   const [request, set] = React.useState({ key: null })
@@ -87,9 +177,9 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
   return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
     group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
       (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
-    button('一键同步增量（立即对齐）', () => sync('prompt'), { disabled: job.busy }),
+    button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
     button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
-    button('查看', () => onView(linked.threadId))),
+    button('查看', () => onView(linked.threadId), { className: 'ar-btn-ghost' })),
     notice(job.error, true))
 }
 

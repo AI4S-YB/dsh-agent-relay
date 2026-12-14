@@ -108,7 +108,9 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     return result.result.value
   }
   const panel = 'section.ar-panel[aria-label="消息中心"]'
-  const banner = panel + ' > .ar-row + .ar-dock[aria-label="议题新增进展"]'
+  const banner = panel + ' > .ar-topbar + .ar-dock[aria-label="议题新增进展"]'
+  const otherSessions = panel + ' .ar-more-sessions'
+  const syncBar = panel + ' .ar-sync-bar'
   const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
   const conversation = '[data-conversation-session=' + JSON.stringify(sessionId) + ']'
   const linksPath = join(filesRoot, '.session-links.json')
@@ -135,16 +137,42 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await until('open the linked blank session in hero mode', () =>
       evaluate(select(conversation + '[data-content-phase="hero"]') + '?.getClientRects().length > 0'))
     await click('open relay footer', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    await until('fit the unread pill before the DSH tab title fade', () => evaluate(`(() => {
+      const count = document.querySelector('.ar-tab-title .ar-tab-count')
+      const title = count?.closest('[data-dockkit-tab-title]')
+      return title && count.getBoundingClientRect().right <= title.getBoundingClientRect().right - 30
+    })()`))
     await until('show draft delta banner at the top of the hero sidebar', () => evaluate(`
       ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条进展（#2 Smoke B：' + draftConclusion + '）')}) &&
         !${select(conversation + ' [data-composer-dock] .ar-dock')}`))
-    await click('show pack view before opening linked thread', "button.textContent.trim() === '从当前会话打包发出'", select(panel))
+    await click('show pack view before opening linked thread', "button.textContent.trim() === '打包发出'", select(panel))
     await click('view linked thread from the top banner', "button.textContent.trim() === '查看'", select(banner))
-    await until('render boundary card, node stream, and existing-session picker', () => evaluate(`(() => {
-      const panel = document.querySelector(${JSON.stringify(panel)})
-      return [...panel?.querySelectorAll('h3') ?? []].some(node => node.textContent === '边界卡') &&
-        [...panel.querySelectorAll('article pre')].some(node => node.textContent === 'Confirmed by smoke') &&
-        [...panel.querySelectorAll('label')].some(label => label.textContent.startsWith('已有会话') && label.querySelector('select'))
+    const boundary = panel + ' .ar-boundary'
+    await until('render compact boundary and full handoff fields', () => evaluate(`(() => {
+      const card = ${select(boundary)}
+      const panel = ${select(panel)}
+      return card?.querySelector('h3').textContent === '边界卡' && getComputedStyle(card).position !== 'sticky' &&
+        card.querySelector('s')?.textContent === 'Original boundary' &&
+        card.querySelector('.ar-pill-corrected')?.textContent === '已由 #2 修正' &&
+        [...panel.querySelectorAll('.ar-node .ar-copy')].some(node => node.textContent === 'Confirmed by smoke') &&
+        panel.querySelector('.ar-ask')?.textContent === '@Smoke B：Review the boundary' &&
+        panel.querySelector('.ar-supersede')?.textContent === '修正 #1：Correct the original boundary' &&
+        /^\\d{2}-\\d{2} \\d{2}:\\d{2}$/.test(panel.querySelector('.ar-node time')?.textContent) &&
+        panel.querySelector('.ar-node .ar-pill-agent')?.textContent === '外部 Agent 推导 · 未核实' &&
+        !${select(otherSessions)}.open
+    })()`))
+    await click('return to the scannable thread list', "button.textContent.trim() === '← 返回列表'", select(panel))
+    await until('render list preview and member names', () => evaluate(`(() => {
+      const card = ${select(panel + ' .ar-thread-card')}
+      return card?.querySelector('.ar-preview')?.textContent === ${JSON.stringify('#2 Smoke B：' + draftConclusion)} &&
+        card.querySelector('.ar-meta')?.textContent.includes('Smoke A、Smoke B')
+    })()`))
+    await click('reopen the thread from its card', "button.classList.contains('ar-thread-card')", select(panel))
+    await until('open the existing-session picker', () => evaluate(`(() => {
+      const details = ${select(otherSessions)}
+      if (!details) return false
+      details.querySelector('summary').click()
+      return details.open && details.querySelector('select').getClientRects().length > 0
     })()`))
     await click('insert delta quote from sidebar', "button.textContent.trim() === '放入输入框'", select(banner))
     await until('render the handoff quote summary in the hero composer', () => evaluate(`
@@ -158,10 +186,16 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await assertDelta(3)
     console.log('PASS hero sidebar banner, linked thread navigation, draft delta #2 and queued prompt delta #3')
 
-    await click('insert a full handoff quote', "button.textContent.trim() === '放入当前输入框'", select(panel))
+    await click('insert a full handoff quote', "button.textContent.trim() === '放入输入框'", select(syncBar))
     await until('confirm full quote insertion', () => evaluate(select(panel) + "?.textContent.includes('已放入输入框。')"))
+    await until('reveal the new-session action', () => evaluate(`(() => {
+      const details = ${select(otherSessions)}
+      if (!details) return false
+      if (!details.open) details.querySelector('summary').click()
+      return details.open
+    })()`))
     const previous = await links()
-    await click('create and sync a new session', "button.textContent.trim() === '新开会话带入'", select(panel))
+    await click('create and sync a new session', "button.textContent.trim() === '新开会话带入'", select(otherSessions))
     const targetSessionId = await until('bind newly created session', async () => {
       const current = await links()
       return Object.keys(current).find(id => !Object.hasOwn(previous, id) && current[id].threadId === thread.id)
@@ -258,7 +292,9 @@ await withScratch('relay-web-smoke-', async temporary => {
     const content = 'isolated relay smoke attachment\n'
     await writeFile(file, content)
     const draft = { kind: 'new', title: 'Relay smoke', memberIds: [colleague.user.id],
-      packet: { schemaVersion: 1, conclusion: 'Confirmed by smoke' }, attachmentPaths: [file] }
+      packet: { schemaVersion: 1, conclusion: 'Confirmed by smoke', locked: ['Original boundary'],
+        ask: [{ toUserIds: [colleague.user.id], text: 'Review the boundary' }],
+        excerpts: [{ speaker: 'agent', label: 'External analysis', content: 'Unchecked reasoning' }] }, attachmentPaths: [file] }
     const preview = await call('prepareHandoff', { ...session, draft })
     const receipt = await call('commitHandoff', { ...session, confirmationCode: preview.confirmationCode })
     assert.equal(receipt.node.seq, 1)
@@ -275,7 +311,8 @@ await withScratch('relay-web-smoke-', async temporary => {
       const response = await fetch(origin + '/api/v1/threads/' + receipt.thread.id + '/nodes', {
         method: 'POST', signal: timeout(),
         headers: { Authorization: 'Bearer ' + colleague.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
-        body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion } }),
+        body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion,
+          ...(seq === 2 ? { supersedes: [{ targetSeq: 1, whatChanged: 'Correct the original boundary' }] } : {}) } }),
       })
       assert.equal(response.status, 201)
       assert.equal((await response.json()).node.seq, seq)

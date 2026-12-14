@@ -7,13 +7,14 @@ const Client = {
       const { totalUnreadThreads } = services.usePoll(sessionId)
       return h('button', { type: 'button', className: 'dsh-button dsh-button--ghost',
         title: '消息中心', 'aria-label': totalUnreadThreads ? '消息中心 · ' + totalUnreadThreads + ' 个未读议题' : '消息中心',
-        onClick: () => services.open(), disabled: !sessionId }, wide ? '消息中心' : '消息',
-        totalUnreadThreads > 0 ? badge(totalUnreadThreads) : null)
+        onClick: () => services.open(), disabled: !sessionId }, tabStyles, wide ? '消息中心' : '消息',
+        totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count ar-footer-count', 'aria-hidden': true }, totalUnreadThreads) : null)
     }
     function Title({ sessionId }) {
       const active = services.useActive()
       const { totalUnreadThreads } = services.usePoll(active === sessionId ? sessionId : undefined)
-      return h('span', null, '消息中心', totalUnreadThreads > 0 ? badge(totalUnreadThreads) : null)
+      return h('span', { className: 'ar-tab-title' }, tabStyles, '消息中心',
+        totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count', 'aria-label': totalUnreadThreads + ' 个未读议题' }, totalUnreadThreads) : null)
     }
     function Dock({ sessionId, inputActions }) {
       const active = services.useActive()
