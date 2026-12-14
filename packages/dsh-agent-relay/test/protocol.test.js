@@ -35,7 +35,7 @@ test('standalone packet, filenames, XML and Markdown match shared v1', () => {
   }
 })
 
-test('history preserves whitespace and speaker, omits tool and reasoning content, and supports fallback', async () => {
+test('history joins assistant steps and preserves whitespace, speakers and attachments', async () => {
   const events = [
     { seq: 4, type: 'turn/start', data: {} },
     { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: ' \t原话\n' }, { type: 'image' }] } },
@@ -45,13 +45,63 @@ test('history preserves whitespace and speaker, omits tool and reasoning content
     { seq: 9, type: 'turn/end', data: {} },
     { seq: 10, type: 'user/message', data: { content: [{ type: 'text', text: 'another\n' }] } },
   ]
-  const expected = [{ turnSeq: 4, speaker: 'human', text: ' \t原话\n', hasAttachments: true },
-    { turnSeq: 4, speaker: 'agent', text: ' piece next\n', hasAttachments: false },
-    { turnSeq: 10, speaker: 'human', text: 'another\n', hasAttachments: false }]
+  const expected = [{ turnSeq: 4, displayTurn: 1, speaker: 'human', text: ' \t原话\n', hasAttachments: true, toolResults: [] },
+    { turnSeq: 4, displayTurn: 1, speaker: 'agent', text: ' piece \n\nnext\n', hasAttachments: false, toolResults: [] },
+    { turnSeq: 10, displayTurn: 2, speaker: 'human', text: 'another\n', hasAttachments: false, toolResults: [] }]
   assert.deepEqual(extractTurns(events.map(event => ({ type: 'event', event })), 3), expected)
   const ctx = { sessionController: { events: async () => { throw new Error('window unavailable') } },
     get: name => name === 'sessionQuery' ? { readSession: async () => ({ events }) } : undefined }
   assert.deepEqual(await readTurns(ctx, 'a', 3, new AbortController().signal), expected)
+})
+
+test('history pairs DSH tool results within each turn and limits text and argument hints', async () => {
+  const start = (seq, turn) => ({ seq, type: 'turn/start', data: { turn } })
+  const call = (seq, turn, callId, name, args) => ({ seq, type: 'tool/call', data: { turn, callId, name, arguments: args } })
+  const result = (seq, turn, callId, content, error) => ({ seq, type: 'tool/result', surfaceOp: 'append',
+    data: { turn, message: { role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content,
+      ...(error ? { isError: true } : {}) }, error } })
+  const text = value => ({ type: 'text', text: value })
+  const hidden = { type: 'reasoning', text: 'private model thinking' }
+  const long = 'x'.repeat(3999) + '😀tail'
+  const metaTools = ['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread']
+  const events = [start(7, 10),
+    { seq: 8, type: 'user/message', data: { content: [text('Question')] } },
+    { seq: 9, type: 'user/message', data: { content: [text('injected')], source: { kind: 'context' } } },
+    { seq: 10, type: 'user/message', data: { content: [text('  <agent-relay-handoff source="other">')] } },
+    call(11, 10, 'a', 'shell', '  {\n  "cmd": "' + 'a'.repeat(140) + '"\n}'),
+    call(12, 10, 'b', 'read', '  {\n "path": "file"\n } '),
+    result(13, 10, 'b', [], { reason: 'Permission denied' }),
+    result(14, 10, 'a', [hidden, text(long)]),
+    ...metaTools.flatMap((name, i) => [call(15 + 2 * i, 10, name, name, '{}'),
+      result(16 + 2 * i, 10, name, [text('private relay output')])]),
+    call(23, 10, 'empty', 'read', '{}'), result(24, 10, 'empty', [hidden]),
+    start(464, 11),
+    { seq: 465, type: 'assistant/message', data: { turn: 11, message: { content: [hidden, text('Answer')] } } },
+    result(466, 11, 'a', [text('unmatched across turns')]),
+    { seq: 467, type: 'assistant/message', data: { turn: 11, message: { content: [hidden] } } },
+    { seq: 468, type: 'assistant/message', data: { turn: 11, message: { content: [text('Next step')] } } },
+  ]
+  const records = events.map(event => ({ event }))
+  const ctx = { sessionController: { events: async request => {
+    assert.deepEqual(request, { address: { kind: 'session', sessionId: 's' }, maxMessages: 200,
+      turnWindow: { minMessages: 40, minTurns: 20 } })
+    return { records }
+  } } }
+  const turns = await readTurns(ctx, 's', 40, new AbortController().signal)
+  assert.deepEqual(turns, [
+    { turnSeq: 7, displayTurn: 1, speaker: 'human', text: 'Question', hasAttachments: false, toolResults: [] },
+    { turnSeq: 7, displayTurn: 1, speaker: 'agent', text: '', hasAttachments: false, toolResults: [
+      { callId: 'b', toolName: 'read', summary: '{ "path": "file" }', isError: true, text: 'Permission denied', truncated: false },
+      { callId: 'a', toolName: 'shell', summary: '{ "cmd": "' + 'a'.repeat(110), isError: false,
+        text: 'x'.repeat(3999) + '\n…（已截断，原始共 ' + long.length + ' 字符）', truncated: true },
+    ] },
+    { turnSeq: 464, displayTurn: 2, speaker: 'agent', text: 'Answer\n\nNext step', hasAttachments: false, toolResults: [] },
+  ])
+  assert.deepEqual(rpc.getSessionTurns.result.parse({ outcome: 'ok', turns }).turns, turns)
+  assert.equal(rpc.getSessionTurns.result.safeParse({ outcome: 'ok', turns: [{ ...turns[1],
+    toolResults: [{ ...turns[1].toolResults[0], extra: true }] }] }).success, false)
+  assert.deepEqual(extractTurns(records, 1), [{ ...turns[2], displayTurn: 1 }])
+  assert.deepEqual(extractTurns(events.slice(-4), 1), [{ ...turns[2], turnSeq: 465, displayTurn: 1 }])
 })
 
 test('RPC request codecs are strict and separate root and session scope', () => {

@@ -52,6 +52,8 @@ const syncResult = {
   downloadedFiles: z.array(filePreview.extend({ fileId: id, localPath: z.string() })), envelopeText: z.string(),
   quoteSummary: z.strictObject({ label: z.string(), title: z.string(), detail: z.string().optional(), body: z.string() }), delivered: deliver,
 }
+const toolResult = z.strictObject({ callId: z.string().max(256), toolName: id, isError: z.boolean(),
+  summary: z.string().max(200).optional(), text: z.string(), truncated: z.boolean() })
 export const rpc = {
   getConfig: contract(z.strictObject({}), { config: normalizedConfig, fingerprint, editable: z.boolean(), credential, ...connection }),
   saveConfig: contract(z.strictObject({ config: normalizedConfig, expectedFingerprint: fingerprint }),
@@ -67,7 +69,8 @@ export const rpc = {
     behindCount: cursor, latestNode: nodeSummarySchema.nullable(),
   }).optional() }),
   getSessionTurns: contract(session.extend({ limit }), { turns: z.array(z.strictObject({
-    turnSeq: cursor, speaker: z.enum(['human', 'agent']), text: z.string(), hasAttachments: z.boolean(),
+    turnSeq: cursor, displayTurn: seq, speaker: z.enum(['human', 'agent']), text: z.string(), hasAttachments: z.boolean(),
+    toolResults: z.array(toolResult),
   })) }),
   postNote: contract(thread.extend({ bodyText: z.string().max(60_000).refine(value => !!value.trim()),
     replyToSeq: seq.optional(), idempotencyKey: key.optional() }), { node: threadNodeSchema }),

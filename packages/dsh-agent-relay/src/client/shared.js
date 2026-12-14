@@ -77,6 +77,10 @@ const styles = h('style', null, `
   .ar-panel summary{padding-block:3px;color:var(--ar-muted)}
   .ar-panel summary:hover{color:inherit}
   .ar-panel details + details{border-top:1px solid var(--ar-border)}
+  .ar-tools-box{margin:4px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+  .ar-tool-result{padding-block:4px}
+  .ar-tool-result + .ar-tool-result{border-top:1px solid var(--ar-border)}
+  @media (pointer:coarse){.ar-tool-result > label.ar-row{min-height:44px}}
   .ar-pill{display:inline-block;border-radius:4px;padding:0 5px;font-size:11.5px;line-height:1.6;
     color:var(--ar-muted);background:color-mix(in srgb,currentColor 8%,transparent)}
   .ar-pill-human,.ar-pill-agent,.ar-pill-external,.ar-pill-mention,.ar-pill-corrected{

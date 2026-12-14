@@ -85,6 +85,10 @@ window.__ModuleLoader__.load({
       .ar-panel summary{padding-block:3px;color:var(--ar-muted)}
       .ar-panel summary:hover{color:inherit}
       .ar-panel details + details{border-top:1px solid var(--ar-border)}
+      .ar-tools-box{margin:4px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+      .ar-tool-result{padding-block:4px}
+      .ar-tool-result + .ar-tool-result{border-top:1px solid var(--ar-border)}
+      @media (pointer:coarse){.ar-tool-result > label.ar-row{min-height:44px}}
       .ar-pill{display:inline-block;border-radius:4px;padding:0 5px;font-size:11.5px;line-height:1.6;
         color:var(--ar-muted);background:color-mix(in srgb,currentColor 8%,transparent)}
       .ar-pill-human,.ar-pill-agent,.ar-pill-external,.ar-pill-mention,.ar-pill-corrected{
@@ -381,6 +385,10 @@ window.__ModuleLoader__.load({
       })
     }
 
+    function turnLabel(turn) {
+      return '第 ' + turn.displayTurn + ' 轮'
+    }
+
     function Pack({ services, sessionId, currentUserId, data, onSent }) {
       const job = useJob()
       const history = useRequest(signal => services.call('getSessionTurns', { sessionId }, signal), sessionId, 0)
@@ -393,14 +401,34 @@ window.__ModuleLoader__.load({
       const threads = data?.threads.filter(item => item.status !== 'archived') ?? []
       const users = data?.users.filter(user => user.id !== currentUserId && (draft.kind === 'new' ||
         threads.find(thread => thread.id === draft.threadId)?.members.some(member => member.userId === user.id))) ?? []
+      const editPick = (key, value) => setPick(previous => ({ ...previous, [key]: value }))
+      function excerptPicker(key, text, label, viewLabel, editLabel) {
+        if (!text.trim()) return h('div', { className: 'ar-row' }, label)
+        const selected = pick[key] !== undefined
+        return h(React.Fragment, null,
+          h('label', { className: 'ar-row' }, h('input', { type: 'checkbox', checked: selected,
+            onChange: e => editPick(key, e.target.checked ? text : undefined) }), label),
+          selected ? field(editLabel, h('textarea', { rows: 4, value: pick[key], onChange: e => editPick(key, e.target.value) })) :
+            h('details', null, h('summary', null, viewLabel), h('pre', null, text)))
+      }
       function prepare(event) {
         event.preventDefault()
         setSent('')
         job.run(signal => {
           const excerpts = (history.data?.turns ?? []).flatMap((turn, index) => {
+            const label = turnLabel(turn)
+            const sourceTurnSeq = turn.turnSeq
             const content = pick[index]
-            return content?.trim() ? [{ speaker: turn.speaker, sourceTurnSeq: turn.turnSeq, content,
-              label: '轮次 ' + turn.turnSeq, redacted: content !== turn.text }] : []
+            const selected = content?.trim() ? [{ speaker: turn.speaker, sourceTurnSeq, content, label,
+              redacted: content !== turn.text }] : []
+            for (const [toolIndex, tool] of (turn.toolResults ?? []).entries()) {
+              const content = pick[index + ':' + toolIndex]
+              if (!content?.trim()) continue
+              selected.push({ speaker: 'external', sourceTurnSeq, content,
+                label: label + ' · 工具 · ' + tool.toolName + (tool.isError ? '（失败）' : ''),
+                redacted: content !== tool.text || tool.truncated })
+            }
+            return selected
           })
           const optional = { excerpts, locked: lines(draft.locked), openAssumptions: lines(draft.assumptions),
             ruledOut: splitRows(draft.ruledOut, '|', (option, rejectedBecause) => ({ option, rejectedBecause })),
@@ -457,12 +485,14 @@ window.__ModuleLoader__.load({
             h('fieldset', null, h('legend', null, '摘录原话'), notice(history.loading && '正在读取原话…'), notice(history.error, true),
               history.data?.turns.length === 0 ? notice('当前会话暂无原话。') : null,
               history.data?.turns.map((turn, index) => h('section', { key: index },
-                h('label', { className: 'ar-row' }, h('input', { type: 'checkbox', checked: pick[index] !== undefined,
-                  disabled: !turn.text.trim(), onChange: e => setPick(previous => ({ ...previous, [index]: e.target.checked ? turn.text : undefined })) }),
-                '轮次 ' + turn.turnSeq + ' · ' + (turn.speaker === 'human' ? '本人原话' : 'Agent 推导') + (turn.hasAttachments ? ' · 有附件' : '')),
-                pick[index] === undefined ? h('details', null, h('summary', null, '查看原文'), h('pre', null, turn.text)) :
-                  field('编辑摘录以删节私密内容', h('textarea', { rows: 4, value: pick[index],
-                    onChange: e => setPick(previous => ({ ...previous, [index]: e.target.value })) }))))),
+                excerptPicker(index, turn.text, turnLabel(turn) + ' · ' + (turn.speaker === 'human' ? '本人原话' : 'Agent 回答') +
+                  (turn.hasAttachments ? ' · 有附件' : ''), '查看原文', '编辑摘录以删节私密内容'),
+                turn.toolResults?.length ? h('details', { className: 'ar-tools-box' },
+                  h('summary', null, '工具反馈 (' + turn.toolResults.length + ')'),
+                  turn.toolResults.map((tool, toolIndex) => h('div', { key: tool.callId, className: 'ar-tool-result' },
+                    excerptPicker(index + ':' + toolIndex, tool.text,
+                      h(React.Fragment, null, pill(tool.toolName, 'external'), tool.isError ? pill('失败', 'corrected') : null,
+                        tool.summary ? h('span', null, tool.summary) : null), '查看输出', '编辑工具反馈以删节敏感内容')))) : null))),
             h('details', null, h('summary', null, '边界和修订（可选）'),
               editText('locked', '已锁定红线', '每行一条'), editText('assumptions', '待核实前提', '每行一条'),
               editText('ruledOut', '已排除方案', '每行：方案 | 否决原因'), editText('supersedes', '修订', '每行：旧序号 | 修订内容')),

@@ -36,7 +36,7 @@ pnpm start:server
 pnpm --filter @local/dsh-agent-relay build
 pnpm --filter @local/dsh-agent-relay pack:check
 npm pack --ignore-scripts ./packages/dsh-agent-relay
-dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.2.tgz" --ignore-scripts
+dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.3.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
