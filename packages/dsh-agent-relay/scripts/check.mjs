@@ -48,8 +48,12 @@ export async function pack(destination) {
 export async function validate() {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
   assert.equal(manifest.name, packageId)
-  assert.equal(manifest.version, '0.2.0')
-  assert.equal(manifest.engines.dsh, '0.2.2-rc.5')
+  assert.equal(manifest.version, '0.2.1')
+  assert.equal(manifest.engines.dsh, '0.3.0-rc.1')
+  for (const name of ['dsh-credentials', 'dsh-tools']) {
+    assert.equal(manifest.dependencies['@deepseek-ai/' + name], manifest.engines.dsh)
+  }
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], manifest.engines.dsh)
   assert.equal(manifest.private, true)
   assert.equal(manifest.type, 'module')
   assert.deepEqual(manifest.exports, { '.': './index.js', './client': './client.js' })

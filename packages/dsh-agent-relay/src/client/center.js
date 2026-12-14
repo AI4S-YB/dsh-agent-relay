@@ -28,8 +28,7 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revisi
   const [target, setTarget] = React.useState('')
   const [delivery, setDelivery] = React.useState('')
   const job = useJob()
-  const sessions = ctx.sessions.list
-  const sessionList = React.useSyncExternalStore(listener => sessions.subscribe(listener), () => sessions.getSnapshot())
+  const sessionList = services.useSessions()
   const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
     .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
   const request = { sessionId, threadId }
@@ -84,18 +83,22 @@ function Center({ services, ctx, sessionId, inputActions }) {
   const summary = services.usePoll(sessionId)
   const configured = summary.configured
   const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null, revision)
+  function viewThread(id) {
+    setView('center')
+    setThread(id)
+  }
   React.useEffect(() => {
     const route = services.navigation.get(sessionId)
     if (!route) return
     services.navigation.delete(sessionId)
-    setView('center')
-    setThread(route.threadId)
+    viewThread(route.threadId)
   }, [revision, sessionId])
   const base = summary.serverUrl
   return h('section', { className: 'ar-panel', 'aria-label': '消息中心' }, styles,
     group(button('消息中心', () => { setView('center'); setThread(null) }, { 'aria-pressed': view === 'center' }),
       button('从当前会话打包发出', () => setView('pack'), { 'aria-pressed': view === 'pack' }),
       base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer' }, '打开完整 Web') : null),
+    h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
     notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
     notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
     configured && view === 'pack' ? h(Pack, { services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {

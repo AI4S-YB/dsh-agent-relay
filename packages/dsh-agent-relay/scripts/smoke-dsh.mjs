@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pack, skills, validate, withScratch } from './check.mjs'
 
 const repository = new URL('../../../', import.meta.url)
+const draftConclusion = 'Colleague update for draft sync'
 const exitAbort = new AbortController()
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => exitAbort.abort(new Error(signal)))
 const timeout = () => AbortSignal.any([exitAbort.signal, AbortSignal.timeout(15_000)])
@@ -59,7 +60,7 @@ async function seed(origin, username) {
   return { user: (await login.json()).user, token: (await response.json()).plaintext }
 }
 
-async function browserSmoke(chrome, launchUrl, thread, filesRoot) {
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -107,6 +108,18 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot) {
     return result.result.value
   }
   const panel = 'section.ar-panel[aria-label="消息中心"]'
+  const banner = panel + ' > .ar-row + .ar-dock[aria-label="议题新增进展"]'
+  const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
+  const conversation = '[data-conversation-session=' + JSON.stringify(sessionId) + ']'
+  const linksPath = join(filesRoot, '.session-links.json')
+  const links = async () => JSON.parse(await readFile(linksPath, 'utf8'))
+  async function assertDelta(seq) {
+    await until('record delta sync through #' + seq, async () => (await links())[sessionId].syncedSeq === seq)
+    const envelope = JSON.parse(await readFile(join(filesRoot, thread.id, 'envelope.json'), 'utf8'))
+    assert.deepEqual([envelope.mode, envelope.fromSeq, envelope.toSeq], ['delta', seq, seq])
+    assert.deepEqual(envelope.nodes.map(node => node.seq), [seq])
+    await until('hide delta banner after sync', () => evaluate('!' + select(banner)))
+  }
   function click(stage, predicate, scope = 'document') {
     return until(stage, () => evaluate(`(() => {
       const button = [...(${scope})?.querySelectorAll('button') ?? []].find(button => !button.disabled && (${predicate}))
@@ -119,31 +132,42 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot) {
     await once(ws, 'open', { signal: timeout() })
     await send('Runtime.enable')
     await send('Page.navigate', { url: launchUrl })
+    await until('open the linked blank session in hero mode', () =>
+      evaluate(select(conversation + '[data-content-phase="hero"]') + '?.getClientRects().length > 0'))
     await click('open relay footer', "button.getAttribute('aria-label')?.startsWith('消息中心')")
-    await click('open smoke thread', 'button.textContent.trim() === ' + JSON.stringify(thread.title),
-      'document.querySelector(' + JSON.stringify(panel) + ')')
+    await until('show draft delta banner at the top of the hero sidebar', () => evaluate(`
+      ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条进展（#2 Smoke B：' + draftConclusion + '）')}) &&
+        !${select(conversation + ' [data-composer-dock] .ar-dock')}`))
+    await click('show pack view before opening linked thread', "button.textContent.trim() === '从当前会话打包发出'", select(panel))
+    await click('view linked thread from the top banner', "button.textContent.trim() === '查看'", select(banner))
     await until('render boundary card, node stream, and existing-session picker', () => evaluate(`(() => {
       const panel = document.querySelector(${JSON.stringify(panel)})
       return [...panel?.querySelectorAll('h3') ?? []].some(node => node.textContent === '边界卡') &&
         [...panel.querySelectorAll('article pre')].some(node => node.textContent === 'Confirmed by smoke') &&
         [...panel.querySelectorAll('label')].some(label => label.textContent.startsWith('已有会话') && label.querySelector('select'))
     })()`))
-    await click('insert a handoff quote', "button.textContent.trim() === '放入当前输入框'",
-      'document.querySelector(' + JSON.stringify(panel) + ')')
-    await until('render the handoff quote summary in the composer', () => evaluate(`
-      [...document.querySelectorAll('[data-conversation-session] [contenteditable=true]')]
-        .some(editor => editor.textContent.includes(${JSON.stringify(thread.title)}) && editor.textContent.includes('议题交接'))`))
-    const linksPath = join(filesRoot, '.session-links.json')
-    const previous = JSON.parse(await readFile(linksPath, 'utf8'))
-    await click('create and sync a new session', "button.textContent.trim() === '新开会话带入'",
-      'document.querySelector(' + JSON.stringify(panel) + ')')
+    await click('insert delta quote from sidebar', "button.textContent.trim() === '放入输入框'", select(banner))
+    await until('render the handoff quote summary in the hero composer', () => evaluate(`
+      ${select(conversation + ' [contenteditable=true]')}?.textContent.includes(${JSON.stringify(thread.title)}) &&
+        ${select(conversation + ' [contenteditable=true]')}?.textContent.includes('议题交接')`))
+    await assertDelta(2)
+    await appendHandoff(3, 'Colleague update for prompt sync')
+    await evaluate("window.dispatchEvent(new Event('focus'))")
+    await until('show the next delta banner', () => evaluate(select(banner) + "?.textContent.includes('#3 Smoke B：')"))
+    await click('queue delta prompt from sidebar', "button.textContent.trim() === '一键同步增量（立即对齐）'", select(banner))
+    await assertDelta(3)
+    console.log('PASS hero sidebar banner, linked thread navigation, draft delta #2 and queued prompt delta #3')
+
+    await click('insert a full handoff quote', "button.textContent.trim() === '放入当前输入框'", select(panel))
+    await until('confirm full quote insertion', () => evaluate(select(panel) + "?.textContent.includes('已放入输入框。')"))
+    const previous = await links()
+    await click('create and sync a new session', "button.textContent.trim() === '新开会话带入'", select(panel))
     const targetSessionId = await until('bind newly created session', async () => {
-      const links = JSON.parse(await readFile(linksPath, 'utf8'))
-      return Object.keys(links).find(id => !Object.hasOwn(previous, id) && links[id].threadId === thread.id)
+      const current = await links()
+      return Object.keys(current).find(id => !Object.hasOwn(previous, id) && current[id].threadId === thread.id)
     })
-    const conversation = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
-    await until('navigate to new session', () => evaluate(
-      'document.querySelector(' + JSON.stringify(conversation) + ')?.getClientRects().length > 0'))
+    const target = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
+    await until('navigate to new session', () => evaluate(select(target) + '?.getClientRects().length > 0'))
     assert.equal(exceptions.length, 0, 'Uncaught browser exceptions')
     assert.equal(problems.filter(problem => /agent-relay|slots? .*not declared|missing service/i.test(problem)).length, 0,
       'DSH plugin service errors')
@@ -156,13 +180,13 @@ await withScratch('relay-web-smoke-', async temporary => {
   const home = join(temporary, 'dsh')
   const filesRoot = join(temporary, 'files')
   await mkdir(home, { mode: 0o700 })
-  const env = { ...process.env, DSH_HOME: home, TMPDIR: temporary, npm_config_cache: join(temporary, 'npm'),
+  const env = { ...process.env, TMPDIR: temporary, npm_config_cache: join(temporary, 'npm'),
     XDG_CACHE_HOME: join(temporary, 'cache'), XDG_DATA_HOME: join(temporary, 'data'), XDG_CONFIG_HOME: join(temporary, 'config') }
   delete env.AGENT_RELAY_TOKEN
   for (const key of Object.keys(env)) if (key.startsWith('DEEPSEEK_')) delete env[key]
   const processes = []
   const launch = (command, args, extra = {}) => {
-    const process = spawnLogged(command, args, { cwd: repository, env: { ...env, ...extra } })
+    const process = spawnLogged(command, args, { cwd: repository, env: { ...env, ...extra, DSH_HOME: home } })
     processes.unshift(process)
     return process
   }
@@ -247,11 +271,24 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.equal((await call('pollSync', session)).linked.behindCount, 0)
     console.log('PASS two skills, session RPCs, invalid session, strict session codec, single use and verified file sync')
 
+    async function appendHandoff(seq, conclusion) {
+      const response = await fetch(origin + '/api/v1/threads/' + receipt.thread.id + '/nodes', {
+        method: 'POST', signal: timeout(),
+        headers: { Authorization: 'Bearer ' + colleague.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+        body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion } }),
+      })
+      assert.equal(response.status, 201)
+      assert.equal((await response.json()).node.seq, seq)
+    }
+    await appendHandoff(2, draftConclusion)
+    const { linked } = await call('pollSync', session)
+    assert.deepEqual([linked.syncedSeq, linked.latestSeq, linked.behindCount], [1, 2, 1])
+
     const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
     const browser = launch(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
       '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + resolve(temporary, 'chrome'), 'about:blank'])
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot)
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff)
     assert.equal((await call('status', { sessionId: newSessionId })).linkedThread.threadId, receipt.thread.id)
     console.log('PASS live DSH browser clicked footer and thread, rendered boundary, nodes, picker and handoff quote, and created, linked and opened a new session with zero uncaught exceptions')
   } finally {

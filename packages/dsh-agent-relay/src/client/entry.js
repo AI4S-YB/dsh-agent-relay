@@ -17,23 +17,9 @@ const Client = {
     }
     function Dock({ sessionId, inputActions }) {
       const active = services.useActive()
-      const { linked } = services.usePoll(active === sessionId ? sessionId : undefined)
-      const job = useJob()
-      if (!linked?.behindCount) return null
-      const latest = linked.latestNode
-      function sync(deliver) {
-        const span = deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
-        job.run(signal => services.call('syncToSession', { sessionId, threadId: linked.threadId, mode: 'delta', deliver }, signal), value => {
-          if (deliver === 'draft') insertion(inputActions, value, span)
-          services.refresh()
-        })
-      }
-      return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, styles,
-        group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
-          (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
-        button('一键同步增量（立即对齐）', () => sync('prompt'), { disabled: job.busy }),
-        button('放入输入框', () => sync('draft'), { disabled: job.busy }), button('查看', () => services.open(sessionId, linked.threadId))),
-        notice(job.error, true))
+      const summary = services.usePoll(active === sessionId ? sessionId : undefined)
+      return h(DeltaBanner, { services, sessionId, inputActions, summary, dock: true,
+        onView: threadId => services.open(sessionId, threadId) })
     }
     function toolView(label) {
       return ({ phase, block, sessionId }) => {

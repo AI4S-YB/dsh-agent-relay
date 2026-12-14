@@ -30,13 +30,13 @@ pnpm start:server
 
 ## DSH 插件
 
-插件适用 DSH `0.2.2-rc.5`。在仓库根目录构建、检查和打包。
+插件适用 DSH `0.3.0-rc.1`。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。在仓库根目录构建、检查和打包。
 
 ```sh
 pnpm --filter @local/dsh-agent-relay build
 pnpm --filter @local/dsh-agent-relay pack:check
 npm pack --ignore-scripts ./packages/dsh-agent-relay
-dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.0.tgz" --ignore-scripts
+dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.1.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。

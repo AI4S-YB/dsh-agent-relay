@@ -79,20 +79,60 @@ window.__ModuleLoader__.load({
       return { ...state, run }
     }
 
+    function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock = false }) {
+      const job = useJob()
+      const { configured, linked } = summary
+      if (!configured || !(linked?.behindCount > 0)) return null
+      const latest = linked.latestNode
+      function sync(deliver) {
+        job.run(async signal => {
+          const span = deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
+          const value = await services.call('syncToSession', { sessionId, threadId: linked.threadId, mode: 'delta', deliver }, signal)
+          signal.throwIfAborted()
+          if (deliver === 'draft') insertion(inputActions, value, span)
+        }, () => services.refresh())
+      }
+      return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
+        group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
+          (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
+        button('一键同步增量（立即对齐）', () => sync('prompt'), { disabled: job.busy }),
+        button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
+        button('查看', () => onView(linked.threadId))),
+        notice(job.error, true))
+    }
+
     function createClientServices(ctx) {
+      const lifetime = new AbortController()
       let version = 0
       const listeners = new Set()
       const polls = new Map()
       const mounted = ctx.sidebarRight.mounted
+      const sessions = ctx.sessions.list
       const navigation = new Map()
       const emit = () => { version += 1; for (const listener of listeners) listener() }
-      const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener) }
+      const subscribe = listener => {
+        if (lifetime.signal.aborted) return noop
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      }
       const useVersion = () => React.useSyncExternalStore(subscribe, () => version)
-      const activeSession = () => mounted.getSnapshot()
-      const useActive = () => React.useSyncExternalStore(listener => mounted.subscribe(listener), activeSession)
+      const subscribeTo = store => listener => {
+        if (lifetime.signal.aborted) return noop
+        let listening = true
+        const unsubscribe = store.subscribe(() => { if (listening && !lifetime.signal.aborted) listener() })
+        return () => { listening = false; unsubscribe() }
+      }
+      const subscribeActive = subscribeTo(mounted)
+      const subscribeSessions = subscribeTo(sessions)
+      const activeSession = () => lifetime.signal.aborted ? undefined : mounted.getSnapshot()
+      const useActive = () => React.useSyncExternalStore(subscribeActive, activeSession)
+      const useSessions = () => React.useSyncExternalStore(subscribeSessions,
+        () => lifetime.signal.aborted ? undefined : sessions.getSnapshot())
       async function call(method, request, signal) {
-        const reply = await ctx.connection.rpc.call('/api', 'agentRelay/' + method, { args: { request } },
-          AbortSignal.any([signal, AbortSignal.timeout(180_000)]))
+        const requestSignal = AbortSignal.any([lifetime.signal, signal, AbortSignal.timeout(180_000)])
+        requestSignal.throwIfAborted()
+        const reply = await ctx.connection.rpc.call('/api', 'agentRelay/' + method, { args: { request } }, requestSignal)
+        requestSignal.throwIfAborted()
         if (!reply?.ok) throw new Error(reply?.error?.code ?? 'transport_unavailable')
         if (reply.value.outcome !== 'ok') throw new Error(reply.value.code)
         return reply.value
@@ -102,8 +142,10 @@ window.__ModuleLoader__.load({
         const abort = new AbortController()
         state.pending = abort
         try {
-          if (!state.status) state.status = await call('status', { sessionId }, abort.signal)
-          const summary = state.status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
+          const status = state.status ?? await call('status', { sessionId }, abort.signal)
+          abort.signal.throwIfAborted()
+          state.status = status
+          const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
           if (!abort.signal.aborted) state.value = { ...state.status, ...summary }
         } catch (error) {
           if (!abort.signal.aborted) state.value = { ...state.status, error: message(error) }
@@ -112,21 +154,21 @@ window.__ModuleLoader__.load({
           state.pending = null
           for (const listener of state.listeners) listener()
           clearTimeout(state.timer)
-          if (state.listeners.size && !document.hidden) state.timer = setTimeout(() => poll(sessionId, state),
+          if (!lifetime.signal.aborted && state.listeners.size && !document.hidden) state.timer = setTimeout(() => poll(sessionId, state),
             1000 * (state.status?.pollIntervalSeconds ?? 15))
         }
       }
       function usePoll(sessionId) {
         const get = () => polls.get(sessionId)?.value ?? emptySnapshot
         return React.useSyncExternalStore(React.useCallback(listener => {
-          if (!sessionId) return noop
+          if (!sessionId || lifetime.signal.aborted) return noop
           const state = polls.get(sessionId) ?? { listeners: new Set() }
           polls.set(sessionId, state)
           state.listeners.add(listener)
           void poll(sessionId, state)
           return () => {
             state.listeners.delete(listener)
-            if (state.listeners.size) return
+            if (state.listeners.size || polls.get(sessionId) !== state) return
             clearTimeout(state.timer)
             state.pending?.abort()
             state.pending = null
@@ -135,6 +177,7 @@ window.__ModuleLoader__.load({
         }, [sessionId]), get)
       }
       function refresh(reset = false) {
+        if (lifetime.signal.aborted) return
         for (const [sessionId, state] of polls) {
           clearTimeout(state.timer)
           if (reset) {
@@ -147,7 +190,6 @@ window.__ModuleLoader__.load({
         }
         emit()
       }
-      const unmount = mounted.subscribe(() => refresh())
       const focus = () => refresh()
       const visibility = () => {
         if (document.hidden) for (const state of polls.values()) clearTimeout(state.timer)
@@ -155,19 +197,28 @@ window.__ModuleLoader__.load({
       }
       ctx.on('connection/reset', () => refresh(true))
       ctx.effect(() => {
+        const unsubscribe = subscribeActive(() => refresh())
         window.addEventListener('focus', focus)
         document.addEventListener('visibilitychange', visibility)
         return () => {
-          unmount()
+          lifetime.abort()
+          unsubscribe()
           window.removeEventListener('focus', focus)
           document.removeEventListener('visibilitychange', visibility)
-          for (const state of polls.values()) { state.pending?.abort(); clearTimeout(state.timer) }
+          for (const state of polls.values()) {
+            state.pending?.abort()
+            state.pending = null
+            clearTimeout(state.timer)
+          }
           polls.clear()
+          listeners.clear()
+          navigation.clear()
         }
       })
-      return { call, refresh, useActive, usePoll, useVersion, activeSession, navigation,
+      return { call, refresh, useActive, useSessions, usePoll, useVersion, navigation,
         open(sessionId = activeSession(), threadId) {
-          if (sessionId && threadId) navigation.set(sessionId, { threadId })
+          if (!sessionId || sessionId !== activeSession()) return
+          if (threadId) navigation.set(sessionId, { threadId })
           ctx.sidebarRight.openTab(panelKind)
           emit()
         },
@@ -360,8 +411,7 @@ window.__ModuleLoader__.load({
       const [target, setTarget] = React.useState('')
       const [delivery, setDelivery] = React.useState('')
       const job = useJob()
-      const sessions = ctx.sessions.list
-      const sessionList = React.useSyncExternalStore(listener => sessions.subscribe(listener), () => sessions.getSnapshot())
+      const sessionList = services.useSessions()
       const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
         .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
       const request = { sessionId, threadId }
@@ -416,18 +466,22 @@ window.__ModuleLoader__.load({
       const summary = services.usePoll(sessionId)
       const configured = summary.configured
       const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null, revision)
+      function viewThread(id) {
+        setView('center')
+        setThread(id)
+      }
       React.useEffect(() => {
         const route = services.navigation.get(sessionId)
         if (!route) return
         services.navigation.delete(sessionId)
-        setView('center')
-        setThread(route.threadId)
+        viewThread(route.threadId)
       }, [revision, sessionId])
       const base = summary.serverUrl
       return h('section', { className: 'ar-panel', 'aria-label': '消息中心' }, styles,
         group(button('消息中心', () => { setView('center'); setThread(null) }, { 'aria-pressed': view === 'center' }),
           button('从当前会话打包发出', () => setView('pack'), { 'aria-pressed': view === 'pack' }),
           base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer' }, '打开完整 Web') : null),
+        h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
         notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
         notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
         configured && view === 'pack' ? h(Pack, { services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
@@ -463,23 +517,9 @@ window.__ModuleLoader__.load({
         }
         function Dock({ sessionId, inputActions }) {
           const active = services.useActive()
-          const { linked } = services.usePoll(active === sessionId ? sessionId : undefined)
-          const job = useJob()
-          if (!linked?.behindCount) return null
-          const latest = linked.latestNode
-          function sync(deliver) {
-            const span = deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
-            job.run(signal => services.call('syncToSession', { sessionId, threadId: linked.threadId, mode: 'delta', deliver }, signal), value => {
-              if (deliver === 'draft') insertion(inputActions, value, span)
-              services.refresh()
-            })
-          }
-          return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, styles,
-            group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
-              (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
-            button('一键同步增量（立即对齐）', () => sync('prompt'), { disabled: job.busy }),
-            button('放入输入框', () => sync('draft'), { disabled: job.busy }), button('查看', () => services.open(sessionId, linked.threadId))),
-            notice(job.error, true))
+          const summary = services.usePoll(active === sessionId ? sessionId : undefined)
+          return h(DeltaBanner, { services, sessionId, inputActions, summary, dock: true,
+            onView: threadId => services.open(sessionId, threadId) })
         }
         function toolView(label) {
           return ({ phase, block, sessionId }) => {
