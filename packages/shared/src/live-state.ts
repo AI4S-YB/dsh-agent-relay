@@ -13,15 +13,18 @@ export function emptyThreadLiveState(): ThreadLiveState {
 
 export function reduceThreadLiveState(
   prev: ThreadLiveState,
-  { seq, packet, files }: { seq: number; packet: HandoffPacketV1; files: readonly Omit<FileReference, 'nodeSeq'>[] },
+  { seq, packet, files }: { seq: number; packet: HandoffPacketV1; files: readonly (Omit<FileReference, 'nodeSeq'> & { replacedFileIds?: readonly string[] })[] },
 ): ThreadLiveState {
   const superseded = new Set(packet.supersedes?.map(item => item.targetSeq))
   const retain = <T extends { sourceSeq: number; supersededBySeq?: number }>(entry: T): T =>
     superseded.has(entry.sourceSeq) && entry.supersededBySeq === undefined
       ? { ...entry, supersededBySeq: seq }
       : { ...entry }
-  const latestFiles = new Map(prev.latestFiles.map(file => [file.filename, { ...file }]))
-  for (const file of files) latestFiles.set(file.filename, { ...file, nodeSeq: seq })
+  const latestFiles = new Map(prev.latestFiles.map(file => [file.fileId, { ...file }]))
+  for (const { replacedFileIds, ...file } of files) {
+    for (const id of replacedFileIds ?? []) latestFiles.delete(id)
+    latestFiles.set(file.fileId, { ...file, nodeSeq: seq })
+  }
 
   return {
     latestHandoffSeq: seq,

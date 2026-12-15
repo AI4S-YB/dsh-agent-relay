@@ -1,9 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
+import type { FormEvent, Ref } from 'react'
+import { flushSync } from 'react-dom'
+import { versionConflictTipSchema } from '@local/agent-relay-shared'
 import { Plus, Send } from 'lucide-react'
-import type { AppendNodeRequest, CreateThreadRequest, Thread, ThreadNode, ThreadResponse, User, UsersResponse } from '@local/agent-relay-shared'
+import type { AppendNodeRequest, CreateThreadRequest, Thread, ThreadNode, ThreadResponse, User, UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
 import { ApiError, api, json, message, mutationKey, requestKey, sendNode, threadPath } from './api.js'
-import type { Delivery } from './api.js'
+import type { Attachment, Delivery } from './api.js'
 import { DraftError, PacketFields, choices, field, packetFrom } from './packet.js'
 import { Attachments, Dialog, Feedback, MemberPicker } from './ui.js'
 
@@ -73,13 +75,27 @@ export function AddMembers({ thread, onSaved }: { thread: Thread; onSaved: () =>
   </>
 }
 
-type NewAttempt = { body: CreateThreadRequest; node?: AppendNodeRequest; files: File[] }
+function fileSummary(files: Attachment[]) {
+  return files.map(({ file, note }) => file.name + (note?.trim() ? ' · ' + note.trim() : '')).join('、')
+}
+
+function useTray() {
+  const [files, setFiles] = useState<Attachment[]>([])
+  const [conclusion, onConclusion] = useState('')
+  function update(next: Attachment[]) {
+    if (!conclusion.trim() || conclusion === fileSummary(files)) onConclusion(fileSummary(next))
+    setFiles(next)
+  }
+  return { files, update, packet: { conclusion, onConclusion } }
+}
+
+type NewAttempt = { body: CreateThreadRequest; node?: AppendNodeRequest; files: Attachment[] }
 
 export function NewThread({ user, onClose, onCreated }: { user: User; onClose: () => void; onCreated: (thread: Thread) => void }) {
   const directory = useUsers(true)
   const [selected, setSelected] = useState<string[]>([])
   const [initial, setInitial] = useState(false)
-  const [files, setFiles] = useState<File[]>([])
+  const tray = useTray()
   const [created, setCreated] = useState<Thread>()
   const [progress, setProgress] = useState('')
   const [error, setError] = useState('')
@@ -98,7 +114,7 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
         const title = field(data, 'title').trim()
         if (!created && !title) throw new DraftError('请填写议题标题。')
         const node = initial ? { kind: 'handoff' as const, packet: packetFrom(data) } : undefined
-        const attachments = node ? files : []
+        const attachments = node ? tray.files : []
         attempt = {
           body: { title, memberIds: selected, initialNode: attachments.length ? undefined : node },
           node: attachments.length || created ? node : undefined, files: attachments,
@@ -117,7 +133,8 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
         thread = result.thread
         setCreated(thread)
       }
-      if (attempt.node) await sendNode(thread.id, attempt.node, attempt.files, delivery.current, setProgress)
+      if (attempt.node) await sendNode(thread.id, { ...attempt.node, expectedMemberIds: thread.members.map(m => m.userId) },
+        attempt.files, delivery.current, setProgress)
       onCreated(thread)
     } catch (error) {
       const uncertain = mayBeCommitted(error) && (!thread || !!delivery.current.mutation)
@@ -146,8 +163,9 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
           <label className="choice"><input type="checkbox" checked={initial} onChange={event => setInitial(event.target.checked)} />同时发送首个交接节点</label>
         </>}
         <fieldset className="stack" disabled={!initial} hidden={!initial}>
-          <PacketFields users={recipients} />
-          <Attachments files={files} onChange={setFiles} />
+          <Attachments files={tray.files} onChange={tray.update} />
+          <p className="notice">文件交接 · 下游 Agent 可同步</p>
+          <PacketFields users={recipients} {...tray.packet} />
         </fieldset>
       </fieldset>
       <Feedback error={error} />
@@ -160,16 +178,60 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
   </Dialog>
 }
 
-export function Composer({ thread, nodes, userId, onSent }: { thread: Thread; nodes: ThreadNode[]; userId: string; onSent: () => void }) {
+export type ReplaceFile = (target: VaultFile) => void
+
+export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
+  thread: Thread; nodes: ThreadNode[]; userId: string; onSent: () => void; targets: VaultFile[]; ref: Ref<ReplaceFile>
+}) {
   const [mode, setMode] = useState<'note' | 'handoff'>('note')
-  const [files, setFiles] = useState<File[]>([])
+  const tray = useTray()
+  const { files } = tray
+  const [target, setTarget] = useState<VaultFile>()
+  const [conflict, setConflict] = useState<{ file: File; tip: VersionConflictTip }>()
+  const form = useRef<HTMLFormElement>(null)
+  const explicitNote = useRef(false)
+  const audience = useRef<string[] | undefined>(undefined)
   const [error, setError] = useState('')
   const [progress, setProgress] = useState('')
   const [retry, setRetry] = useState(false)
   const [version, setVersion] = useState(0)
-  const pending = useRef<{ node: AppendNodeRequest; files: File[] }>(null)
+  const pending = useRef<{ node: AppendNodeRequest; files: Attachment[] }>(null)
   const delivery = useRef<Delivery>({ uploads: new WeakMap() })
   const members = thread.members.map(member => member.user)
+
+  useImperativeHandle(ref, () => file => {
+    if (progress || retry) return
+    setTarget(file)
+    const picker = form.current?.querySelector<HTMLInputElement>('input[type=file]')
+    picker?.focus()
+    picker?.scrollIntoView({ block: 'center' })
+  })
+
+  function changeFiles(next: Attachment[]) {
+    if (next.length > files.length) {
+      if (!explicitNote.current) setMode('handoff')
+      if (target && !files.some(entry => entry.replacesFileId === target.fileId)) {
+        next[files.length].replacesFileId = target.fileId
+      }
+      setTarget(undefined)
+      audience.current ??= members.map(member => member.id)
+    }
+    if (!next.length) {
+      explicitNote.current = false
+      audience.current = undefined
+    }
+    setConflict(undefined)
+    tray.update(next)
+  }
+
+  function recover(replacesFileId?: string) {
+    if (!conflict) return
+    const next = files.map(item => item.file === conflict.file ? { ...item, replacesFileId } : item)
+    delivery.current.mutation = undefined
+    // Submit the current form, including edits made after the conflict.
+    flushSync(() => changeFiles(next))
+    form.current?.requestSubmit()
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -178,11 +240,12 @@ export function Composer({ thread, nodes, userId, onSent }: { thread: Thread; no
     let attempt = retry ? pending.current : null
     if (!attempt) {
       try {
-        const bodyText = field(data, 'note')
+        const bodyText = field(data, 'note') || fileSummary(files)
         if (mode === 'note' && !bodyText.trim()) throw new DraftError('请填写回复内容。')
         const node: AppendNodeRequest = mode === 'note'
           ? { kind: 'note', bodyText, mentions: choices(data, 'mentions') }
           : { kind: 'handoff', packet: packetFrom(data) }
+        node.expectedMemberIds = audience.current ?? members.map(member => member.id)
         attempt = { node, files }
       } catch (error) {
         setError(error instanceof DraftError ? error.message : message(error))
@@ -190,17 +253,39 @@ export function Composer({ thread, nodes, userId, onSent }: { thread: Thread; no
       }
     }
     pending.current = attempt
+    setConflict(undefined)
+    setError('')
     setProgress('正在准备发送')
     try {
       await sendNode(thread.id, attempt.node, attempt.files, delivery.current, setProgress)
       delivery.current = { uploads: new WeakMap() }
       pending.current = null
       setVersion(value => value + 1)
-      setFiles([])
+      changeFiles([])
+      tray.packet.onConclusion('')
+      setTarget(undefined)
       setRetry(false)
       setMode('note')
       onSent()
     } catch (error) {
+      if (error instanceof ApiError && error.code === 'version_conflict') {
+        const details = error.details as { fileId?: string; currentTip?: unknown } | undefined
+        const tip = versionConflictTipSchema.safeParse(details?.currentTip)
+        const item = attempt.files.find(entry => delivery.current.uploads.get(entry.file)?.id === details?.fileId)
+        if (tip.success && item && details?.fileId) {
+          setRetry(false)
+          setConflict({ file: item.file, tip: tip.data })
+          onSent()
+          return
+        }
+      }
+      if (error instanceof ApiError && error.code === 'audience_changed') {
+        audience.current = undefined
+        onSent()
+        setRetry(false)
+        setError('议题成员已变更。请核对成员列表后重新发送。')
+        return
+      }
       const uncertain = mayBeCommitted(error) && !!delivery.current.mutation
       setRetry(uncertain)
       setError(uncertain ? '发送结果未确认。请沿用原内容重试。' : message(error))
@@ -209,20 +294,38 @@ export function Composer({ thread, nodes, userId, onSent }: { thread: Thread; no
     }
   }
 
-  return <form key={version} className="composer stack" aria-label="发送节点" onSubmit={submit}>
+  return <form ref={form} key={version} className="composer stack" aria-label="发送节点" onSubmit={submit}>
     <fieldset className="stack" disabled={!!progress || retry}>
+      {target && <div className="notice">下一个附件将替换 {target.filename} (v{target.versionNo})
+        <button className="button" type="button" onClick={() => setTarget(undefined)}>取消替换</button></div>}
+      <Attachments files={files} onChange={changeFiles} targets={targets} />
       <div className="segmented" role="group" aria-label="发送方式">
-        <button type="button" aria-pressed={mode === 'note'} onClick={() => setMode('note')}>轻回复</button>
-        <button type="button" aria-pressed={mode === 'handoff'} onClick={() => setMode('handoff')}>发交接节点</button>
+        <button type="button" aria-pressed={mode === 'note'} onClick={() => {
+          explicitNote.current = files.length > 0
+          setMode('note')
+        }}>轻回复（仅人看）</button>
+        <button type="button" aria-pressed={mode === 'handoff'} onClick={() => {
+          explicitNote.current = false
+          setMode('handoff')
+        }}>文件交接</button>
       </div>
+      <p role="status" className={mode === 'handoff' ? 'notice' : 'notice human'}>
+        {mode === 'handoff' ? '文件交接 · 下游 Agent 可同步' : '仅人看 · 不入 Agent 上下文'}
+      </p>
       <fieldset className="stack" disabled={mode !== 'note'} hidden={mode !== 'note'}>
         <label className="sr-only" htmlFor="note-box">回复内容</label>
-        <textarea id="note-box" name="note" rows={3} required placeholder="回复同事。轻回复不进入 Agent 上下文。" />
+        <textarea id="note-box" name="note" rows={3} required={!files.length} placeholder="回复同事。轻回复不进入 Agent 上下文。" />
         <details className="field-section"><summary>@ 成员</summary><MemberPicker users={members.filter(member => member.id !== userId)} name="mentions" mention empty="议题暂无其他成员。" /></details>
       </fieldset>
-      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={members} nodes={nodes} /></fieldset>
-      <Attachments files={files} onChange={setFiles} />
+      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={members} nodes={nodes} {...tray.packet} /></fieldset>
     </fieldset>
+    {conflict && <div role="alert" className="notice human stack">
+      <p>{conflict.tip.authorDisplayName} 已发布 {conflict.tip.filename} v{conflict.tip.versionNo} (#{conflict.tip.nodeSeq})。请选择如何发送 {conflict.file.name}。</p>
+      <div className="form-actions">
+        <button type="button" className="button" onClick={() => recover(conflict.tip.fileId)}>基于最新 v{conflict.tip.versionNo} 提交为 v{conflict.tip.versionNo + 1}</button>
+        <button type="button" className="button" onClick={() => recover()}>改为独立新文件发送</button>
+      </div>
+    </div>}
     <Feedback error={error} />
     <div className="form-actions">
       {progress && <span className="muted" role="status">{progress}…</span>}

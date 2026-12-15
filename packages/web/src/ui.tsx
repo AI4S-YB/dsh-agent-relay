@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Check, Copy, GitPullRequestArrow, Paperclip, X } from 'lucide-react'
-import type { User } from '@local/agent-relay-shared'
+import type { Attachment } from './api.js'
+import type { User, VaultFile } from '@local/agent-relay-shared'
 
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -91,19 +92,38 @@ export function MemberPicker({ users, name, empty = '没有可选成员', mentio
   </div> : <p className="muted">{empty}</p>
 }
 
-export function Attachments({ files, onChange }: { files: File[]; onChange: (files: File[]) => void }) {
-  return <div className="attachments">
-    <label className="file-picker"><Paperclip size={17} />添加附件
-      <input type="file" multiple onChange={event => {
-        onChange([...files, ...Array.from(event.currentTarget.files ?? [])])
-        event.currentTarget.value = ''
-      }} />
-    </label>
+export function Attachments({ files, onChange, targets }: {
+  files: Attachment[]; onChange: (files: Attachment[]) => void; targets?: VaultFile[]
+}) {
+  function update(index: number, patch: Partial<Attachment>) {
+    onChange(files.map((entry, i) => i === index ? { ...entry, ...patch } : entry))
+  }
+  return <section className="attachments">
+    <div className="tray-head">
+      <h3>待发附件托盘 <small>{files.length} 件 · {formatSize(files.reduce((sum, item) => sum + item.file.size, 0))}</small></h3>
+      <label className="file-picker"><Paperclip size={17} />添加附件
+        <input type="file" multiple onChange={event => {
+          const added = Array.from(event.currentTarget.files ?? [], file => ({ file }))
+          if (added.length) onChange([...files, ...added])
+          event.currentTarget.value = ''
+        }} />
+      </label>
+    </div>
     {files.length > 0 && <ul className="file-picks">
-      {files.map((file, index) => <li key={index}>
-        <span>{file.name} <small>{formatSize(file.size)}</small></span>
+      {files.map(({ file, note, replacesFileId }, index) => <li key={index}>
+        <strong>{file.name} <small>{formatSize(file.size)}</small></strong>
+        {targets && <label>发布方式<select value={replacesFileId ?? ''} onChange={event => update(index, { replacesFileId: event.target.value || undefined })}>
+          <option value="">新文件</option>
+          {replacesFileId && !targets.some(item => item.fileId === replacesFileId) &&
+            <option value={replacesFileId}>原版已更新，提交时核对版本</option>}
+          {targets.map(target => <option key={target.fileId} value={target.fileId}
+            disabled={files.some((entry, i) => i !== index && entry.replacesFileId === target.fileId)}>
+            替换 {target.filename} (v{target.versionNo}) · #{target.nodeSeq} · {target.fileId.slice(-6)}
+          </option>)}
+        </select></label>}
+        <label>改动说明<input value={note ?? ''} placeholder="可选" onChange={event => update(index, { note: event.target.value })} /></label>
         <button type="button" className="icon-button" aria-label={`移除 ${file.name}`} onClick={() => onChange(files.filter((_, i) => i !== index))}><X size={16} /></button>
       </li>)}
     </ul>}
-  </div>
+  </section>
 }

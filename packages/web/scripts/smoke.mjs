@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -8,7 +9,7 @@ import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
-const modules = join(root, 'node_modules')
+const modules = join(root, 'packages/web/node_modules')
 let temp
 let child
 let exited
@@ -105,8 +106,155 @@ async function login(username) {
   const { user } = await expectJson(response, 200)
   assert.equal(user.username, username)
   assert.match(cookie ?? '', /^agent_relay_session=/)
-  return { user, call: (path, options = {}) => request(path, { ...options, headers: { ...options.headers, Cookie: cookie } }) }
+  return { user, cookie, call: (path, options = {}) => request(path, { ...options, headers: { ...options.headers, Cookie: cookie } }) }
 }
+
+// Runs inside the built SPA. A second writer advances the same series before submit.
+async function exerciseVault() {
+  const get = selector => document.querySelector(selector)
+  const all = selector => Array.from(document.querySelectorAll(selector))
+  const wait = async (label, check) => {
+    for (let i = 0; i < 200; i++) {
+      if (check()) return
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    throw new Error(label + ': ' + document.body.innerText.slice(-600))
+  }
+  const change = (selector, value) => {
+    const input = get(selector)
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const click = text => {
+    const button = all('button,summary').find(item => item.textContent.includes(text) && item.getClientRects().length)
+    if (!button || button.disabled) throw new Error('Unavailable control ' + text)
+    button.click()
+  }
+  async function add(name, replace = false) {
+    if (replace) {
+      click('上传新版')
+      await wait('replacement target', () => get('.composer').innerText.includes('下一个附件将替换'))
+    }
+    const input = get('.composer input[type=file]')
+    const data = new DataTransfer()
+    data.items.add(new File([name], name))
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+    await wait('auto handoff ' + name, () => get('.composer [aria-pressed=true]')?.textContent === '文件交接' &&
+      get('[name=conclusion]').value.includes(name))
+    if (replace && !get('.file-picks select').value) throw new Error('No replacement selected')
+  }
+  const path = '/api/v1' + location.pathname
+  async function advance() {
+    const predecessor = get('.file-picks select').value
+    const upload = await fetch(path + '/files', { method: 'POST', body: 'concurrent',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': 'concurrent.txt', 'Idempotency-Key': crypto.randomUUID() } })
+    const { file } = await upload.json()
+    const published = await fetch(path + '/nodes', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion: 'concurrent' },
+        attachments: [{ fileId: file.id, replacesFileId: predecessor }] }) })
+    if (!published.ok) throw new Error('Concurrent publication failed')
+  }
+  await wait('empty vault', () => get('.vault')?.innerText.includes('暂无已发布文件'))
+  await add('report.txt')
+  change('.file-picks input', 'review')
+  await wait('auto summary', () => get('[name=conclusion]').value.includes('review'))
+  click('外部路径引用')
+  change('[name=ref-path-0]', '/work/external')
+  change('[name=ref-host-0]', 'lab')
+  click('发送交接')
+  await wait('published v1', () => get('.vault').innerText.includes('v1') && get('.refs')?.innerText.includes('/work/external'))
+  if (!get('.vault').innerText.includes('交接文件') || !get('.vault').innerText.includes('review')) throw new Error('Missing file labels')
+  await add('renamed.txt', true)
+  await add('extra.txt', true)
+  if (all('.file-picks select')[1].value !== '') throw new Error('Replacement target assigned twice')
+  get('[aria-label="移除 extra.txt"]').click()
+  await wait('remove extra', () => all('.file-picks select').length === 1)
+  click('轻回复（仅人看）')
+  await wait('note warning', () => get('.composer').innerText.includes('仅人看 · 不入 Agent 上下文'))
+  change('#note-box', 'for humans')
+  click('发送回复')
+  await wait('human v2', () => get('.vault').innerText.includes('Agent 当前仍使用较早交接版') && get('.vault').innerText.includes('v2'))
+  click('历史（2 版）')
+  await wait('version history', () => all('.file-history .vault-row').length === 2 && get('.file-history').innerText.includes('report.txt'))
+  await add('rebased.txt', true)
+  await advance()
+  click('发送交接')
+  await wait('conflict', () => get('.composer [role=alert]')?.innerText.includes('concurrent.txt v3 (#3)'))
+  await wait('refresh after conflict', () => get('.series > .vault-row')?.innerText.includes('v3') &&
+    get('.timeline [aria-label="节点 #3"]') && get('[name=conclusion]').value.includes('rebased.txt'))
+  click('基于最新 v3 提交为 v4')
+  await wait('rebase', () => get('.series > .vault-row')?.innerText.includes('v4'))
+  await add('independent.txt', true)
+  await advance()
+  click('发送交接')
+  await wait('second conflict', () => get('.composer [role=alert]')?.innerText.includes('v5'))
+  click('改为独立新文件发送')
+  await wait('independent', () => all('.series').length === 2 && get('.series > .vault-row').innerText.includes('independent.txt'))
+  return all('.series > .vault-row .tag:first-of-type').map(el => el.textContent)
+}
+
+test('built browser vault, automatic handoff, refs, note history and both conflict recoveries', { timeout: 60000 }, async t => {
+  const owner = await login('leader_a')
+  const { thread } = await expectJson(await owner.call('/api/v1/threads', post({ title: '文件协作' })), 201)
+  const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
+  const browser = spawn(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
+    '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + join(temp, 'chrome'), 'about:blank'],
+    { stdio: ['ignore', 'ignore', 'pipe'] })
+  const closed = once(browser, 'close')
+  t.after(async () => {
+    browser.kill()
+    await closed
+  })
+  const socket = await new Promise((resolve, reject) => {
+    browser.once('error', reject)
+    browser.once('exit', () => reject(new Error('Chrome exited before startup')))
+    browser.stderr.setEncoding('utf8').on('data', chunk => {
+      const url = chunk.match(/DevTools listening on (ws:\/\/\S+)/)?.[1]
+      if (url) resolve(new URL(url))
+    })
+  })
+  const page = await fetch('http://' + socket.host + '/json/new?about:blank', { method: 'PUT' }).then(res => res.json())
+  const ws = new WebSocket(page.webSocketDebuggerUrl)
+  await once(ws, 'open')
+  let id = 0
+  function send(method, params) {
+    return new Promise((resolve, reject) => {
+      const requestId = ++id
+      function receive(event) {
+        const data = JSON.parse(event.data)
+        if (data.id !== requestId) return
+        ws.removeEventListener('message', receive)
+        if (data.error) reject(new Error(data.error.message))
+        else resolve(data.result)
+      }
+      ws.addEventListener('message', receive)
+      ws.send(JSON.stringify({ id: requestId, method, params }))
+    })
+  }
+  try {
+    const [name, value] = owner.cookie.split('=')
+    assert.ok((await send('Network.setCookie', { name, value, url: origin })).success)
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await send('Page.enable')
+    const loaded = new Promise(resolve => ws.addEventListener('message', event => {
+      if (JSON.parse(event.data).method === 'Page.loadEventFired') resolve()
+    }))
+    await send('Page.navigate', { url: origin + '/threads/' + thread.id })
+    await loaded
+    const result = await send('Runtime.evaluate', { expression: '(' + exerciseVault + ')()', awaitPromise: true, returnByValue: true })
+    assert.equal(result.exceptionDetails?.exception?.description, undefined)
+    assert.deepEqual(result.result.value, ['v1', 'v5'])
+    const detail = await expectJson(await owner.call('/api/v1/threads/' + thread.id), 200)
+    assert.deepEqual(detail.nodes.map(node => node.kind), ['handoff', 'note', 'handoff', 'handoff', 'handoff', 'handoff'])
+    assert.equal(detail.nodes[0].packet.refs[0].host, 'lab')
+    assert.equal(detail.thread.liveState.latestFiles.length, 2)
+  } finally {
+    ws.close()
+  }
+})
 
 test('cookie login, token, attachment-backed handoff, note, unread, download, revoke and logout', async () => {
   assert.deepEqual(await expectJson(await request('/auth/mode'), 200), {

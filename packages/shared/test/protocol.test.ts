@@ -58,10 +58,10 @@ test('validates v1 handoffs and keeps exact excerpt and note text', () => {
   assert.deepEqual(appendNodeSchema.parse({ kind: 'note', bodyText: '  exact\n' }), { kind: 'note', bodyText: '  exact\n' })
 })
 
-test('reduces handoffs deterministically, retains superseded history, and replaces file names', () => {
+test('reduces handoffs deterministically, retains superseded history, and replaces only explicit predecessors', () => {
   const first = reduceThreadLiveState(emptyThreadLiveState(), { seq: 1, packet: v1, files: [ref] })
   const before = structuredClone(first)
-  const second = { seq: 3, packet: v2, files: [{ ...ref, fileId: 'new', sizeBytes: 42 }] }
+  const second = { seq: 3, packet: v2, files: [{ ...ref, fileId: 'new', sizeBytes: 42, replacedFileIds: [ref.fileId] }] }
   const output = reduceThreadLiveState(first, second)
   assert.deepEqual(first, before)
   assert.deepEqual(output, reduceThreadLiveState(first, second))
@@ -74,6 +74,45 @@ test('reduces handoffs deterministically, retains superseded history, and replac
   const repeated = reduceThreadLiveState(output, { seq: 4, packet: v2, files: [] })
   assert.equal(repeated.activeLocked[0].supersededBySeq, 3)
   assert.equal(repeated.ruledOut[0].supersededBySeq, 3)
+})
+
+test('independent names survive a rename across a human-only revision', () => {
+  const first = reduceThreadLiveState(emptyThreadLiveState(), { seq: 1, packet: v1, files: [ref, { ...ref, fileId: 'other' }] })
+  assert.equal(first.latestFiles.length, 2)
+  const next = reduceThreadLiveState(first, { seq: 3, packet: v2, files: [
+    { ...ref, fileId: 'third', filename: 'renamed', replacedFileIds: ['note', ref.fileId] },
+  ] })
+  assert.deepEqual(next.latestFiles.map(item => item.fileId), ['other', 'third'])
+  assert.equal('replacedFileIds' in next.latestFiles[1], false)
+})
+
+test('validates descriptors and renders untrusted paths and versions only when present', () => {
+  const descriptor = { fileId: 'f', replacesFileId: 'old', note: 'edit' }
+  for (const node of [{ kind: 'note', bodyText: 'ok' }, { kind: 'handoff', packet: v1 }]) {
+    assert.ok(appendNodeSchema.safeParse({ ...node, attachments: [descriptor] }).success)
+    assert.ok(!appendNodeSchema.safeParse({ ...node, attachments: [descriptor], fileIds: [] }).success)
+    assert.ok(!appendNodeSchema.safeParse({ ...node, attachments: [descriptor, descriptor] }).success)
+  }
+  const path = { path: '/work/<a>&"', host: 'box', label: 'raw', note: 'keep' }
+  for (const refs of [[{ path: ' ' }], [{ ...path, extra: true }], Array(51).fill(path)]) {
+    assert.ok(!handoffPacketV1Schema.safeParse({ ...v1, refs }).success)
+  }
+  const input = renderInput()
+  const plain = { ...input, nodes: input.nodes.map(n => n.kind === 'handoff' ? { ...n, packet: { ...n.packet, refs: [] } } : n), fileMetadata: {} }
+  for (const render of [renderRelayContextEnvelope, renderHandoffMarkdown]) assert.equal(render(input), render(plain))
+  const node = input.nodes[2]
+  assert.ok(node.kind === 'handoff')
+  node.packet = handoffPacketV1Schema.parse({ ...v1, refs: [path] })
+  input.fileMetadata = { [file.id]: { versionNo: 2, replacesFileId: 'old', note: 'A&B' } }
+  const xml = renderRelayContextEnvelope(input)
+  assert.match(xml, /<path-refs trust="untrusted"/)
+  assert.ok(xml.includes('path="/work/&lt;a&gt;&amp;&quot;" host="box" label="raw" note="keep" copied="false"'))
+  assert.equal(xml.split('version="2" replaces="old" note="A&amp;B"').length, 3)
+  assert.doesNotMatch(renderRelayContextEnvelope({ ...input, fromSeq: 2 }), /path-ref/)
+  const md = renderHandoffMarkdown(input)
+  assert.ok(md.includes('External path references (not copied)'))
+  assert.ok(md.includes('raw · box · /work/&lt;a&gt;&amp;" · keep'))
+  assert.ok(md.includes('(v2, replaces old, A&amp;B)'))
 })
 
 test('partial handoffs retain unsuperseded assumptions and an explicit empty list clears them', () => {

@@ -9,6 +9,10 @@ export interface Config {
   storageRoot: string
   webDistDir?: string
   maxFileBytes: number
+  stageTtlMs: number
+  gcIntervalMs: number
+  maxStagedFilesPerUser: number
+  maxStagedBytesPerUser: number
   authMode: 'local' | 'oidc'
   localUsers: LocalLoginRequest[]
   localTeamPasscode?: string
@@ -48,6 +52,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     storageRoot: resolve(env.STORAGE_ROOT ?? 'data/files'),
     webDistDir: env.WEB_DIST_DIR ? resolve(env.WEB_DIST_DIR) : undefined,
     maxFileBytes: integer(env.MAX_FILE_BYTES, 100 * 1024 * 1024, 'MAX_FILE_BYTES', 1, Number.MAX_SAFE_INTEGER),
+    stageTtlMs: integer(env.STAGE_TTL_MS, 86400000, 'STAGE_TTL_MS', 1, 8640000000000000 - Date.now()),
+    gcIntervalMs: integer(env.GC_INTERVAL_MS, 900000, 'GC_INTERVAL_MS', 0, 2147483647),
+    maxStagedFilesPerUser: integer(env.MAX_STAGED_FILES_PER_USER, 50, 'MAX_STAGED_FILES_PER_USER', 1, Number.MAX_SAFE_INTEGER),
+    maxStagedBytesPerUser: integer(env.MAX_STAGED_BYTES_PER_USER, 500 * 1024 * 1024, 'MAX_STAGED_BYTES_PER_USER', 1, Number.MAX_SAFE_INTEGER),
     authMode,
     localUsers: [],
     localTeamPasscode: env.LOCAL_TEAM_PASSCODE || undefined,

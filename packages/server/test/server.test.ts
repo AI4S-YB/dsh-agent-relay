@@ -10,9 +10,11 @@ import { serve } from '@hono/node-server'
 import {
   apiTokenSchema, authModeSchema, errorResponseSchema, fileResponseSchema, membersResponseSchema, nodeResponseSchema,
   nodesResponseSchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema, threadsResponseSchema,
-  tokenResponseSchema, tokensResponseSchema, userResponseSchema, usersResponseSchema,
+  threadFilesResponseSchema, versionConflictTipSchema, tokenResponseSchema, tokensResponseSchema, userResponseSchema, usersResponseSchema,
 } from '@local/agent-relay-shared'
 import type { HandoffPacketV1 } from '@local/agent-relay-shared'
+import Database from 'better-sqlite3'
+import { openDatabase } from '../src/database.js'
 import { createApp } from '../src/app.js'
 import { readConfig } from '../src/config.js'
 
@@ -30,7 +32,7 @@ const revised: HandoffPacketV1 = {
 }
 
 async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, web = false) {
-  const parent = fileURLToPath(new URL('../../../.local/', import.meta.url))
+  const parent = fileURLToPath(new URL('../dist/', import.meta.url))
   await mkdir(parent, { recursive: true })
   const dir = await mkdtemp(join(parent, 'test-'))
   let close: (() => void) | undefined
@@ -46,7 +48,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, web = false)
     await writeFile(join(webDistDir, 'main.js'), 'console.log("relay");')
   }
   const config = readConfig({
-    DEV_AUTH_BYPASS: 'true', SQLITE_PATH: join(dir, 'relay.sqlite'), STORAGE_ROOT: storageRoot,
+    GC_INTERVAL_MS: '0', DEV_AUTH_BYPASS: 'true', SQLITE_PATH: join(dir, 'relay.sqlite'), STORAGE_ROOT: storageRoot,
     WEB_DIST_DIR: web ? webDistDir : undefined, ...env,
   })
   const errors: Error[] = []
@@ -294,7 +296,7 @@ test('membership gates all thread and file routes and newly added members can sy
   const { file } = fileResponseSchema.parse(await (await f.upload(`${path}/files`, 'private', 'private-file')).json())
   const headers = dev('member_b')
   const blocked = [
-    f.request(path, { headers }), f.request(`${path}/nodes`, { headers }),
+    f.request(path, { headers }), f.request(`${path}/nodes`, { headers }), f.request(`${path}/files`, { headers }),
     f.request(`${api}/files/${file.id}/download`, { headers }), f.request(`${api}/files/${file.id}/download`, { headers, method: 'HEAD' }),
     f.json(path, { title: 'No' }, { headers, method: 'PATCH' }), f.json(`${path}/members`, {}, { headers }),
     f.json(`${path}/read`, {}, { headers }), f.json(`${path}/nodes`, {}, { headers }),
@@ -313,16 +315,29 @@ test('membership gates all thread and file routes and newly added members can sy
   assert.equal(membersResponseSchema.parse(await invite.json()).members.length, 2)
   assert.equal((await f.json(`${path}/members`, { memberIds: [user.id] }, args)).status, 409)
   assert.equal((await f.json(`${path}/members`, { memberIds: [user.id] }, { headers: dev() })).status, 200)
+  for (const actor of [dev(), headers]) {
+    assert.deepEqual(threadDetailResponseSchema.parse(await (await f.request(path, { headers: actor })).json()).files, [])
+    assert.deepEqual(threadFilesResponseSchema.parse(await (await f.request(path + '/files', { headers: actor })).json()).items, [])
+    for (const method of ['GET', 'HEAD']) {
+      assert.equal((await f.request(`${api}/files/${file.id}/download`, { headers: actor, method })).status, 404)
+    }
+  }
+  const node = { kind: 'handoff', packet, fileIds: [file.id] }
+  await failure(await f.json(path + '/nodes', node, { headers, key: 'steal' }), 409, 'file_claim_conflict')
+  await failure(await f.json(path + '/nodes', { ...node, expectedMemberIds: [thread.createdBy] },
+    { headers: dev(), key: 'stale' }), 409, 'audience_changed')
+  assert.equal((await f.json(path + '/nodes', { ...node, expectedMemberIds: [user.id, thread.createdBy, user.id] },
+    { headers: dev(), key: 'publish' })).status, 201)
   const allowed = await f.request(`${api}/files/${file.id}/download`, { headers })
   assert.equal(allowed.status, 200)
   assert.equal(await allowed.text(), 'private')
   const read = (lastReadSeq: number, key?: string) => f.json(`${path}/read`, { lastReadSeq }, { headers, key })
-  assert.deepEqual(await (await read(300, 'read')).json(), { lastReadSeq: 1 })
-  assert.deepEqual(await (await read(0)).json(), { lastReadSeq: 1 })
+  assert.deepEqual(await (await read(300, 'read')).json(), { lastReadSeq: 2 })
+  assert.deepEqual(await (await read(0)).json(), { lastReadSeq: 2 })
   assert.equal((await read(0, 'read')).status, 409)
   const summary = syncSummarySchema.parse(await (await f.request(`${api}/sync/summary?threadIds=unknown,${thread.id}`, { headers })).json())
   assert.equal(summary.totalUnreadNodes, 0)
-  assert.equal(summary.threads[0].lastReadSeq, 1)
+  assert.equal(summary.threads[0].lastReadSeq, 2)
 })
 
 test('failed creation and node attachment roll back every database change', async t => {
@@ -345,7 +360,8 @@ test('failed creation and node attachment roll back every database change', asyn
   assert.equal((await f.json(`${path}/nodes`, { kind: 'handoff', packet: revised }, args)).status, 400)
   assert.equal((await f.json(`${path}/nodes`, { ...base, fileIds: [file.id, other.id] }, args)).status, 409)
   const detail = threadDetailResponseSchema.parse(await (await f.request(path, { headers: dev() })).json())
-  assert.equal(detail.files[0].nodeId, null)
+  assert.deepEqual(detail.files, [])
+  assert.equal(f.db.prepare('SELECT node_id FROM node_files WHERE id = ?').pluck().get(file.id), null)
   assert.equal(detail.thread.latestSeq, 0)
   assert.deepEqual(detail.nodes, [])
   assert.equal((await f.json(`${path}/nodes`, { ...base, fileIds: [file.id] }, args)).status, 201)
@@ -353,6 +369,207 @@ test('failed creation and node attachment roll back every database change', asyn
   assert.equal((await f.request(`${path}/nodes?sinceSeq=9007199254740992`, { headers: dev() })).status, 400)
   assert.equal((await f.upload(`${path}/files`, 'x', '')).status, 400)
   assert.equal((await f.json(`${path}/nodes`, base, { headers: dev() })).status, 400)
+})
+
+async function failure(response: Response, status: number, code: string) {
+  assert.equal(response.status, status)
+  const { error } = errorResponseSchema.parse(await response.json())
+  assert.equal(error.code, code)
+  return error.details
+}
+
+async function vaultFixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
+  const f = await fixture(t, env)
+  const { user } = userResponseSchema.parse(await (await f.request(api + '/me', { headers: dev('member_b') })).json())
+  const thread = await f.create('vault', { title: 'Review', memberIds: [user.id] })
+  const path = api + '/threads/' + thread.id
+  const files = path + '/files'
+  const headers = dev()
+  const stage = async (key: string, filename = 'report.pdf') =>
+    fileResponseSchema.parse(await (await f.upload(files, key, key, { 'X-Filename': filename })).json()).file.id
+  const append = (key: string, attachments: object[], extra = {}) =>
+    f.json(path + '/nodes', { kind: 'handoff', packet, attachments, ...extra }, { headers, key })
+  const list = async (query = '') => threadFilesResponseSchema.parse(await (await f.request(files + query, { headers })).json())
+  const detail = async () => threadDetailResponseSchema.parse(await (await f.request(path, { headers })).json())
+  return { ...f, path, files, headers, stage, append, list, detail, thread }
+}
+
+test('only owners archive and reopen, members can still read archived publications', async t => {
+  const f = await vaultFixture(t)
+  const member = dev('member_b')
+  const patch = (status: string, headers = member) => f.json(f.path, { status }, { headers, method: 'PATCH' })
+  const fileId = await f.stage('one')
+  const publish = () => f.append('publish', [{ fileId }])
+  const invite = () => f.json(f.path + '/members', { memberIds: [f.thread.createdBy] }, { headers: member, key: 'invite' })
+  assert.equal((await publish()).status, 201)
+  assert.equal((await invite()).status, 200)
+  assert.equal((await patch('resolved')).status, 200)
+  await failure(await patch('archived'), 403, 'forbidden')
+  assert.equal((await patch('archived', dev())).status, 200)
+  await failure(await patch('open'), 403, 'forbidden')
+  assert.equal((await publish()).status, 201)
+  assert.equal((await invite()).status, 200)
+  assert.equal((await f.detail()).thread.latestSeq, 1)
+  for (const res of [
+    await f.json(f.path + '/members', { memberIds: [f.thread.createdBy] }, { headers: member }),
+    await f.upload(f.files, 'x', 'blocked'), await f.append('blocked', [{ fileId }]),
+  ]) await failure(res, 409, 'thread_archived')
+  for (const path of [f.path, f.path + '/nodes', f.files, api + '/files/' + fileId + '/download']) {
+    const res = await f.request(path, { headers: member })
+    assert.equal(res.status, 200)
+    await res.text()
+  }
+  assert.equal((await patch('open', dev())).status, 200)
+  assert.equal((await f.append('unblocked', [])).status, 201)
+})
+
+test('vault uses explicit lineage, handoff projection skips note revisions, and conflicts preserve uploads', async t => {
+  const f = await vaultFixture(t)
+  const first = await f.stage('one')
+  const other = await f.stage('other')
+  const refs = [{ path: '/work/does-not-exist', host: 'external', label: 'data', note: 'not copied' }]
+  assert.equal((await f.append('initial', [{ fileId: first }, { fileId: other }], { packet: { ...packet, refs } })).status, 201)
+  const before = await f.detail()
+  assert.deepEqual(before.nodes[0].packet?.refs, refs)
+  assert.equal(before.thread.liveState.latestFiles.length, 2)
+  assert.equal((await f.list()).items.length, 2)
+  const second = await f.stage('two', 'renamed.pdf')
+  const human = await f.json(f.path + '/nodes', { kind: 'note', bodyText: 'human only',
+    attachments: [{ fileId: second, replacesFileId: first, note: 'proofread' }] }, { key: 'human', headers: dev() })
+  assert.equal(human.status, 201)
+  const tip = (await f.list()).items[0]
+  assert.deepEqual([tip.artifactId, tip.fileId, tip.versionNo, tip.versionCount, tip.note, tip.meta, tip.agentEligible, tip.latestAgentFileId],
+    [first, second, 2, 2, 'proofread', null, false, first])
+  assert.deepEqual((await f.detail()).thread.liveState, before.thread.liveState)
+  const third = await f.stage('three')
+  const stale = await failure(await f.append('stale', [{ fileId: third, replacesFileId: first }]), 409, 'version_conflict')
+  const currentTip = versionConflictTipSchema.parse((stale as { currentTip: unknown }).currentTip)
+  assert.deepEqual(stale, { fileId: third, artifactId: first, expectedFileId: first, currentTip: {
+    fileId: second, filename: 'renamed.pdf', versionNo: 2, nodeSeq: 2, nodeKind: 'note', uploadedBy: tip.uploadedBy,
+    authorDisplayName: tip.author.displayName, createdAt: tip.createdAt,
+  } })
+  const replacement = { fileId: third, replacesFileId: currentTip.fileId }
+  await failure(await f.append('duplicate', [replacement, replacement]), 400, 'invalid')
+  await failure(await f.append('double', [replacement, { fileId: await f.stage('extra'), replacesFileId: second }]), 400, 'invalid')
+  assert.equal((await f.append('recover', [replacement], { packet: { ...packet, refs: [] } })).status, 201)
+  const after = await f.detail()
+  assert.equal(after.thread.latestSeq, 3)
+  assert.equal('refs' in after.nodes[2].packet!, false)
+  assert.deepEqual(after.thread.liveState.latestFiles.map(item => item.fileId), [other, third])
+  assert.deepEqual((await f.list('?artifactId=' + first)).items.map(item => item.fileId), [third, second, first])
+})
+
+test('vault pins the snapshot before ranking series, including tied sequences and paged history', async t => {
+  const f = await vaultFixture(t)
+  const first = await f.stage('one')
+  const second = await f.stage('two')
+  await f.append('first', [{ fileId: first }])
+  await f.append('second', [{ fileId: second, replacesFileId: first }])
+  const siblings = [await f.stage('a'), await f.stage('b')].sort().reverse()
+  await f.append('siblings', siblings.map(fileId => ({ fileId })))
+  const page = await f.list('?limit=1')
+  assert.ok(page.nextCursor)
+  await f.append('third', [{ fileId: await f.stage('three'), replacesFileId: second }])
+  const rest = await f.list('?cursor=' + page.nextCursor)
+  assert.equal(rest.snapshotSeq, 3)
+  assert.deepEqual([...page.items, ...rest.items].map(item => item.fileId), [...siblings, second])
+  assert.equal(rest.items[1].versionCount, 2)
+  assert.equal(rest.items[1].latestAgentFileId, second)
+  assert.equal(rest.nextCursor, null)
+  const history = '?artifactId=' + first + '&snapshotSeq=3'
+  const versions = await f.list(history + '&limit=1')
+  assert.equal(versions.items[0].versionNo, 2)
+  assert.equal((await f.list(history + '&cursor=' + versions.nextCursor)).items[0].versionNo, 1)
+  assert.equal((await f.list('?view=all&snapshotSeq=3')).items.length, 4)
+  for (const query of ['?cursor=bad', '?limit=201', '?view=all&cursor=' + page.nextCursor]) {
+    assert.equal((await f.request(f.files + query, { headers: dev() })).status, 400)
+  }
+})
+
+test('stage GC retries claims, preserves committed files and leaves scoped replay tombstones', async t => {
+  const f = await vaultFixture(t)
+  const kept = await f.stage('kept')
+  await f.append('publish', [{ fileId: kept }])
+  const fileId = await f.stage('expired')
+  const retry = await f.stage('claimed')
+  f.db.prepare('UPDATE node_files SET expires_at = ? WHERE id = ?').run(at, fileId)
+  f.db.prepare('UPDATE node_files SET gc_claimed_at = ? WHERE id = ?').run(at, retry)
+  await failure(await f.append('too-late', [{ fileId }]), 410, 'stage_expired')
+  await failure(await f.append('claimed-file', [{ fileId: retry }]), 410, 'stage_expired')
+  await failure(await f.upload(f.files, 'expired', 'expired', { 'X-Filename': 'report.pdf' }), 410, 'stage_expired')
+  assert.deepEqual(await f.cleanupExpiredStages(), { reclaimed: 2, failed: 0 })
+  assert.deepEqual(await readdir(f.storageRoot), [kept])
+  assert.deepEqual(f.db.prepare('SELECT id FROM node_files').pluck().all(), [kept])
+  await failure(await f.append('too-late', [{ fileId }]), 410, 'stage_expired')
+  await failure(await f.upload(f.files, 'expired', 'expired', { 'X-Filename': 'report.pdf' }), 410, 'stage_expired')
+  assert.equal((await f.upload(f.files, 'different', 'expired')).status, 409)
+  assert.deepEqual(await f.cleanupExpiredStages(new Date('2100-01-01')), { reclaimed: 0, failed: 0 })
+  assert.deepEqual(await readdir(f.storageRoot), [kept])
+})
+
+test('GC failures keep claims and tombstones while other rows are reclaimed', async t => {
+  const f = await vaultFixture(t)
+  const failed = await f.stage('blocked')
+  await f.stage('ok')
+  const dir = join(f.storageRoot, failed)
+  await rm(dir)
+  await mkdir(dir)
+  assert.deepEqual(await f.cleanupExpiredStages(new Date('2100-01-01')), { reclaimed: 1, failed: 1 })
+  assert.ok(f.db.prepare('SELECT gc_claimed_at FROM node_files WHERE id = ?').pluck().get(failed))
+  await failure(await f.append('cannot-claim', [{ fileId: failed }]), 410, 'stage_expired')
+  await failure(await f.upload(f.files, 'blocked', 'blocked', { 'X-Filename': 'report.pdf' }), 410, 'stage_expired')
+  await rm(dir, { recursive: true })
+  assert.deepEqual(await f.cleanupExpiredStages(), { reclaimed: 1, failed: 0 })
+})
+
+test('staged byte and count quotas cover concurrent uploads and release on publication', async t => {
+  const f = await vaultFixture(t, { MAX_STAGED_FILES_PER_USER: '1', MAX_STAGED_BYTES_PER_USER: '4' })
+  await failure(await f.upload(f.files, '12345', 'too-large', { 'Content-Length': '5' }), 413, 'staged_quota_exceeded')
+  await failure(await f.upload(f.files, '12345', 'unknown-length'), 413, 'staged_quota_exceeded')
+  const results = await Promise.all(['a', 'b'].map(key => f.upload(f.files, 'abc', key)))
+  assert.deepEqual(results.map(res => res.status).sort(), [201, 413])
+  const { file } = fileResponseSchema.parse(await results.find(res => res.status === 201)!.json())
+  assert.deepEqual(await readdir(f.storageRoot), [file.id])
+  assert.equal((await f.upload(f.files, 'abc', results[0].status === 201 ? 'a' : 'b')).status, 201)
+  await f.append('commit', [{ fileId: file.id }])
+  assert.equal((await f.upload(f.files, 'abcd', 'again')).status, 201)
+})
+
+test('legacy v0 and v1 databases preserve immutable files and grant old stages a grace period', async t => {
+  for (const version of [0, 1]) {
+    const f = await vaultFixture(t)
+    const fileId = await f.stage('legacy')
+    const pending = await f.stage('pending')
+    await f.append('publish', [{ fileId }])
+    const legacy = new Database(f.config.sqlitePath)
+    legacy.exec(`
+      DROP TABLE expired_stages;
+      ALTER TABLE node_files RENAME TO newer;
+      CREATE TABLE node_files (
+        id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), node_id TEXT,
+        filename TEXT NOT NULL, storage_key TEXT NOT NULL UNIQUE, mime_type TEXT, sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0), uploaded_by TEXT NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL, FOREIGN KEY (thread_id, node_id) REFERENCES thread_nodes(thread_id, id)
+      );
+      INSERT INTO node_files SELECT id, thread_id, node_id, filename, storage_key, mime_type, sha256,
+        size_bytes, uploaded_by, created_at FROM newer;
+      DROP TABLE newer;
+      PRAGMA user_version = ${version};
+    `)
+    legacy.close()
+    const start = Date.now()
+    for (let i = 0; i < 2; i++) {
+      const db = openDatabase(f.config.sqlitePath)
+      assert.equal(db.pragma('user_version', { simple: true }), 2)
+      assert.deepEqual(db.prepare('SELECT artifact_id, version_no, storage_key, expires_at FROM node_files WHERE id = ?').get(fileId),
+        { artifact_id: fileId, version_no: 1, storage_key: fileId, expires_at: null })
+      const expiry = Date.parse(db.prepare('SELECT expires_at FROM node_files WHERE id = ?').pluck().get(pending) as string)
+      assert.ok(expiry >= start + 86400000 - 1 && expiry <= Date.now() + 86400000)
+      db.close()
+    }
+    assert.equal((await f.detail()).thread.liveState.latestFiles[0].fileId, fileId)
+    assert.equal(await (await f.request(api + '/files/' + fileId + '/download', { headers: dev() })).text(), 'legacy')
+  }
 })
 
 test('concurrent appends allocate contiguous sequences and share an idempotent result', async t => {
@@ -439,6 +656,11 @@ test('serves the configured SPA and streams an attachment over real loopback HTT
   const upload = await fetch(`${url}${api}/threads/${thread.id}/files`, options)
   assert.equal(upload.status, 201)
   const { file } = fileResponseSchema.parse(await upload.json())
+  const publish = await fetch(`${url}${api}/threads/${thread.id}/nodes`, {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json', 'Idempotency-Key': 'publish' },
+    body: JSON.stringify({ kind: 'handoff', packet, fileIds: [file.id] }),
+  })
+  assert.equal(publish.status, 201)
   const download = await fetch(`${url}${api}/files/${file.id}/download`, { headers: { Cookie: cookie } })
   assert.equal(download.headers.get('Content-Length'), '6')
   assert.deepEqual(new Uint8Array(await download.arrayBuffer()), content)

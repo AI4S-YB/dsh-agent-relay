@@ -1,6 +1,6 @@
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import type { RelayDatabase } from './database.js'
-import { conflict, hashRequest } from './http.js'
+import { ApiError, conflict, hashRequest } from './http.js'
 
 interface StoredResult {
   scope: string
@@ -25,6 +25,10 @@ export function idempotent<T, S extends ContentfulStatusCode>(
       if (stored) {
         if (stored.scope !== scope || stored.actorId !== actorId || stored.requestHash !== requestHash) {
           throw conflict('Idempotency-Key already used with a different request')
+        }
+        if (stored.httpStatus === 410) {
+          const { error } = JSON.parse(stored.responseJson)
+          throw new ApiError(410, error.code, error.message)
         }
         return { body: JSON.parse(stored.responseJson) as T, status: stored.httpStatus as S, replayed: true }
       }

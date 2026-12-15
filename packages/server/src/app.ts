@@ -4,7 +4,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import {
   addMembersSchema, appendNodeSchema, attachmentContentDisposition, createThreadSchema, listNodesQuerySchema,
-  listThreadsQuerySchema, markReadSchema, parseFilenameHeader, syncSummaryQuerySchema, updateThreadSchema,
+  listThreadFilesQuerySchema, listThreadsQuerySchema, markReadSchema, parseFilenameHeader, syncSummaryQuerySchema, updateThreadSchema,
   uploadFileHeadersSchema,
 } from '@local/agent-relay-shared'
 import type { NodeFile } from '@local/agent-relay-shared'
@@ -23,11 +23,11 @@ import { RelayStore } from './store.js'
 export function createApp(config: Config, options: {
   storage?: StorageDriver
   reportError?: (error: Error) => void
-} = {}): { app: Hono<RelayEnv>; db: RelayDatabase; close: () => void } {
+} = {}): { app: Hono<RelayEnv>; db: RelayDatabase; close: () => void; cleanupExpiredStages: (now?: Date) => Promise<{ reclaimed: number; failed: number }> } {
   assertAuthConfig(config)
   const db = openDatabase(config.sqlitePath)
   const storage = options.storage ?? new LocalDiskStorageDriver(config.storageRoot)
-  const store = new RelayStore(db)
+  const store = new RelayStore(db, config)
   const app = new Hono<RelayEnv>()
   const reportError = options.reportError ?? (error => console.error(error))
   try {
@@ -89,8 +89,7 @@ export function createApp(config: Config, options: {
     store.requireMember(id, actor)
     const { body, raw } = await jsonInput(c, addMembersSchema)
     const result = idempotent(db, idempotencyKey(c), `members:${id}`, actor, raw, 200, () => {
-      store.requireMember(id, actor)
-      return { members: store.addMembers(id, body.memberIds) }
+      return { members: store.addMembers(id, actor, body.memberIds) }
     })
     return c.json(result.body, result.status)
   })
@@ -115,18 +114,27 @@ export function createApp(config: Config, options: {
     const actor = c.get('user').id
     store.requireMember(id, actor)
     const key = idempotencyKey(c, true)
-    const { body, raw } = await jsonInput(c, appendNodeSchema)
+    const { body, raw } = await jsonInput(c, appendNodeSchema).catch(error => {
+      if (error instanceof ApiError && Array.isArray(error.details) &&
+        error.details.some(issue => issue.path[0] === 'attachments' || issue.path[0] === 'fileIds')) {
+        throw new ApiError(400, 'invalid', error.message, error.details)
+      }
+      throw error
+    })
     const result = idempotent(db, key, `append:${id}`, actor, raw, 201, () => {
-      store.requireMember(id, actor)
       return { node: store.appendNode(id, actor, body) }
     })
     return c.json(result.body, result.status)
   })
 
+  app.get('/api/v1/threads/:id/files', c => {
+    const query = parse(listThreadFilesQuerySchema, c.req.query())
+    return c.json(store.vaultFiles(c.req.param('id'), c.get('user').id, query))
+  })
   app.post('/api/v1/threads/:id/files', async c => {
     const threadId = c.req.param('id')
     const actor = c.get('user').id
-    store.requireMember(threadId, actor)
+    store.requireWritable(threadId, actor)
     const key = idempotencyKey(c, true)
     if (c.req.header('Content-Type')?.trim().toLowerCase() !== 'application/octet-stream') {
       throw new ApiError(415, 'unsupported_media_type', 'Expected application/octet-stream')
@@ -150,6 +158,7 @@ export function createApp(config: Config, options: {
     if (length !== undefined && !/^\d+$/.test(length)) throw invalid('Invalid Content-Length')
     if (length !== undefined && Number(length) > config.maxFileBytes) throw fileTooLarge()
 
+    store.checkUpload(threadId, actor, Number(length ?? 0), key)
     const storageKey = `fil_${randomUUID()}`
     const stream = c.req.raw.body ?? new ReadableStream<Uint8Array>({ start: controller => controller.close() })
     const stored = await storage.put(storageKey, stream, config.maxFileBytes, c.req.raw.signal)
@@ -161,9 +170,9 @@ export function createApp(config: Config, options: {
         id: storageKey, threadId, nodeId: null, filename, mimeType, ...stored, uploadedBy: actor, createdAt: new Date().toISOString(),
       }
       const result = idempotent(db, key, `upload:${threadId}`, actor, { headers, ...stored }, 201, () => {
-        store.requireMember(threadId, actor)
         return { file: store.insertFile(file, storageKey) }
       })
+      if (result.replayed) store.checkUploadReplay(result.body.file.id)
       retained = !result.replayed
       return c.json(result.body, result.status)
     } finally {
@@ -199,5 +208,16 @@ export function createApp(config: Config, options: {
       return next()
     })
   }
-  return { app, db, close: () => db.close() }
+  let running: Promise<{ reclaimed: number; failed: number }> | undefined
+  function cleanupExpiredStages(now = new Date()) {
+    return running ??= store.cleanupExpiredStages(storage, now).finally(() => { running = undefined })
+  }
+  const timer = config.gcIntervalMs > 0 ? setInterval(() => {
+    if (!running) void cleanupExpiredStages().catch(reportError)
+  }, config.gcIntervalMs).unref() : undefined
+  return { app, db, cleanupExpiredStages, close() {
+    clearInterval(timer)
+    if (running) void running.then(() => db.close(), () => db.close())
+    else db.close()
+  } }
 }

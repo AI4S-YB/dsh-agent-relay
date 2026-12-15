@@ -20,10 +20,18 @@ function Rows({ name, label, children }: { name: string; label: string; children
   </details>
 }
 
-export function PacketFields({ users, nodes = [] }: { users: User[]; nodes?: ThreadNode[] }) {
+export function PacketFields({ users, nodes = [], conclusion, onConclusion }: {
+  users: User[]; nodes?: ThreadNode[]; conclusion: string; onConclusion: (value: string) => void
+}) {
   const earlier = nodes.filter(node => node.kind === 'handoff')
   return <div className="stack">
-    <label>当前结论<textarea name="conclusion" rows={3} required placeholder="交接给同事的阶段性结论" /></label>
+    <label>当前结论<textarea name="conclusion" value={conclusion} onChange={event => onConclusion(event.target.value)} rows={3} required placeholder="交接给同事的阶段性结论" /></label>
+    <Rows name="refs" label="外部路径引用（/work/... 等大数据目录，不上传）">{id => <>
+      <label>路径<input name={`ref-path-${id}`} placeholder="/work/..." /></label>
+      <label>主机（可选）<input name={`ref-host-${id}`} /></label>
+      <label>标签（可选）<input name={`ref-label-${id}`} /></label>
+      <label>说明（可选）<input name={`ref-note-${id}`} /></label>
+    </>}</Rows>
     <Rows name="ask" label="请同事判断或推进">{id => <>
       <label>请求<textarea name={`ask-text-${id}`} rows={2} /></label>
       <fieldset><legend>接收人（可选）</legend><MemberPicker users={users} name={`ask-to-${id}`} /></fieldset>
@@ -41,7 +49,7 @@ export function PacketFields({ users, nodes = [] }: { users: User[]; nodes?: Thr
       </select></label>
       <label>修改了什么<textarea name={`supersedes-change-${id}`} rows={2} /></label>
     </>}</Rows>}
-    <Rows name="excerpts" label="过程原话锚点">{id => <>
+    <Rows name="excerpts" label="过程原话摘录">{id => <>
       <label>来源<select name={`excerpt-speaker-${id}`} defaultValue="human">
         {Object.entries(speakerLabel).map(([speaker, label]) => <option key={speaker} value={speaker}>{label}</option>)}
       </select></label>
@@ -69,6 +77,16 @@ export function packetFrom(data: FormData): HandoffPacketV1 {
   const lines = (name: string) => text(name).split('\n').map(line => line.trim()).filter(Boolean)
   const conclusion = text('conclusion')
   if (!conclusion) throw new DraftError('请填写当前结论。')
+  const refs: NonNullable<HandoffPacketV1['refs']> = []
+  for (const id of choices(data, 'refs-rows')) {
+    const path = text(`ref-path-${id}`)
+    const host = text(`ref-host-${id}`) || undefined
+    const label = text(`ref-label-${id}`) || undefined
+    const note = text(`ref-note-${id}`) || undefined
+    if (path) refs.push({ path, host, label, note })
+    else if (host || label || note) throw new DraftError('请填写外部路径。')
+  }
+  if (refs.length > 50) throw new DraftError('最多可引用 50 个外部路径。')
   const ask: NonNullable<HandoffPacketV1['ask']> = []
   for (const id of choices(data, 'ask-rows')) {
     const request = text(`ask-text-${id}`)
@@ -107,6 +125,7 @@ export function packetFrom(data: FormData): HandoffPacketV1 {
   const openAssumptions = lines('assumptions')
   return {
     schemaVersion: 1, conclusion, ask, locked: lines('locked'), ruledOut, supersedes, excerpts,
+    ...(refs.length && { refs }),
     ...(openAssumptions.length > 0 && { openAssumptions }),
   }
 }

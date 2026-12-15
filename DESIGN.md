@@ -1,10 +1,18 @@
-# Agent Relay (0.2) — 极简架构与认知传输协议设计方案
+# Agent Relay v0.3 · 文件协作与认知传输协议
 
-> 版本：v0.2-draft（传输层首版设计） · 日期：2026-12-11  
-> 仓库路径：`.`  
-> 目标宿主：`@deepseek-ai/dsh@0.2.2-rc.5`（Node.js `>=24.9.0`） + 独立中心服务（Node.js 22 LTS）
+## v0.3 File-First Architecture & Protocol
 
----
+本节定义 Wave 3A 的服务、共享协议与 Web 契约。下文保留 v0.2 设计背景，有冲突时以本节为准。
+
+- **存储与迁移**。SQLite 是唯一事实来源。服务将不可变字节保存在本机 `STORAGE_ROOT/fil_<uuid>`，写入时没有可读目录、`manifest.json` 或 `_meta/`。可读文件包留待后续导出。启动事务将 `user_version` 0/1 升到 2。旧文件保留 ID 与存储键，每件已发布文件独立起始于 v1，旧暂存获得 24 小时宽限。
+- **私有暂存与发布**。`POST /api/v1/threads/:id/files` 只暂存，`node_id IS NULL`，默认 24 小时到期。仅上传者可在原议题认领。所有成员在发布前均无法列出或下载。追加节点的 `immediate()` 事务同时校验成员、归档、可选的 `expectedMemberIds`、暂存归属及版本，原子提交节点、文件、序号和交接状态。成员变化返回 `409 audience_changed`。回收先持久化认领及上传幂等键的 `410 stage_expired` 响应，事务外删字节，成功后删行。重启后重试未完成的认领。过期重传需新键。
+- **版本**。节点接受旧 `fileIds` 或 `attachments: [{ fileId, replacesFileId?, note? }]`，两者互斥。未指定前版时 `artifact_id = fileId`、`version_no = 1`。仅显式替换可续版或更名，同名不合并。每个节点每条版本链最多前进一次。基版过旧返回 `409 version_conflict` 和 `details.currentTip`。上传时不解析内容，`meta_json` 留空。
+- **两种读法**。`GET /api/v1/threads/:id/files` 面向人，展示交接和备注中的已发布文件。按 `snapshotSeq` 截断后选每条链的最新版，返回 `versionCount`、`latestAgentFileId`。用 `artifactId` 查单链历史，`view=all` 查全部。仅交接版的 `agentEligible` 为真。`liveState.latestFiles` 和 Agent 信封只用交接版。备注不改交接状态，跨备注续交接时替换同链上一次交接版。
+- **协议兼容**。旧响应的 `nodeFileSchema`、`fileReferenceSchema` 及其外层结构不增加版本字段。版本信息从文件列表读取。`HandoffPacketV1.refs?: Array<{ path, host?, label?, note? }>` 最多 50 项，空时省略。服务只保存不可信的路径描述，不读文件、不查属性、不复制。旧 DSH 0.2.3 可继续读取无引用的议题，使用非空引用前需升级严格校验的客户端。
+- **归档**。仅所有者可归档或重开，其他成员尝试时返回 `403 forbidden`。归档保留成员读取和下载，添加成员、上传与追加均返回 `409 thread_archived`。
+- **Wave 3B 客户端契约（DSH 0.3.0，待实施）**。原生 Files 菜单将文件放入按会话持久化的托盘，目录生成路径引用，支持手填路径。私有缓存保存 `HANDOFF.md`、`envelope.json` 和索引。工作区文件落到 `<cwd>/relay-files/<slug>-<id6>/`，不覆盖已有内容，用 `relay-files/.gitignore` 隔离本地材料。
+
+## v0.2 设计背景
 
 ## 1. 定位与边界
 
@@ -96,7 +104,7 @@ export interface HandoffPacketV1 {
 - `activeLocked`：聚合未失效的红线列表（标明来源 `#seq`）；
 - `activeOpenAssumptions`：展示最新待核假设；
 - `ruledOut`：追加已排除方案，若被后续 `supersedes` 点名则标记 `supersededBySeq`；
-- `latestFiles`：聚合最新附件列表（按文件名保留最新引用并保留历史版本可查）。
+- `latestFiles`：聚合最新附件列表（按显式版本链保留最新交接引用，同名文件可并存）。
 
 ### 3.3 下游 Agent 注入信封（`RelayContextEnvelope`）
 当 B/C 将议题或增量节点带入自己会话时，插件生成的**结构化上下文块**强制隔离三类来源，并附带消费规则：

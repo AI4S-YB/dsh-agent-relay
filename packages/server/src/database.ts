@@ -11,7 +11,15 @@ export function openDatabase(path: string): RelayDatabase {
     db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
     db.pragma('foreign_keys = ON')
-    db.exec(schema)
+    db.transaction(() => {
+      const version = db.pragma('user_version', { simple: true }) as number
+      if (version > 2) throw new Error('Unsupported database version ' + version)
+      if (version < 2) {
+        db.exec(schema)
+        db.exec(fileVersions)
+        db.pragma('user_version = 2')
+      }
+    }).immediate()
     return db
   } catch (error) {
     db.close()
@@ -20,7 +28,6 @@ export function openDatabase(path: string): RelayDatabase {
 }
 
 const schema = `
-  BEGIN IMMEDIATE;
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     external_sub TEXT UNIQUE,
@@ -107,5 +114,28 @@ const schema = `
   CREATE INDEX IF NOT EXISTS members_by_user ON thread_members(user_id, thread_id);
   CREATE INDEX IF NOT EXISTS files_by_thread_node ON node_files(thread_id, node_id);
   CREATE INDEX IF NOT EXISTS tokens_by_user ON api_tokens(user_id, created_at);
-  COMMIT;
+`
+
+const fileVersions = `
+  ALTER TABLE node_files ADD COLUMN artifact_id TEXT;
+  ALTER TABLE node_files ADD COLUMN version_no INTEGER CHECK (version_no IS NULL OR version_no > 0);
+  ALTER TABLE node_files ADD COLUMN replaces_file_id TEXT;
+  ALTER TABLE node_files ADD COLUMN note TEXT;
+  ALTER TABLE node_files ADD COLUMN meta_json TEXT;
+  ALTER TABLE node_files ADD COLUMN expires_at TEXT;
+  ALTER TABLE node_files ADD COLUMN gc_claimed_at TEXT;
+  UPDATE node_files SET artifact_id = id, version_no = 1 WHERE node_id IS NOT NULL;
+  UPDATE node_files SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+24 hours') WHERE node_id IS NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS files_unique_series_version ON node_files(thread_id, artifact_id, version_no) WHERE node_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS files_staged_expiry ON node_files(expires_at) WHERE node_id IS NULL;
+  CREATE INDEX IF NOT EXISTS files_by_thread_artifact ON node_files(thread_id, artifact_id, version_no DESC) WHERE node_id IS NOT NULL;
+  CREATE TABLE expired_stages (file_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, uploaded_by TEXT NOT NULL);
+
+  -- The old filename reducer could hide independent handoffs with the same name.
+  UPDATE threads SET live_state_json = json_set(live_state_json, '$.latestFiles', json((
+    SELECT json_group_array(json_object('fileId', f.id, 'filename', f.filename, 'nodeSeq', n.seq,
+      'sha256', f.sha256, 'sizeBytes', f.size_bytes) ORDER BY n.seq, f.created_at, f.id)
+    FROM node_files f JOIN thread_nodes n ON f.node_id = n.id
+    WHERE f.thread_id = threads.id AND n.kind = 'handoff'
+  ))) WHERE EXISTS (SELECT 1 FROM node_files WHERE thread_id = threads.id AND node_id IS NOT NULL);
 `

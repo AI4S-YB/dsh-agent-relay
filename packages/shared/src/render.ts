@@ -6,6 +6,9 @@ export interface RelayRenderInput {
   mode: 'full' | 'delta'
   fromSeq: number
   toSeq: number
+  fileMetadata?: Readonly<Record<string, {
+    artifactId?: string; versionNo?: number; replacesFileId?: string | null; note?: string | null
+  }>>
   localFilePaths?: Readonly<Record<string, string>>
 }
 
@@ -30,6 +33,11 @@ function attributes(values: Record<string, string | number | boolean | undefined
 
 function filePath(input: RelayRenderInput, id: string): string | undefined {
   return input.localFilePaths && Object.hasOwn(input.localFilePaths, id) ? input.localFilePaths[id] : undefined
+}
+
+function fileAttributes(input: RelayRenderInput, id: string) {
+  const meta = input.fileMetadata?.[id]
+  return { version: meta?.versionNo, replaces: meta?.replacesFileId ?? undefined, note: meta?.note ?? undefined }
 }
 
 function handoffs(input: RelayRenderInput) {
@@ -61,8 +69,14 @@ export function renderRelayContextEnvelope(input: RelayRenderInput): string {
       '      </excerpts>',
       '      <attachments>',
       ...node.files.map(file => `        <file${attributes({ id: file.id, name: file.filename,
-        sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.id) })} />`),
+        sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.id), ...fileAttributes(input, file.id) })} />`),
       '      </attachments>',
+      ...packet.refs?.length ? [
+        '      <path-refs trust="untrusted" note="External paths are not copied. Verify before use.">',
+        ...packet.refs.map(({ path, host, label, note }) =>
+          `        <path-ref${attributes({ path, host, label, note, copied: false })} />`),
+        '      </path-refs>',
+      ] : [],
       '    </node>',
     ].join('\n')
   })
@@ -78,7 +92,7 @@ export function renderRelayContextEnvelope(input: RelayRenderInput): string {
     ...state.ruledOut.map(item => `    <ruled-out${attributes({ option: item.option, source_seq: item.sourceSeq, superseded_by_seq: item.supersededBySeq })}>${escapeXml(item.rejectedBecause)}</ruled-out>`),
     '    <attachments>',
     ...state.latestFiles.map(file => `      <file${attributes({ id: file.fileId, name: file.filename, node_seq: file.nodeSeq,
-      sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.fileId) })} />`),
+      sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.fileId), ...fileAttributes(input, file.fileId) })} />`),
     '    </attachments>',
     '  </current-live-state>',
     '  <nodes>', ...nodeXml, '  </nodes>',
@@ -102,7 +116,10 @@ function markdownList(title: string, items: readonly string[]): string[] {
 
 function markdownFile(input: RelayRenderInput, file: Pick<NodeFile, 'filename' | 'sizeBytes'>, id: string): string {
   const path = filePath(input, id)
-  return `${markdownLine(file.filename)} (${file.sizeBytes} bytes)${path ? ` · ${markdownLine(path)}` : ''}`
+  const { version, replaces, note } = fileAttributes(input, id)
+  const details = [version && `v${version}`, replaces && `replaces ${markdownLine(replaces)}`, note && markdownLine(note)]
+    .filter(Boolean).join(', ')
+  return `${markdownLine(file.filename)}${details ? ` (${details})` : ''} (${file.sizeBytes} bytes)${path ? ` · ${markdownLine(path)}` : ''}`
 }
 
 export function renderHandoffMarkdown(input: RelayRenderInput): string {
@@ -133,6 +150,8 @@ export function renderHandoffMarkdown(input: RelayRenderInput): string {
           `**${labels[item.speaker]} · ${markdownLine(item.label)}**${item.sourceTurnSeq === undefined ? '' : ` (turn ${item.sourceTurnSeq})`}${item.redacted ? ' (redacted)' : ''}`, '',
           ...markdownText(item.content).split('\n').map(line => `> ${line}`), '',
         ]),
+        ...markdownList('External path references (not copied)', (packet.refs ?? []).map(ref =>
+          [ref.label, ref.host, ref.path, ref.note].flatMap(value => value ? [markdownLine(value)] : []).join(' · '))),
         ...markdownList('Attachments', node.files.map(file => markdownFile(input, file, file.id))),
       ]
     }),

@@ -4,7 +4,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 
 ## 文档
 
-- 设计文档（v0.2）：[DESIGN.md](./DESIGN.md)
+- 设计文档（v0.3）：[DESIGN.md](./DESIGN.md)
 
 ## 本地运行
 
@@ -18,6 +18,8 @@ pnpm dev:server
 服务默认监听 `http://127.0.0.1:8090`。用 `curl http://127.0.0.1:8090/healthz` 检查服务。
 
 开发消息中心时，在另一个终端运行 `pnpm dev:web`，打开 Vite 输出的地址。可用 `RELAY_DEV_API_URL` 更换 API 代理目标。
+
+`pnpm test` 的 Web 冒烟测试会启动独立的无头 Chrome。macOS 默认使用系统应用目录中的 Google Chrome，其他系统默认使用 `chromium`，可设置 `RELAY_SMOKE_CHROME` 指定可执行文件路径。
 
 `pnpm build` 会构建共享协议、服务、Web 和 DSH 插件。试用部署可用 `WEB_DIST_DIR=packages/web/dist pnpm start:server`，然后访问服务地址。
 
@@ -52,6 +54,10 @@ dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.3.tgz" --ignore-scr
 | `HOST`, `PORT` | `127.0.0.1`, `8090`。办公室试用时，可将 `HOST` 设为可达的局域网地址。 |
 | `SQLITE_PATH`, `STORAGE_ROOT` | `data/relay.sqlite`, `data/files`。备份时保留 SQLite 数据与附件目录。 |
 | `MAX_FILE_BYTES` | `104857600`（100 MiB）。限制单件附件的字节数。 |
+| `STAGE_TTL_MS` | `86400000`（24 小时）。上传后等待发布的期限。 |
+| `GC_INTERVAL_MS` | `900000`（15 分钟）。设为 `0` 关闭定时回收。 |
+| `MAX_STAGED_FILES_PER_USER` | `50`。每个用户跨议题暂存的文件数量上限。 |
+| `MAX_STAGED_BYTES_PER_USER` | `524288000`（500 MiB）。每个用户暂存的总字节数上限。 |
 | `WEB_DIST_DIR` | 可选。指定已构建 SPA 的目录。 |
 | `AUTH_MODE` | `local`。`oidc` 在适配器接入之前会拒绝启动。 |
 | `LOCAL_USERS` | `leader_a:领导A,member_b:成员B,member_c:成员C`。仅在用户表为空时播种。 |
@@ -66,6 +72,7 @@ dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.3.tgz" --ignore-scr
 - 用 `POST /api/v1/me/tokens` 提交 `{ name, expiresAt? }` 签发插件令牌。保存首次响应中的 `plaintext`，后续使用 `Authorization: Bearer <token>`。用 `DELETE /api/v1/me/tokens/:tokenId` 撤销令牌。
 - 创建议题、追加节点和上传附件时必须发送 `Idempotency-Key`。其他 POST 可选择发送。同一键跨请求全局唯一，已成功请求用同一键重试会重播原响应，另一个请求用同一键会返回 `409`。令牌创建重播只返回元数据。本地登录重播沿用原会话，缺少有效的原 Cookie 时会轮换会话凭据。
 - 议题详情返回 `{ thread, nodes, files }`。`thread` 内含 `members` 和 `liveState`。追加节点使用 `{ kind, bodyText?, packet?, replyToSeq?, mentions?, fileIds? }`。`handoff` 要求 `packet`，`note` 要求 `bodyText`。读取节点可用 `?sinceSeq=N&kind=handoff` 拉取正式接力增量。
-- 上传附件发送原始字节、`Content-Type: application/octet-stream` 和 URL 编码后的 `X-Filename`，可提供 `X-Mime-Type`。上传返回 `{ file }`，再将 `file.id` 放入节点的 `fileIds`。下载路径为 `/api/v1/files/:fileId/download`。
+- 上传附件发送原始字节、`Content-Type: application/octet-stream` 和 URL 编码后的 `X-Filename`，可提供 `X-Mime-Type`。上传返回 `{ file }`，暂存期间只有上传者可认领。追加节点用 `fileIds` 或 `attachments: [{ fileId, replacesFileId?, note? }]`，可带 `expectedMemberIds` 防止发给变更后的成员。过期返回 `410 stage_expired`，用新键重传。发布后成员可用 `/api/v1/files/:fileId/download` 下载。
+- `GET /api/v1/threads/:id/files` 默认列出每个系列最新版。传 `artifactId` 读历史，或用 `view=all` 读所有版本。每页 `limit` 为 1 至 200，默认 50。续页沿用查询条件，传回 `snapshotSeq` 和 `cursor=nextCursor`。备注文件仅供人查看。交接可附加 `packet.refs` 外部路径描述，服务不会访问路径。DSH 0.2.3 尚不支持非空引用。
 - `POST /api/v1/threads/:id/read` 接受 `{ lastReadSeq }`。`GET /api/v1/sync/summary?threadIds=...` 返回收到请求用户的全局未读总数，`threadIds` 仅筛选响应中的各议题摘要。
 - 共享包导出 REST 请求与响应的 Zod schema。调用 `renderRelayContextEnvelope` 或 `renderHandoffMarkdown` 时，传入 `thread`、`nodes`、`mode` 及 `fromSeq` / `toSeq`，并可用 `localFilePaths` 提供已下载附件的本地路径。

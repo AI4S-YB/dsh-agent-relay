@@ -12,9 +12,13 @@ export const threadStatusSchema = z.enum(['open', 'resolved', 'archived'])
 export const nodeKindSchema = z.enum(['handoff', 'note'])
 
 const ruledOutItem = z.strictObject({ option: text, rejectedBecause: text })
+export const pathRefSchema = z.strictObject({
+  path: text, host: text.optional(), label: text.optional(), note: text.optional(),
+})
 export const handoffPacketV1Schema = z.strictObject({
   schemaVersion: z.literal(1),
   conclusion: text,
+  refs: z.array(pathRefSchema).max(50).optional(),
   ask: z.array(z.strictObject({ toUserIds: z.array(id).optional(), text })).optional(),
   locked: z.array(text).optional(),
   openAssumptions: z.array(text).optional(),
@@ -73,13 +77,21 @@ export const nodeFileSchema = z.strictObject({
 export const fileResponseSchema = z.strictObject({ file: nodeFileSchema })
 export const uploadFileHeadersSchema = z.strictObject({ filename: text, mimeType: z.string().optional() })
 
+export const nodeAttachmentInputSchema = z.strictObject({
+  fileId: id, replacesFileId: id.optional(), note: text.optional(),
+})
 const newNodeFields = {
+  attachments: z.array(nodeAttachmentInputSchema).optional(), expectedMemberIds: z.array(id).optional(),
   replyToSeq: seq.optional(), mentions: z.array(id).optional(), fileIds: z.array(id).optional(),
 }
 export const appendNodeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...newNodeFields, kind: z.literal('handoff'), bodyText: z.string().optional(), packet: handoffPacketV1Schema }),
   z.strictObject({ ...newNodeFields, kind: z.literal('note'), bodyText: verbatim }),
-])
+]).refine(input => !input.fileIds || !input.attachments, { path: ['attachments'], message: 'Use fileIds or attachments, not both' })
+  .refine(input => {
+    const ids = input.fileIds ?? input.attachments?.map(item => item.fileId) ?? []
+    return new Set(ids).size === ids.length
+  }, { path: ['attachments'], message: 'Duplicate attachment' })
 const nodeFields = {
   id, threadId: id, seq, authorId: id, author: userSchema, replyToSeq: seq.nullable(),
   mentions: z.array(id), createdAt: timestamp, files: z.array(nodeFileSchema),
@@ -115,6 +127,23 @@ export const membersResponseSchema = z.strictObject({ members: z.array(threadMem
 export const markReadSchema = z.strictObject({ lastReadSeq: cursor })
 export const markReadResponseSchema = markReadSchema
 const querySeq = z.string().regex(/^\d+$/).transform(Number).pipe(cursor)
+export const listThreadFilesQuerySchema = z.strictObject({
+  view: z.enum(['latest', 'all']).default('latest'), artifactId: id.optional(), snapshotSeq: querySeq.optional(),
+  limit: querySeq.pipe(z.number().int().min(1).max(200)).default(50), cursor: text.optional(),
+})
+export const versionConflictTipSchema = z.strictObject({
+  fileId: id, filename: text, versionNo: seq, nodeSeq: seq, nodeKind: nodeKindSchema,
+  uploadedBy: id, authorDisplayName: text, createdAt: timestamp,
+})
+export const vaultFileSchema = z.strictObject({
+  fileId: id, artifactId: id, versionNo: seq, replacesFileId: id.nullable(), filename: text,
+  mimeType: z.string().nullable(), sha256, sizeBytes: cursor, note: z.string().nullable(), meta: z.unknown().nullable(),
+  nodeId: id, nodeSeq: seq, nodeKind: nodeKindSchema, agentEligible: z.boolean(), uploadedBy: id,
+  author: userSchema, createdAt: timestamp, versionCount: seq.optional(), latestAgentFileId: id.nullable().optional(),
+})
+export const threadFilesResponseSchema = z.strictObject({
+  snapshotSeq: cursor, items: z.array(vaultFileSchema), nextCursor: z.string().nullable(),
+})
 export const listNodesQuerySchema = z.strictObject({ sinceSeq: querySeq.optional(), kind: nodeKindSchema.optional() })
 export const listThreadsQuerySchema = z.strictObject({ status: threadStatusSchema.optional() })
 export const syncSummaryQuerySchema = z.strictObject({ threadIds: z.string().optional() })
@@ -128,6 +157,12 @@ export const errorResponseSchema = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
 })
 
+export type PathRef = z.infer<typeof pathRefSchema>
+export type NodeAttachmentInput = z.infer<typeof nodeAttachmentInputSchema>
+export type VersionConflictTip = z.infer<typeof versionConflictTipSchema>
+export type VaultFile = z.infer<typeof vaultFileSchema>
+export type ThreadFilesResponse = z.infer<typeof threadFilesResponseSchema>
+export type ListThreadFilesQuery = z.infer<typeof listThreadFilesQuerySchema>
 export type HandoffPacketV1 = z.infer<typeof handoffPacketV1Schema>
 export type ThreadLiveState = z.infer<typeof threadLiveStateSchema>
 export type FileReference = z.infer<typeof fileReferenceSchema>
