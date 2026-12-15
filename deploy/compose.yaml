@@ -1,0 +1,24 @@
+name: agent-relay
+
+services:
+  agent-relay:
+    container_name: agent-relay
+    image: agent-relay:0.3.0
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "${RELAY_BIND_HOST:-127.0.0.1}:${RELAY_PORT:-8090}:8090"
+    volumes:
+      - ./data:/data
+    environment:
+      TZ: Asia/Shanghai
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      SQLITE_PATH: /data/relay.sqlite
+      STORAGE_ROOT: /data/files
+      WEB_DIST_DIR: /app/packages/web/dist
+      AUTH_MODE: local
+      LOCAL_ALLOW_SELF_REGISTER: "true"
+      COOKIE_SECURE: "false"
+      DEV_AUTH_BYPASS: "false"
