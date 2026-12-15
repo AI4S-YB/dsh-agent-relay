@@ -34,7 +34,9 @@ export function createApi(origin, resolveToken, fetcher = fetch) {
     if (!response.ok) {
       const failure = await response.json().catch(() => null)
       const code = errorCode.safeParse(failure?.error?.code)
-      throw new RelayError(response.status === 401 ? 'authorization_required' : code.success ? code.data : 'server_error')
+      const error = new RelayError(response.status === 401 ? 'authorization_required' : code.success ? code.data : 'server_error')
+      if (response.status === 409 && error.code === 'version_conflict') error.details = failure.error.details
+      throw error
     }
     return response
   }

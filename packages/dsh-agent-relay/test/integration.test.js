@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { stat, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, stat, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -10,6 +10,8 @@ import test from 'node:test'
 import { createApp } from '../../server/dist/app.js'
 import { readConfig } from '../../server/dist/config.js'
 import { renderRelayContextEnvelope, threadDetailResponseSchema } from '../../shared/dist/index.js'
+import { sessionKey } from '../src/host/links.js'
+import { registerBusinessTools } from '../src/host/tools.js'
 import { createRuntime } from '../src/host/runtime.js'
 import { rpc } from '../src/host/contracts.js'
 import { withScratch } from '../scripts/check.mjs'
@@ -48,17 +50,29 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const userB = await seed(origin, 'b')
       const agents = new Map(['source', 'target'].map(id => [id, { id, session: { id } }]))
       const prompts = []
+      const workspace = join(dir, 'workspace')
+      await mkdir(workspace)
+      let accepted = true
+      let reads = 0
       let token
       let corrupt = false
+      let expire = false
+      let remote = false
       const creds = { resolve: async () => token && { value: token }, describe: async () => ({ configured: !!token, writable: true }),
         set: async (_ref, value) => { token = value } }
       let raw = { serverUrl: origin, filesRoot: join(dir, 'inbox'), pollIntervalSeconds: 5 }
       const editor = { edit: async (_entry, change) => { raw = change(raw) } }
       const runtime = createRuntime({ agents, fiber: { entry: {} }, get: name => ({ credentials: creds, configEditor: editor,
-        workingDirectory: { get: () => dir } })[name], sessionController: {
-        resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async value => { prompts.push(value); return { accepted: true } },
+        workingDirectory: { get: () => workspace, host: () => remote ? { id: 'remote' } : undefined } })[name], sessionController: {
+        resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async value => { prompts.push(value); return { accepted } },
         events: async () => ({ records: [] }),
-      } }, raw, 'AGENT_RELAY_TOKEN', (path, options) => corrupt && path.endsWith('/download') ? new Response('YYYY') : fetch(path, options))
+      } }, raw, 'AGENT_RELAY_TOKEN', (path, options) => {
+        if (path.endsWith('/read')) reads++
+        if (expire && path.endsWith('/nodes') && options.method === 'POST') {
+          return Response.json({ error: { code: 'stage_expired' } }, { status: 410 })
+        }
+        return corrupt && path.endsWith('/download') ? new Response('YYYY') : fetch(path, options)
+      })
       async function call(method, request) {
         const parsed = rpc[method].request.parse(request)
         const agent = request.sessionId ? await runtime.resolveAgent(request.sessionId, signal()) : undefined
@@ -83,7 +97,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal((await call('getSessionTurns', source)).turns.length, 0)
       assert.equal((await call('listThreads', source)).users.length, 2)
       const filename = '案例.txt'
-      const path = join(dir, filename)
+      const path = join(workspace, filename)
       await writeFile(path, 'test')
       const packet = { schemaVersion: 1, conclusion: 'Original', locked: ['Budget'], excerpts: [
         { speaker: 'human', label: 'Quote', sourceTurnSeq: 7, content: '  Keep whitespace\n' },
@@ -101,7 +115,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const threadId = receive.thread.id
       assert.equal(receive.node.seq, 1)
       await assert.rejects(call('commitHandoff', { ...source, confirmationCode: preview.confirmationCode }), { code: 'confirmation_expired' })
-      const linksPath = join(raw.filesRoot, '.session-links.json')
+      const linksPath = join(raw.filesRoot, 'links', sessionKey('source') + '.json')
       assert.equal((await stat(linksPath)).mode & 0o777, 0o600)
       assert.equal((await call('pollSync', source)).linked.behindCount, 0)
       const fullRequest = { ...source, targetSessionId: target.sessionId, threadId, mode: 'full', deliver: 'draft' }
@@ -110,10 +124,20 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(await runtime.getLink(target.sessionId), undefined)
       corrupt = false
       const full = await call('syncToSession', fullRequest)
-      assert.equal(full.syncedSeq, 1)
+      assert.equal(full.syncedSeq, 0)
+      assert.equal(reads, 0)
+      assert.equal(await runtime.getLink('target'), undefined)
+      await assert.rejects(call('ackSyncDelivery', { ...source, ...full.pendingAck }), { code: 'confirmation_expired' })
+      await assert.rejects(call('ackSyncDelivery', { ...target, ...full.pendingAck, toSeq: 2 }), { code: 'confirmation_expired' })
+      assert.equal((await call('ackSyncDelivery', { ...target, ...full.pendingAck })).syncedSeq, 1)
+      assert.equal(reads, 1)
+      assert.equal(full.localDir, join(raw.filesRoot, 'sessions', sessionKey('target'), threadId))
       assert.deepEqual(full.quoteSummary, { label: '议题交接', title: 'Thread <1>', detail: '#1–#1', body: 'Original' })
       assert.equal(full.downloadedFiles[0].sha256, createHash('sha256').update('test').digest('hex'))
-      assert.equal(await readFile(join(full.localDir, 'n1_' + filename), 'utf8'), 'test')
+      assert.equal(full.downloadedFiles[0].location, 'workspace')
+      assert.equal(await readFile(full.downloadedFiles[0].localPath, 'utf8'), 'test')
+      const other = await call('syncToSession', { ...source, threadId, mode: 'full', deliver: 'draft' })
+      assert.notEqual(other.localDir, full.localDir)
       assert.match(await readFile(join(full.localDir, 'HANDOFF.md'), 'utf8'), /Original/)
       const fullEnvelope = JSON.parse(await readFile(join(full.localDir, 'envelope.json'), 'utf8'))
       assert.equal(full.envelopeText, renderRelayContextEnvelope(fullEnvelope))
@@ -141,6 +165,72 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const appendedPreview = await call('prepareHandoff', { ...source, draft: { kind: 'append', threadId, packet } })
       const appended = await call('commitHandoff', { ...source, confirmationCode: appendedPreview.confirmationCode })
       assert.equal(appended.node.seq, 4)
+      assert.equal((await runtime.getLink('source')).syncedSeq, 1)
+      assert.equal(JSON.parse(await readFile(join(other.localDir, 'envelope.json'))).mode, 'full')
+      accepted = false
+      await assert.rejects(call('syncToSession', { ...fullRequest, deliver: 'prompt' }), { code: 'prompt_rejected' })
+      assert.equal(reads, 2)
+      assert.equal((await runtime.getLink('target')).syncedSeq, 3)
+      const v1 = (await call('getThreadFiles', { ...source, threadId })).items[0]
+      await writeFile(path, 'revised')
+      const replace = { kind: 'append', threadId, packet: { ...packet, refs: [{ path: '/outside' }] },
+        attachments: [{ path, replacesFileId: v1.fileId, note: 'changed' }] }
+      await assert.rejects(call('prepareHandoff', { ...target, draft: { ...replace, expectedMemberIds: [userA.user.id] } }),
+        { code: 'audience_changed' })
+      const expired = await call('prepareHandoff', { ...target, draft: replace })
+      expire = true
+      await assert.rejects(call('commitHandoff', { ...target, confirmationCode: expired.confirmationCode }), { code: 'stage_expired' })
+      expire = false
+      const preview2 = await call('prepareHandoff', { ...target, draft: replace })
+      assert.notEqual(expired.idempotencyKey, preview2.idempotencyKey)
+      assert.equal(preview2.preview.totalAttachmentBytes, 7)
+      assert.equal(preview2.preview.attachments[0].replacesLabel, filename + ' v1')
+      const v2 = await call('commitHandoff', { ...target, confirmationCode: preview2.confirmationCode })
+      const stale = await call('prepareHandoff', { ...target, draft: replace })
+      assert.equal(stale.preview.attachments[0].staleTip.versionNo, 2)
+      const conflict = await call('commitHandoff', { ...target, confirmationCode: stale.confirmationCode })
+      assert.equal(conflict.outcome, 'conflict')
+      assert.equal(conflict.conflict.currentTip.fileId, v2.node.files[0].id)
+      assert.equal(conflict.conflict.attachmentIndex, 0)
+      const latest = await call('syncToSession', fullRequest)
+      assert.deepEqual(latest.downloadedFiles.map(file => file.fileId), [v2.node.files[0].id])
+      assert.equal(latest.downloadedFiles[0].localPath, full.downloadedFiles[0].localPath)
+      assert.match(latest.envelopeText, /version="2".*note="changed"/)
+      assert.match(latest.envelopeText, /path-ref path="\/outside"/)
+      await call('ackSyncDelivery', { ...target, ...latest.pendingAck })
+      const empty = await call('syncToSession', { ...fullRequest, mode: 'delta' })
+      assert.match(empty.quoteSummary.detail, /无新增交接/)
+      assert.ok(empty.fromSeq <= empty.toSeq)
+      const history = await call('getThreadFiles', { ...target, threadId, artifactId: v1.artifactId, view: 'all', limit: 1 })
+      assert.ok(history.nextCursor)
+      const historical = await call('saveThreadFiles', { ...target, threadId, fileIds: [v1.fileId], workspace: false })
+      assert.equal(historical.savedFiles[0].location, 'cache')
+      assert.equal(await readFile(historical.savedFiles[0].localPath, 'utf8'), 'test')
+      assert.equal(await readFile(full.downloadedFiles[0].localPath, 'utf8'), 'revised')
+      const upload = await fetch(origin + '/api/v1/threads/' + threadId + '/files', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/octet-stream',
+          'X-Filename': 'private.txt', 'Idempotency-Key': 'human-only-file' }, body: 'human only' })
+      const { file } = await upload.json()
+      const note = await fetch(origin + '/api/v1/threads/' + threadId + '/nodes', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/json', 'Idempotency-Key': 'human-only-note' },
+        body: JSON.stringify({ kind: 'note', bodyText: 'private', attachments: [{ fileId: file.id, note: 'private note',
+          replacesFileId: v2.node.files[0].id }] }) })
+      assert.equal(note.status, 201)
+      remote = true
+      const onlyNote = await call('syncToSession', { ...fullRequest, mode: 'delta' })
+      assert.match(onlyNote.quoteSummary.detail, /无新增交接/)
+      assert.equal(onlyNote.downloadedFiles[0].location, 'cache')
+      assert.deepEqual(onlyNote.downloadedFiles.map(row => row.fileId), [v2.node.files[0].id])
+      assert.doesNotMatch(await readFile(join(onlyNote.localDir, 'envelope.json'), 'utf8'), /private\.txt|private note/)
+      const tools = new Map()
+      registerBusinessTools({ agents, on() {}, effect: register => register(), commands: { register() {} },
+        tools: { guard() {}, register: tool => tools.set(tool.name, tool) } }, runtime, tool => tool)
+      const pull = () => tools.get('relay_pull_thread').execute({ mode: 'delta' }, { agent: agents.get('source'), signal: signal() })
+      const firstPull = await pull()
+      assert.match(firstPull.result.envelopeText, /<node seq="5"/)
+      assert.equal((await runtime.getLink('source')).syncedSeq, onlyNote.toSeq)
+      const nextPull = await pull()
+      assert.doesNotMatch(nextPull.result.envelopeText, /<node seq=/)
       const inlinePreview = await call('prepareHandoff', { ...source, draft: { kind: 'new', title: 'No attachments', packet } })
       const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
       assert.equal(inline.node.seq, 1)

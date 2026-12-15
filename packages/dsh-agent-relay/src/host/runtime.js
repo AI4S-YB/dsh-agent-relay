@@ -1,21 +1,21 @@
 import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { RelayError } from './api.js'
-import { threadId } from './contracts.js'
-import { downloadFile, attachmentsByNode, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
+import { conflictDetails, threadId } from './contracts.js'
+import { saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
 import { readTurns } from './history.js'
-import { atomicWrite, createLinks, privateDirectory, serialize } from './links.js'
-import { fileResponseSchema, markReadSchema, nodeResponseSchema, nodesResponseSchema, renderHandoffMarkdown,
+import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
+import { fileResponseSchema, markReadSchema, nodeResponseSchema, renderHandoffMarkdown,
   renderRelayContextEnvelope, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema,
-  threadsResponseSchema, usersResponseSchema } from './protocol.js'
+  threadsResponseSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema } from './protocol.js'
 import { createSettings } from './settings.js'
 
 const threadsPath = '/api/v1/threads'
 const pathFor = id => threadsPath + '/' + encodeURIComponent(threadId.parse(id))
 const previewLifetime = 300_000
-const privacyNotice = '议题成员可查看结论、摘录和附件。请核对接收范围，并删除凭据、私聊及无关内容。'
-const withoutPath = ({ filename, sizeBytes, sha256 }) => ({ filename, sizeBytes, sha256 })
+const privacyNotice = '议题成员可查看结论、摘录、附件和引用路径。引用不复制内容。请核对接收范围，并删除凭据、私聊及无关内容。'
+const sessionDir = (root, sessionId, id) => join(root, 'sessions', sessionKey(sessionId), threadId.parse(id))
+const sortedIds = ids => JSON.stringify([...new Set(ids)].sort())
 const ok = value => ({ outcome: 'ok', ...value })
 
 async function retryWrite(run, signal) {
@@ -34,7 +34,31 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
   const root = expandPath(config.filesRoot)
   const links = createLinks(root)
   const confirmations = new Map()
-  const getLink = async sessionId => (await links.read())[sessionId]
+  const getLink = links.read
+  const pending = new WeakMap()
+  const lock = sessionId => join(root, 'links', sessionKey(sessionId))
+  const cwd = agent => {
+    try {
+      const directory = ctx.get('workingDirectory')
+      if (directory?.host?.(agent.session)) return null
+      return directory?.get(agent.session) ?? null
+    } catch { return null }
+  }
+  const page = (id, query, signal, token) => {
+    const params = new URLSearchParams(Object.entries(query).filter(([, value]) => value !== undefined))
+    return api.json(pathFor(id) + '/files?' + params, threadFilesResponseSchema, { signal, token })
+  }
+  async function vault(id, snapshotSeq, signal, token) {
+    const files = new Map()
+    let cursor
+    do {
+      const result = await page(id, { view: 'all', snapshotSeq, limit: 200, cursor }, signal, token)
+      if (result.snapshotSeq !== snapshotSeq || result.nextCursor && result.nextCursor === cursor) throw new RelayError('server_protocol')
+      for (const file of result.items) files.set(file.fileId, file)
+      cursor = result.nextCursor
+    } while (cursor)
+    return files
+  }
   const synced = (link, id) => link?.threadId === id ? link.syncedSeq : 0
   const detail = (id, signal, token) => api.json(pathFor(id), threadDetailResponseSchema, { signal, token })
   const markRead = (id, seq, signal, token) => retryWrite(() => api.json(pathFor(id) + '/read', markReadSchema,
@@ -65,11 +89,31 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     if (recipients.some(user => !user)) throw new RelayError('invalid_recipient')
     const targetIds = [...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])]
     if (targetIds.some(id => id !== account.id && !ids.includes(id))) throw new RelayError('invalid_recipient')
-    const cwd = ctx.get('workingDirectory')?.get(agent.session) ?? homedir()
-    const attachments = await inspectAttachments(draft.attachmentPaths, cwd, signal)
+    const expectedMemberIds = [...ids, account.id]
+    if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
+    const items = draft.attachments ?? draft.attachmentPaths?.map(path => ({ path }))
+    const attachments = await inspectAttachments(items, cwd(agent), signal)
+    const files = existing && attachments.some(item => item.replacesFileId)
+      ? await vault(existing.thread.id, existing.thread.latestSeq, signal) : new Map()
+    const previews = attachments.map(({ path, ...file }) => {
+      if (!file.replacesFileId) return file
+      const prior = files.get(file.replacesFileId)
+      if (!prior) throw new RelayError('invalid_attachment')
+      const latest = [...files.values()].filter(row => row.artifactId === prior.artifactId)
+        .sort((a, b) => b.versionNo - a.versionNo)[0]
+      file.replacesLabel = prior.filename + ' v' + prior.versionNo
+      file.unchanged = file.sha256 === prior.sha256
+      if (latest.fileId !== prior.fileId) {
+        const { fileId, filename, versionNo, nodeSeq, nodeKind, uploadedBy, createdAt } = latest
+        file.staleTip = versionConflictTipSchema.parse({ fileId, filename, versionNo, nodeSeq, nodeKind, uploadedBy,
+          createdAt, authorDisplayName: latest.author.displayName })
+      }
+      return file
+    })
     const preview = { title, recipients, conclusion: draft.packet.conclusion, excerptsCount: draft.packet.excerpts?.length ?? 0,
-      attachments: attachments.map(withoutPath), privacyNotice }
-    return { agent, draft, accountId: account.id, existingMembers: ids.sort(), attachments, preview,
+      attachments: previews, totalAttachmentBytes: attachments.reduce((sum, item) => sum + item.sizeBytes, 0),
+      refs: draft.packet.refs ?? [], privacyNotice }
+    return { agent, draft, accountId: account.id, expectedMemberIds, attachments, preview,
       key: randomUUID(), expires: Date.now() + previewLifetime }
   }
 
@@ -78,7 +122,7 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     if (plan.expires <= Date.now()) throw new RelayError('confirmation_expired')
     const sessionId = agent.session.id
     await privateDirectory(root, { recursive: true })
-    return serialize(join(root, '.session-' + sessionId), () => withStagedAttachments(root, attachments, signal, async staged => {
+    return serialize(lock(sessionId), () => withStagedAttachments(root, attachments, signal, async staged => {
       if (ctx.agents.get(agent.id) !== agent) throw new RelayError('session_not_accessible')
       // Keep every request in this write under the identity that approved the preview.
       const token = await settings.resolveToken()
@@ -86,12 +130,12 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       if (account.id !== plan.accountId || !token) throw new RelayError('confirmation_expired')
       if (draft.kind === 'append') {
         const { thread } = await api.json(pathFor(draft.threadId), threadDetailResponseSchema, { signal, token })
-        const ids = thread.members.map(member => member.userId).filter(id => id !== account.id).sort()
-        if (thread.title !== plan.preview.title || JSON.stringify(ids) !== JSON.stringify(plan.existingMembers)) {
+        const ids = thread.members.map(member => member.userId)
+        if (thread.title !== plan.preview.title || sortedIds(ids) !== sortedIds(plan.expectedMemberIds)) {
           throw new RelayError('confirmation_expired')
         }
       }
-      const base = { kind: 'handoff', packet: draft.packet,
+      const base = { kind: 'handoff', packet: draft.packet, expectedMemberIds: plan.expectedMemberIds,
         ...(draft.kind === 'append' && draft.replyToSeq !== undefined ? { replyToSeq: draft.replyToSeq } : {}),
         mentions: [...new Set([...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])])],
       }
@@ -102,7 +146,7 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       }), signal) : undefined
       const id = created?.thread.id ?? draft.threadId
       const path = pathFor(id)
-      const fileIds = []
+      const uploadedFiles = []
       for (const [index, file] of staged.entries()) {
         const uploaded = await retryWrite(async () => {
           const stream = file.stream()
@@ -111,61 +155,112 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
           finally { stream.destroy() }
         }, signal)
         if (uploaded.file.sha256 !== file.sha256 || uploaded.file.sizeBytes !== file.sizeBytes) throw new RelayError('attachment_checksum_mismatch')
-        fileIds.push(uploaded.file.id)
+        uploadedFiles.push({ fileId: uploaded.file.id, replacesFileId: file.replacesFileId, note: file.note })
       }
       const appended = inline ? undefined : await retryWrite(() => api.json(path + '/nodes', nodeResponseSchema,
-        { signal, token, method: 'POST', key, json: { ...base, fileIds } }), signal)
+        { signal, token, method: 'POST', key, json: { ...base, attachments: uploadedFiles } }), signal).catch(error => {
+        const details = conflictDetails.safeParse(error.details)
+        if (error.code === 'version_conflict' && details.success) {
+          const attachmentIndex = uploadedFiles.findIndex(file => file.fileId === details.data.fileId &&
+            file.replacesFileId === details.data.expectedFileId)
+          if (attachmentIndex >= 0) error.conflict = { ...details.data, attachmentIndex }
+        }
+        throw error
+      })
       const result = await api.json(path, threadDetailResponseSchema, { signal, token })
       const node = appended?.node ?? result.nodes.find(item => item.seq === created.thread.latestSeq)
       if (!node || node.kind !== 'handoff') throw new RelayError('server_protocol')
-      await linkThread(sessionId, result.thread, node.seq, join(root, id))
+      const previous = synced(await getLink(sessionId), id)
+      const through = node.seq === 1 || node.seq === previous + 1 ? node.seq : previous
+      await linkThread(sessionId, result.thread, through, sessionDir(root, sessionId, id))
+      if (pending.get(agent)?.thread.id !== id) pending.delete(agent)
       return { thread: result.thread, node }
     }))
   }
 
+  async function acknowledge(sessionId, delivery, signal) {
+    const { thread, toSeq, localDir, token } = delivery
+    await markRead(thread.id, toSeq, signal, token)
+    const { syncedSeq } = await linkThread(sessionId, thread, toSeq, localDir)
+    pending.delete(delivery.agent)
+    return { syncedSeq }
+  }
+
   async function syncToSession(request, signal) {
     const { sessionId, targetSessionId = sessionId, threadId: id, mode = 'full', deliver = 'draft' } = request
-    if (targetSessionId !== sessionId) await resolveAgent(targetSessionId, signal)
-    return serialize(join(root, '.session-' + targetSessionId), () => serialize(join(root, id), async () => {
+    const agent = await resolveAgent(targetSessionId, signal)
+    return serialize(lock(targetSessionId), async () => {
       const token = await settings.resolveToken()
       if (!token) throw new RelayError('credential_missing')
-      const { thread, nodes: history } = await detail(id, signal, token)
-      const since = mode === 'delta' ? synced(await getLink(targetSessionId), id) : 0
-      const fromSeq = since + 1
+      const { thread, nodes } = await detail(id, signal, token)
+      const previous = synced(await getLink(targetSessionId), id)
+      const since = mode === 'delta' ? previous : 0
       const toSeq = thread.latestSeq
-      const { nodes } = await api.json(pathFor(id) + '/nodes?' + new URLSearchParams({ sinceSeq: String(since), kind: 'handoff' }),
-        nodesResponseSchema, { signal, token })
-      const localDir = await privateDirectory(root, { recursive: true }).then(() => privateDirectory(join(root, id)))
-      const retained = nodes.filter(node => node.seq <= toSeq)
-      const allFiles = attachmentsByNode(history)
-      const fileIds = new Set([...retained.flatMap(node => node.files.map(file => file.id)), ...thread.liveState.latestFiles.map(file => file.fileId)])
-      const downloadedFiles = []
-      for (const fileId of fileIds) {
-        const file = allFiles.get(fileId)
-        if (!file) throw new RelayError('server_protocol')
-        downloadedFiles.push(await downloadFile(api, file, localDir, signal, token))
+      const retained = nodes.filter(node => node.kind === 'handoff' && node.seq > since && node.seq <= toSeq)
+      const fromSeq = Math.min(since + 1, toSeq)
+      const files = await vault(id, toSeq, signal, token)
+      const selected = thread.liveState.latestFiles.map(ref => {
+        const file = files.get(ref.fileId)
+        if (!file?.agentEligible || file.sha256 !== ref.sha256 || file.sizeBytes !== ref.sizeBytes) throw new RelayError('server_protocol')
+        return file
+      })
+      const workspace = cwd(agent)
+      if (workspace && isAbsolute(workspace)) {
+        const inside = relative(workspace, root)
+        if (!isAbsolute(inside) && inside !== '..' && !inside.startsWith('..' + sep)) throw new RelayError('private_root_in_workspace')
       }
+      const localDir = await privateDirectory(sessionDir(root, targetSessionId, id), { recursive: true })
+      const downloadedFiles = await saveFiles(root, api, thread, selected, workspace, signal, token)
       const localFilePaths = Object.fromEntries(downloadedFiles.map(file => [file.fileId, file.localPath]))
-      const envelope = { thread: { id, title: thread.title, liveState: thread.liveState }, nodes: retained, mode, fromSeq, toSeq, localFilePaths }
+      const fileMetadata = Object.fromEntries([...files.values()].filter(file => file.agentEligible)
+        .map(({ fileId, artifactId, versionNo, replacesFileId, note }) => [fileId, { artifactId, versionNo, replacesFileId, note }]))
+      const envelope = { thread: { id, title: thread.title, liveState: thread.liveState }, nodes: retained,
+        mode, fromSeq, toSeq, localFilePaths, fileMetadata }
       const envelopeText = renderRelayContextEnvelope(envelope)
       await atomicWrite(join(localDir, 'HANDOFF.md'), renderHandoffMarkdown(envelope))
       await atomicWrite(join(localDir, 'envelope.json'), JSON.stringify({ ...envelope, envelopeText }, null, 2) + '\n')
       signal.throwIfAborted()
+      const delivery = { thread: { id, title: thread.title }, toSeq, localDir, token, agent }
+      let syncedSeq = previous
       if (deliver === 'prompt') {
         const receipt = await ctx.sessionController.prompt({ sessionId: targetSessionId, requestId: randomUUID(),
           mode: 'queue', content: [{ type: 'text', text: envelopeText }] }, signal)
         if (receipt?.accepted !== true) throw new RelayError('prompt_rejected')
-      }
-      await linkThread(targetSessionId, thread, toSeq, localDir)
-      await markRead(id, toSeq, signal, token)
-      const quoteSummary = { label: '议题交接', title: thread.title, detail: '#' + fromSeq + '–#' + toSeq,
+        syncedSeq = (await acknowledge(targetSessionId, delivery, signal)).syncedSeq
+      } else pending.set(agent, delivery)
+      const quoteSummary = { label: '议题交接', title: thread.title,
+        detail: retained.length ? '#' + fromSeq + '–#' + toSeq : '无新增交接 · 截至 #' + toSeq,
         body: thread.liveState.latestConclusion ?? '' }
-      return { threadId: id, title: thread.title, fromSeq, toSeq, syncedSeq: toSeq, localDir,
+      return { threadId: id, title: thread.title, fromSeq, toSeq, syncedSeq, localDir,
+        ...(deliver === 'draft' ? { pendingAck: { threadId: id, toSeq } } : {}),
         downloadedFiles, envelopeText, quoteSummary, delivered: deliver }
-    }))
+    })
   }
 
   const session = {
+    async ackSyncDelivery({ sessionId, threadId, toSeq }, signal, agent) {
+      return serialize(lock(sessionId), async () => {
+        const delivery = pending.get(agent)
+        if (!delivery || delivery.agent !== agent || delivery.thread.id !== threadId ||
+          delivery.toSeq !== toSeq || delivery.token !== await settings.resolveToken()) throw new RelayError('confirmation_expired')
+        return acknowledge(sessionId, delivery, signal)
+      })
+    },
+    getThreadFiles({ sessionId, threadId, ...query }, signal) {
+      return page(threadId, query, signal)
+    },
+    async inspectTrayFiles({ paths, threadId }, signal, agent) {
+      return { files: await inspectTrayFiles(root, paths, cwd(agent), threadId, signal) }
+    },
+    async saveThreadFiles({ threadId, fileIds, workspace = true }, signal, agent) {
+      const token = await settings.resolveToken()
+      if (!token) throw new RelayError('credential_missing')
+      const { thread } = await detail(threadId, signal, token)
+      const files = await vault(threadId, thread.latestSeq, signal, token)
+      const selected = [...new Set(fileIds)].map(id => files.get(id))
+      if (selected.some(file => !file)) throw new RelayError('invalid_attachment')
+      return { savedFiles: await saveFiles(root, api, thread, selected, workspace ? cwd(agent) : null, signal, token) }
+    },
     async status({ sessionId }, signal) {
       const { bound } = await settings.credential()
       let user
@@ -176,9 +271,9 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       return { protocol: 1, configured: bound, serverUrl: config.serverUrl, pollIntervalSeconds: config.pollIntervalSeconds,
         user, linkedThread: await getLink(sessionId) }
     },
-    async listThreads(_request, signal) {
-      const [{ threads }, users, local] = await Promise.all([api.json(threadsPath, threadsResponseSchema, { signal }), listUsers(signal), links.read()])
-      return { threads, users, links: local }
+    async listThreads({ sessionId }, signal) {
+      const [{ threads }, users, local] = await Promise.all([api.json(threadsPath, threadsResponseSchema, { signal }), listUsers(signal), getLink(sessionId)])
+      return { threads, users, links: local ? { [sessionId]: local } : {} }
     },
     async getThreadDetail(request, signal) {
       const result = await detail(request.threadId, signal)
@@ -215,7 +310,10 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       const plan = confirmations.get(confirmationCode)
       if (plan?.agent !== agent) throw new RelayError('confirmation_expired')
       confirmations.delete(confirmationCode)
-      return commit(plan, signal)
+      return commit(plan, signal).catch(error => {
+        if (error.conflict) return { outcome: 'conflict', code: error.code, conflict: error.conflict }
+        throw error
+      })
     },
     syncToSession,
   }

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { linkSchema } from './links.js'
 import { handoffPacketV1Schema, nodeSummarySchema, threadStatusSchema, threadNodeSchema, threadSchema,
-  nodeFileSchema, userSchema } from './protocol.js'
+  nodeFileSchema, userSchema, pathRefSchema, threadFilesResponseSchema, versionConflictTipSchema } from './protocol.js'
 import { tokenSchema } from './api.js'
 
 export function originOf(value) {
@@ -32,13 +32,27 @@ const thread = session.extend({ threadId })
 const mode = z.enum(['full', 'delta'])
 const deliver = z.enum(['draft', 'prompt'])
 export const limit = z.number().int().min(1).max(40).optional()
+const draftFields = {
+  packet: handoffPacketV1Schema, attachmentPaths: z.array(filename).max(10).optional(),
+  attachments: z.array(z.strictObject({ path: filename, replacesFileId: threadId.optional(),
+    note: z.string().trim().min(1).optional() })).max(10).optional(),
+  expectedMemberIds: z.array(id).max(101).optional(),
+}
 export const handoffDraft = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('new'), title: z.string().trim().min(1).max(500), memberIds: z.array(id).max(100).optional(),
-    packet: handoffPacketV1Schema, attachmentPaths: z.array(filename).max(10).optional() }),
+    ...draftFields }),
   z.strictObject({ kind: z.literal('append'), threadId, replyToSeq: seq.optional(), mentions: z.array(id).max(100).optional(),
-    packet: handoffPacketV1Schema, attachmentPaths: z.array(filename).max(10).optional() }),
-])
-const filePreview = z.strictObject({ filename: z.string(), sizeBytes: cursor, sha256: fingerprint })
+    ...draftFields }),
+]).refine(draft => !(draft.attachments && draft.attachmentPaths))
+const fileInfo = z.strictObject({ filename: z.string(), sizeBytes: cursor, sha256: fingerprint })
+const filePreview = fileInfo.extend({ replacesFileId: id.optional(), replacesLabel: z.string().optional(),
+  note: z.string().optional(), unchanged: z.boolean().optional(), staleTip: versionConflictTipSchema.optional() })
+const savedFile = fileInfo.extend({ fileId: id, localPath: z.string(), location: z.enum(['workspace', 'cache']),
+  conflictSavedAs: z.string().optional() })
+const replacement = z.strictObject({ threadId, fileId: id, artifactId: id, versionNo: seq, filename,
+  modified: z.boolean(), unchanged: z.boolean() })
+const pendingAck = z.strictObject({ threadId, toSeq: cursor })
+export const conflictDetails = z.strictObject({ fileId: id, artifactId: id, expectedFileId: id, currentTip: versionConflictTipSchema })
 const connection = {
   health: z.enum(['ok', 'unavailable']),
   identity: z.enum(['ok', 'unavailable', 'unauthorized', 'not_configured', 'skipped_unsaved_origin']),
@@ -48,8 +62,8 @@ const credential = z.strictObject({ bound: z.boolean(), writable: z.boolean() })
 const error = z.strictObject({ outcome: z.literal('error'), code: z.string() })
 const contract = (request, result) => ({ request, result: z.union([z.strictObject({ outcome: z.literal('ok'), ...result }), error]) })
 const syncResult = {
-  threadId, title: z.string(), fromSeq: seq, toSeq: cursor, syncedSeq: cursor, localDir: z.string(),
-  downloadedFiles: z.array(filePreview.extend({ fileId: id, localPath: z.string() })), envelopeText: z.string(),
+  threadId, title: z.string(), fromSeq: cursor, toSeq: cursor, syncedSeq: cursor, localDir: z.string(),
+  downloadedFiles: z.array(savedFile), pendingAck: pendingAck.optional(), envelopeText: z.string(),
   quoteSummary: z.strictObject({ label: z.string(), title: z.string(), detail: z.string().optional(), body: z.string() }), delivered: deliver,
 }
 const toolResult = z.strictObject({ callId: z.string().max(256), toolName: id, isError: z.boolean(),
@@ -64,6 +78,18 @@ export const rpc = {
     pollIntervalSeconds: z.number().int(), user: userSchema.optional(), linkedThread: linkSchema.optional() }),
   listThreads: contract(session, { threads: z.array(threadSchema), users: z.array(userSchema), links: z.record(z.string(), linkSchema) }),
   getThreadDetail: contract(thread, { thread: threadSchema, nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema), syncedSeq: cursor }),
+  getThreadFiles: contract(thread.extend({ view: z.enum(['latest', 'all']).optional(), artifactId: threadId.optional(),
+    snapshotSeq: cursor.optional(), limit: seq.max(200).optional(), cursor: z.string().min(1).max(4096).optional() }),
+    threadFilesResponseSchema.shape),
+  inspectTrayFiles: contract(session.extend({ paths: z.array(filename).max(10), threadId: threadId.optional() }), {
+    files: z.array(z.discriminatedUnion('readable', [
+      fileInfo.extend({ path: filename, readable: z.literal(true), suggestedReplace: replacement.optional() }),
+      z.strictObject({ path: filename, filename, readable: z.literal(false), errorCode: id }),
+    ])),
+  }),
+  saveThreadFiles: contract(thread.extend({ fileIds: z.array(threadId).min(1).max(10), workspace: z.boolean().optional() }),
+    { savedFiles: z.array(savedFile) }),
+  ackSyncDelivery: contract(session.extend(pendingAck.shape), { syncedSeq: cursor }),
   pollSync: contract(session, { totalUnreadThreads: cursor, totalUnreadNodes: cursor, linked: z.strictObject({
     threadId, title: z.string(), status: threadStatusSchema, latestSeq: cursor, syncedSeq: cursor,
     behindCount: cursor, latestNode: nodeSummarySchema.nullable(),
@@ -76,7 +102,12 @@ export const rpc = {
     replyToSeq: seq.optional(), idempotencyKey: key.optional() }), { node: threadNodeSchema }),
   prepareHandoff: contract(session.extend({ draft: handoffDraft }), { confirmationCode: key, idempotencyKey: key,
     expiresInSeconds: z.literal(300), preview: z.strictObject({ title: z.string(), recipients: z.array(userSchema),
-      conclusion: z.string(), excerptsCount: cursor, attachments: z.array(filePreview), privacyNotice: z.string() }) }),
-  commitHandoff: contract(session.extend({ confirmationCode: key }), { thread: threadSchema, node: threadNodeSchema }),
+      conclusion: z.string(), excerptsCount: cursor, attachments: z.array(filePreview), totalAttachmentBytes: cursor,
+      refs: z.array(pathRefSchema), privacyNotice: z.string() }) }),
+  commitHandoff: { request: session.extend({ confirmationCode: key }), result: z.union([
+    z.strictObject({ outcome: z.literal('ok'), thread: threadSchema, node: threadNodeSchema }), error,
+    z.strictObject({ outcome: z.literal('conflict'), code: z.literal('version_conflict'),
+      conflict: conflictDetails.extend({ attachmentIndex: cursor }) }),
+  ]) },
   syncToSession: contract(thread.extend({ targetSessionId: id.optional(), mode, deliver }), syncResult),
 }

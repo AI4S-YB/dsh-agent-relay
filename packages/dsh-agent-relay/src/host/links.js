@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { RelayError } from './api.js'
 
@@ -8,6 +9,7 @@ export const linkSchema = z.strictObject({
   threadId: z.string().min(1), threadTitle: z.string().min(1), syncedSeq: z.number().int().nonnegative(),
   localDir: z.string().min(1), updatedAt: z.iso.datetime(),
 })
+export const sessionKey = id => createHash('sha256').update(id).digest('hex')
 const linksSchema = z.record(z.string(), linkSchema)
 const pendingWrites = new Map()
 
@@ -21,8 +23,10 @@ export function serialize(key, run) {
 }
 
 export async function privateDirectory(path, { recursive = false } = {}) {
-  await mkdir(path, { recursive, mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
-  if (!(await lstat(path)).isDirectory()) throw new RelayError('unsafe_local_directory')
+  path = resolve(path)
+  if (recursive && dirname(path) !== path) await privateDirectory(dirname(path), { recursive })
+  await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
+  if (!(await lstat(path)).isDirectory() || await realpath(path) !== path) throw new RelayError('unsafe_local_directory')
   return path
 }
 
@@ -36,31 +40,41 @@ export async function atomicWrite(path, text) {
   }
 }
 
+export async function readPrivate(path, schema) {
+  let handle
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = await handle.stat()
+    if (!info.isFile() || info.mode & 0o077) throw new RelayError('unsafe_session_links')
+    return schema.parse(JSON.parse(await handle.readFile('utf8')))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new RelayError('invalid_session_links')
+  } finally { await handle?.close() }
+}
+
 export function createLinks(root) {
-  const path = join(root, '.session-links.json')
-  async function read() {
-    let raw
-    try {
-      const info = await lstat(path)
-      if (!info.isFile() || info.mode & 0o077) throw new RelayError('unsafe_session_links')
-      raw = await readFile(path, 'utf8')
-    } catch (error) {
-      if (error.code === 'ENOENT') return Object.create(null)
-      throw error
-    }
-    try { return Object.assign(Object.create(null), linksSchema.parse(JSON.parse(raw))) }
-    catch { throw new RelayError('invalid_session_links') }
+  const pathFor = sessionId => join(root, 'links', sessionKey(sessionId) + '.json')
+  async function read(sessionId) {
+    await privateDirectory(join(root, 'links'), { recursive: true })
+    const path = pathFor(sessionId)
+    const saved = await readPrivate(path, linkSchema)
+    if (saved) return saved
+    const legacy = await readPrivate(join(root, '.session-links.json'), linksSchema)
+    if (!legacy || !Object.hasOwn(legacy, sessionId)) return
+    const link = legacy[sessionId]
+    await atomicWrite(path, JSON.stringify(link) + '\n')
+    return link
   }
   return {
-    read,
+    read: sessionId => serialize(pathFor(sessionId), () => read(sessionId)),
     write(sessionId, link) {
+      const path = pathFor(sessionId)
       return serialize(path, async () => {
-        await privateDirectory(root, { recursive: true })
-        const links = await read()
-        const previous = links[sessionId]
+        const previous = await read(sessionId)
         const syncedSeq = previous?.threadId === link.threadId ? Math.max(previous.syncedSeq, link.syncedSeq) : link.syncedSeq
-        links[sessionId] = linkSchema.parse({ ...link, syncedSeq, updatedAt: new Date().toISOString() })
-        await atomicWrite(path, JSON.stringify(links, null, 2) + '\n')
+        const value = linkSchema.parse({ ...link, syncedSeq, updatedAt: new Date().toISOString() })
+        await atomicWrite(path, JSON.stringify(value, null, 2) + '\n')
+        return value
       })
     },
   }

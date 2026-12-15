@@ -32,6 +32,12 @@ test('standalone packet, filenames, XML and Markdown match shared v1', () => {
       mode, fromSeq: mode === 'full' ? 1 : 3, toSeq: 3, localFilePaths: { file: '/local/&/A.txt' } }
     assert.equal(protocol.renderRelayContextEnvelope(input), shared.renderRelayContextEnvelope(input))
     assert.equal(protocol.renderHandoffMarkdown(input), shared.renderHandoffMarkdown(input))
+    const refs = [{ path: '/external/研究<&"', host: 'lab', label: 'source', note: 'read only' }]
+    const current = { ...input, nodes: [{ ...node, packet: { ...packet, refs } }],
+      fileMetadata: { file: { artifactId: 'series', versionNo: 2, replacesFileId: 'prior', note: '<fix>' } } }
+    assert.deepEqual(protocol.handoffPacketV1Schema.parse(current.nodes[0].packet), shared.handoffPacketV1Schema.parse(current.nodes[0].packet))
+    assert.equal(protocol.renderRelayContextEnvelope(current), shared.renderRelayContextEnvelope(current))
+    assert.equal(protocol.renderHandoffMarkdown(current), shared.renderHandoffMarkdown(current))
   }
 })
 
@@ -105,6 +111,8 @@ test('history pairs DSH tool results within each turn and limits text and argume
 })
 
 test('RPC request codecs are strict and separate root and session scope', () => {
+  const draft = { kind: 'new', title: 'T', packet, attachments: [{ path: 'a' }], attachmentPaths: [] }
+  assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft }).success, false)
   assert.equal(rpc.getConfig.request.safeParse({ sessionId: 's' }).success, false)
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', title: 'T', packet } }).success, true)
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', title: 'T', packet: { ...packet, extra: 1 } } }).success, false)

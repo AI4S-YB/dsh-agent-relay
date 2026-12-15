@@ -1,6 +1,9 @@
 const packageId = '@local/dsh-agent-relay'
 const panelKind = 'agent-relay'
 const errors = {
+  stage_expired: 'stage_expired · 暂存附件已过期，请重新预览并上传。', audience_changed: '议题成员已变更，请核对收件人并重新预览。',
+  private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
+  invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',
   credential_missing: '请在插件配置中绑定个人令牌。', authorization_required: '令牌已失效或没有权限。',
   owner_required: '需要本机所有者权限。', session_not_accessible: '请打开可访问的会话。',
   server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
@@ -9,6 +12,10 @@ const errors = {
   attachment_checksum_mismatch: '附件校验失败。', invalid_input: '请检查输入。',
   composer_busy: '输入框暂时无法插入内容。', invalid_recipient: '请检查收件人是否都属于议题。',
 }
+const formatBytes = bytes => bytes < 1024 ? bytes + ' B' : bytes < 1048576 ?
+  (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(2) + ' MiB'
+const refText = ref => [ref.label, ref.host, ref.path, ref.note].filter(Boolean).join(' · ')
+const trayCount = draft => draft.attachments.length + draft.refs.length
 const statusLabels = { open: '进行中', resolved: '已解决', archived: '已归档' }
 const emptySnapshot = Object.freeze({})
 const noop = () => {}
@@ -115,6 +122,9 @@ const styles = h('style', null, `
   .ar-node,.ar-note{margin:0}
   .ar-node strong,.ar-note strong{color:var(--dsw-alias-label-primary,CanvasText)}
   .ar-note{margin-inline-start:12px;padding:6px 8px;background:transparent}
+  /* Keep each file's actions beside its version and separate adjacent series. */
+  .ar-file{padding-block:8px;border-bottom:1px solid var(--ar-border)}
+  .ar-file .ar-meta{margin-block:4px}
   .ar-section{margin-block:6px}
   .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
   .ar-section ul,.ar-redline ul{margin-block:2px 0}
@@ -175,7 +185,8 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
       const span = deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
       const value = await services.call('syncToSession', { sessionId, threadId: linked.threadId, mode: 'delta', deliver }, signal)
       signal.throwIfAborted()
-      if (deliver === 'draft') insertion(inputActions, value, span)
+      if (deliver === 'draft') await services.insertDraft(sessionId, inputActions, value, span, signal)
+      services.showSaved(sessionId, value.downloadedFiles)
     }, () => services.refresh())
   }
   return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
@@ -195,6 +206,39 @@ function createClientServices(ctx) {
   const mounted = ctx.sidebarRight.mounted
   const sessions = ctx.sessions.list
   const navigation = new Map()
+  const drafts = new Map()
+  const saved = new Map()
+  const draftListeners = new Set()
+  const initial = { kind: 'new', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
+    locked: '', assumptions: '', ruledOut: '', supersedes: '', ask: '', pick: {} }
+  const draftFor = id => drafts.get(id) ?? initial
+  function subscribeDraft(listener) {
+    draftListeners.add(listener)
+    return () => draftListeners.delete(listener)
+  }
+  function useDraft(id) {
+    return React.useSyncExternalStore(subscribeDraft, () => draftFor(id))
+  }
+  function editDraft(id, changes) {
+    if (!id) return
+    if (!changes) drafts.delete(id)
+    else drafts.set(id, { ...draftFor(id), ...changes })
+    for (const listener of draftListeners) listener()
+  }
+  function enqueue(id, key, path) {
+    if (!id || !path) return
+    const draft = draftFor(id)
+    if (draft[key].some(item => item.path === path)) return
+    if (draft[key].length >= (key === 'attachments' ? 10 : 50)) throw new Error('invalid_input')
+    const item = { path }
+    if (key === 'attachments' && draft.nextReplacement) item.replacesFileId = draft.nextReplacement.fileId
+    editDraft(id, { [key]: [...draft[key], item], ...(key === 'attachments' ? { nextReplacement: undefined } : {}) })
+  }
+  function clearDrafts() {
+    drafts.clear()
+    saved.clear()
+    for (const listener of draftListeners) listener()
+  }
   const emit = () => { version += 1; for (const listener of listeners) listener() }
   const subscribe = listener => {
     if (lifetime.signal.aborted) return noop
@@ -220,8 +264,27 @@ function createClientServices(ctx) {
     const reply = await ctx.connection.rpc.call('/api', 'agentRelay/' + method, { args: { request } }, requestSignal)
     requestSignal.throwIfAborted()
     if (!reply?.ok) throw new Error(reply?.error?.code ?? 'transport_unavailable')
+    if (reply.value.outcome === 'conflict') return reply.value
     if (reply.value.outcome !== 'ok') throw new Error(reply.value.code)
+    if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
     return reply.value
+  }
+  async function insertDraft(sessionId, actions, value, span, signal) {
+    signal.throwIfAborted()
+    if (activeSession() !== sessionId) throw new Error('composer_busy')
+    await insertion(actions, value, span)
+    await call('ackSyncDelivery', { sessionId, ...value.pendingAck }, signal)
+  }
+  async function files(request, signal) {
+    const items = []
+    let { snapshotSeq, cursor } = request
+    do {
+      const result = await call('getThreadFiles', { ...request, snapshotSeq, cursor, limit: 200 }, signal)
+      items.push(...result.items)
+      snapshotSeq = result.snapshotSeq
+      cursor = result.nextCursor
+    } while (cursor)
+    return items
   }
   async function poll(sessionId, state) {
     if (state.pending || document.hidden || activeSession() !== sessionId) return
@@ -234,6 +297,7 @@ function createClientServices(ctx) {
       const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
       if (!abort.signal.aborted) state.value = { ...state.status, ...summary }
     } catch (error) {
+      if (!abort.signal.aborted && ['authorization_required', 'credential_missing'].includes(error.message)) clearDrafts()
       if (!abort.signal.aborted) state.value = { ...state.status, error: message(error) }
     } finally {
       if (state.pending !== abort) return
@@ -281,7 +345,7 @@ function createClientServices(ctx) {
     if (document.hidden) for (const state of polls.values()) clearTimeout(state.timer)
     else refresh()
   }
-  ctx.on('connection/reset', () => refresh(true))
+  ctx.on('connection/reset', () => { clearDrafts(); refresh(true) })
   ctx.effect(() => {
     const unsubscribe = subscribeActive(() => refresh())
     window.addEventListener('focus', focus)
@@ -299,9 +363,14 @@ function createClientServices(ctx) {
       polls.clear()
       listeners.clear()
       navigation.clear()
+      draftListeners.clear()
+      clearDrafts()
     }
   })
-  return { call, refresh, useActive, useSessions, usePoll, useVersion, navigation,
+  return { call, files, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+    showSaved(id, files) { saved.set(id, files) },
+    reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
+    refresh, useActive, useSessions, usePoll, useVersion, navigation,
     open(sessionId = activeSession(), threadId) {
       if (!sessionId || sessionId !== activeSession()) return
       if (threadId) navigation.set(sessionId, { threadId })
@@ -319,13 +388,10 @@ function randomKey() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-function insertion(actions, result, span) {
-  if (actions?.insertQuote?.(result.envelopeText, result.quoteSummary)) return
+async function insertion(actions, result, span) {
+  if (await actions?.insertQuote?.(result.envelopeText, result.quoteSummary)) return
   if (actions?.insertText && span) {
-    if (actions.insertText(result.envelopeText, span)) return
-  } else if (actions?.setDraft) {
-    actions.setDraft(result.envelopeText)
-    return
+    if (await actions.insertText(result.envelopeText, span)) return
   }
   throw new Error('composer_busy')
 }

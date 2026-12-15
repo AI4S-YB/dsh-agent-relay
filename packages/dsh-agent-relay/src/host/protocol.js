@@ -13,9 +13,13 @@ export const threadStatusSchema = z.enum(['open', 'resolved', 'archived'])
 export const nodeKindSchema = z.enum(['handoff', 'note'])
 
 const ruledOutItem = z.strictObject({ option: text, rejectedBecause: text })
+export const pathRefSchema = z.strictObject({
+  path: text, host: text.optional(), label: text.optional(), note: text.optional(),
+})
 export const handoffPacketV1Schema = z.strictObject({
   schemaVersion: z.literal(1),
   conclusion: text,
+  refs: z.array(pathRefSchema).max(50).optional(),
   ask: z.array(z.strictObject({ toUserIds: z.array(id).optional(), text })).optional(),
   locked: z.array(text).optional(),
   openAssumptions: z.array(text).optional(),
@@ -57,6 +61,24 @@ export const nodeFileSchema = z.strictObject({
   sha256, sizeBytes: cursor, uploadedBy: id, createdAt: timestamp,
 })
 export const fileResponseSchema = z.strictObject({ file: nodeFileSchema })
+
+export const nodeAttachmentInputSchema = z.strictObject({
+  fileId: id, replacesFileId: id.optional(), note: text.optional(),
+})
+
+export const versionConflictTipSchema = z.strictObject({
+  fileId: id, filename: text, versionNo: seq, nodeSeq: seq, nodeKind: nodeKindSchema,
+  uploadedBy: id, authorDisplayName: text, createdAt: timestamp,
+})
+export const vaultFileSchema = z.strictObject({
+  fileId: id, artifactId: id, versionNo: seq, replacesFileId: id.nullable(), filename: text,
+  mimeType: z.string().nullable(), sha256, sizeBytes: cursor, note: z.string().nullable(), meta: z.unknown().nullable(),
+  nodeId: id, nodeSeq: seq, nodeKind: nodeKindSchema, agentEligible: z.boolean(), uploadedBy: id,
+  author: userSchema, createdAt: timestamp, versionCount: seq.optional(), latestAgentFileId: id.nullable().optional(),
+})
+export const threadFilesResponseSchema = z.strictObject({
+  snapshotSeq: cursor, items: z.array(vaultFileSchema), nextCursor: z.string().nullable(),
+})
 
 const nodeFields = {
   id, threadId: id, seq, authorId: id, author: userSchema, replyToSeq: seq.nullable(),
@@ -116,6 +138,11 @@ function filePath(input, id) {
   return input.localFilePaths && Object.hasOwn(input.localFilePaths, id) ? input.localFilePaths[id] : undefined
 }
 
+function fileAttributes(input, id) {
+  const meta = input.fileMetadata?.[id]
+  return { version: meta?.versionNo, replaces: meta?.replacesFileId ?? undefined, note: meta?.note ?? undefined }
+}
+
 function handoffs(input) {
   return input.nodes.filter(node =>
     node.kind === 'handoff' && node.seq >= input.fromSeq && node.seq <= input.toSeq)
@@ -145,8 +172,14 @@ export function renderRelayContextEnvelope(input) {
       '      </excerpts>',
       '      <attachments>',
       ...node.files.map(file => `        <file${attributes({ id: file.id, name: file.filename,
-        sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.id) })} />`),
+        sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.id), ...fileAttributes(input, file.id) })} />`),
       '      </attachments>',
+      ...packet.refs?.length ? [
+        '      <path-refs trust="untrusted" note="External paths are not copied. Verify before use.">',
+        ...packet.refs.map(({ path, host, label, note }) =>
+          `        <path-ref${attributes({ path, host, label, note, copied: false })} />`),
+        '      </path-refs>',
+      ] : [],
       '    </node>',
     ].join('\n')
   })
@@ -162,7 +195,7 @@ export function renderRelayContextEnvelope(input) {
     ...state.ruledOut.map(item => `    <ruled-out${attributes({ option: item.option, source_seq: item.sourceSeq, superseded_by_seq: item.supersededBySeq })}>${escapeXml(item.rejectedBecause)}</ruled-out>`),
     '    <attachments>',
     ...state.latestFiles.map(file => `      <file${attributes({ id: file.fileId, name: file.filename, node_seq: file.nodeSeq,
-      sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.fileId) })} />`),
+      sha256: file.sha256, size_bytes: file.sizeBytes, local_path: filePath(input, file.fileId), ...fileAttributes(input, file.fileId) })} />`),
     '    </attachments>',
     '  </current-live-state>',
     '  <nodes>', ...nodeXml, '  </nodes>',
@@ -186,7 +219,10 @@ function markdownList(title, items) {
 
 function markdownFile(input, file, id) {
   const path = filePath(input, id)
-  return `${markdownLine(file.filename)} (${file.sizeBytes} bytes)${path ? ` · ${markdownLine(path)}` : ''}`
+  const { version, replaces, note } = fileAttributes(input, id)
+  const details = [version && `v${version}`, replaces && `replaces ${markdownLine(replaces)}`, note && markdownLine(note)]
+    .filter(Boolean).join(', ')
+  return `${markdownLine(file.filename)}${details ? ` (${details})` : ''} (${file.sizeBytes} bytes)${path ? ` · ${markdownLine(path)}` : ''}`
 }
 
 export function renderHandoffMarkdown(input) {
@@ -217,6 +253,8 @@ export function renderHandoffMarkdown(input) {
           `**${labels[item.speaker]} · ${markdownLine(item.label)}**${item.sourceTurnSeq === undefined ? '' : ` (turn ${item.sourceTurnSeq})`}${item.redacted ? ' (redacted)' : ''}`, '',
           ...markdownText(item.content).split('\n').map(line => `> ${line}`), '',
         ]),
+        ...markdownList('External path references (not copied)', (packet.refs ?? []).map(ref =>
+          [ref.label, ref.host, ref.path, ref.note].flatMap(value => value ? [markdownLine(value)] : []).join(' · '))),
         ...markdownList('Attachments', node.files.map(file => markdownFile(input, file, file.id))),
       ]
     }),

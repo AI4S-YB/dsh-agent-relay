@@ -6,7 +6,47 @@ function detailList(label, entries, render) {
     h('ul', null, entries.map((entry, index) => h('li', { key: index }, render(entry))))) : null
 }
 
-function Boundary({ state }) {
+function CopyPath({ path }) {
+  const job = useJob()
+  const [copied, setCopied] = React.useState(false)
+  return group(button(copied ? '已复制' : '复制路径', () => job.run(() => navigator.clipboard.writeText(path), () => setCopied(true))),
+    notice(job.error && '无法访问剪贴板，请选中路径复制。', true))
+}
+
+function SavedFiles({ files, services }) {
+  const job = useJob()
+  return files?.length ? h('div', { role: 'status' }, files.map(file => h('div', { key: file.fileId, className: 'ar-file' },
+    file.conflictSavedAs ? h('strong', null, '已保留本地修改，新版另存为 ') :
+      h('span', null, file.location === 'workspace' ? '已保存到工作区 ' : '已保存到私有缓存 '),
+    h('code', null, file.localPath),
+    group(file.location === 'workspace' ? button('在 Files 中打开', () => job.run(() => services.reveal(file.localPath))) : null,
+      h(CopyPath, { path: file.localPath })))), notice(job.error, true)) : null
+}
+
+function FileRow({ file, services, request, onReplace, historical = false }) {
+  const [open, setOpen] = React.useState(false)
+  const [saved, setSaved] = React.useState()
+  const job = useJob()
+  const history = useRequest(signal => services.files({ ...request, view: 'all', artifactId: file.artifactId }, signal),
+    open ? file.fileId : null, 0)
+  const save = () => job.run(signal => services.call('saveThreadFiles', { ...request, fileIds: [file.fileId] }, signal),
+    value => setSaved(value.savedFiles))
+  return h('article', { className: 'ar-file' },
+    group(h('strong', null, file.filename), pill('v' + file.versionNo, 'file'),
+      pill(file.agentEligible ? '交接文件' : '仅人看', file.agentEligible ? 'human' : 'mention')),
+    !file.agentEligible && file.latestAgentFileId ? h('small', null, '带入会话时使用上一个可交接版本。') : null,
+    h('div', { className: 'ar-meta' }, '#' + file.nodeSeq, file.author.displayName, time(file.createdAt), formatBytes(file.sizeBytes)),
+    file.note ? h('p', null, file.note) : null,
+    group(button(job.busy ? '保存中…' : '保存', save, { disabled: job.busy }),
+      !historical && onReplace ? button('发新版', () => onReplace(file, saved?.[0])) : null),
+    notice(job.error, true), h(SavedFiles, { files: saved, services }),
+    historical ? null : h('details', { onToggle: event => setOpen(event.currentTarget.open) },
+      h('summary', null, '历史（' + (file.versionCount ?? file.versionNo) + ' 版）'),
+      notice(history.loading && '正在读取版本…'), notice(history.error, true),
+      history.data?.map(row => h(FileRow, { key: row.fileId, file: row, services, request, historical: true }))))
+}
+
+function CurrentState({ state, files, services, request, onReplace }) {
   const active = state.activeLocked.filter(item => item.supersededBySeq === undefined)
   const corrected = state.activeLocked.filter(item => item.supersededBySeq !== undefined)
   function entry(text, supersededBySeq) {
@@ -14,15 +54,17 @@ function Boundary({ state }) {
       pill('已由 #' + supersededBySeq + ' 修正', 'corrected ar-correction'))
   }
   return h('section', { className: 'ar-card ar-boundary' },
-    h('div', { className: 'ar-toolbar' }, h('h3', null, '边界卡'),
+    h('div', { className: 'ar-toolbar' }, h('h3', null, '当前状态'),
       state.latestHandoffSeq > 0 ? h('span', { className: 'ar-meta' }, '更新自 #' + state.latestHandoffSeq) : null),
+    h('h3', null, '当前文件'), notice(files.loading && '正在读取文件…'), notice(files.error, true),
+    files.data?.length === 0 ? notice('暂无文件。') : null,
+    files.data?.map(file => h(FileRow, { key: file.fileId, file, services, request, onReplace })),
+    h('h3', null, '当前结论'),
     h('p', { className: 'ar-copy' }, state.latestConclusion ?? '暂无交接。'),
-    active.length ? h('div', { className: 'ar-redline' }, h('strong', null, '有效红线'),
-      h('ul', null, active.map((item, index) => h('li', { key: index }, item.text)))) : null,
+    detailList('有效红线', active, item => item.text),
     detailList('待核实前提', state.activeOpenAssumptions, item => item.text),
     detailList('已排除方案', state.ruledOut, item => entry(ruledOutText(item), item.supersededBySeq)),
-    detailList('已修正红线', corrected, item => entry(item.text, item.supersededBySeq)),
-    detailList('最新附件', state.latestFiles, file => '#' + file.nodeSeq + ' · ' + file.filename))
+    detailList('已修正红线', corrected, item => entry(item.text, item.supersededBySeq)))
 }
 
 const provenance = { human: '本人原话', agent: '外部 Agent 推导 · 未核实', external: '外部摘录' }
@@ -32,7 +74,8 @@ function nodeSection(label, entries) {
     h('ul', null, entries.map((entry, index) => h('li', { key: index }, entry)))) : null
 }
 
-function NodeStream({ nodes, members }) {
+function NodeStream({ nodes, members, files }) {
+  const metadata = new Map(files?.map(file => [file.fileId, file]))
   const names = ids => ids.map(id => '@' + (members.get(id) ?? id)).join('、')
   if (!nodes.length) return notice('议题暂无动态。')
   return h('div', { className: 'ar-list', 'aria-label': '议题动态' }, nodes.map(node => {
@@ -55,11 +98,15 @@ function NodeStream({ nodes, members }) {
         packet.excerpts.map((item, index) => h('div', { key: index },
           group(pill(provenance[item.speaker], item.speaker), h('span', null, item.label), item.redacted ? pill('已删节', 'status') : null),
           h('blockquote', { className: 'ar-copy' }, item.content)))) : null,
-      node.files.length ? group(...node.files.map(file => pill('📎 ' + file.filename, 'file', { key: file.id }))) : null)
+      nodeSection('外部路径引用（未复制）', packet?.refs?.map(ref => group(refText(ref), h(CopyPath, { path: ref.path })))),
+      node.files.length ? group(...node.files.map(file => {
+        const meta = metadata.get(file.id)
+        return pill([file.filename, meta && 'v' + meta.versionNo, meta?.note].filter(Boolean).join(' · '), 'file', { key: file.id })
+      })) : null)
   }))
 }
 
-function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revision, onChanged, onBack }) {
+function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revision, onChanged, onBack, onReplace }) {
   const result = useRequest(signal => services.call('getThreadDetail', { sessionId, threadId }, signal), threadId, revision)
   const [note, setNote] = React.useState('')
   const [target, setTarget] = React.useState('')
@@ -71,11 +118,17 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revisi
   const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
     .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
   const request = { sessionId, threadId }
+  const files = useRequest(signal => services.files({ ...request, view: 'latest', snapshotSeq: result.data.thread.latestSeq }, signal),
+    result.data ? threadId : null, revision)
   function sync(deliver, targetSessionId) {
     setDelivery('')
     const span = !targetSessionId && deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
-    job.run(signal => services.call('syncToSession', { ...request, targetSessionId, mode: 'full', deliver }, signal), value => {
-      if (deliver === 'draft') insertion(inputActions, value, span)
+    job.run(async signal => {
+      const value = await services.call('syncToSession', { ...request, targetSessionId, mode: 'full', deliver }, signal)
+      if (deliver === 'draft') await services.insertDraft(sessionId, inputActions, value, span, signal)
+      return value
+    }, value => {
+      services.showSaved(targetSessionId ?? sessionId, value.downloadedFiles)
       if (targetSessionId) ctx.uiWorkspace.openSession(targetSessionId)
       setDelivery(deliver === 'draft' ? '已放入输入框。' : '对齐请求已入队。')
       onChanged()
@@ -86,7 +139,8 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revisi
     job.run(async signal => {
       const targetSessionId = await ctx.sessions.create()
       signal.throwIfAborted()
-      await services.call('syncToSession', { ...request, targetSessionId, mode: 'full', deliver: 'prompt' }, signal)
+      const value = await services.call('syncToSession', { ...request, targetSessionId, mode: 'full', deliver: 'prompt' }, signal)
+      services.showSaved(targetSessionId, value.downloadedFiles)
       return targetSessionId
     }, targetSessionId => {
       ctx.uiWorkspace.openSession(targetSessionId)
@@ -104,7 +158,7 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revisi
           h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
       h('h2', null, thread.title),
       group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })))),
-    h(Boundary, { state: thread.liveState }),
+    h(CurrentState, { state: thread.liveState, files, services, request, onReplace: thread.status !== 'archived' ? onReplace : null }),
     h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
       h('div', { className: 'ar-row ar-sync-bar' },
         button('带入当前会话并对齐', () => sync('prompt'), { className: 'ar-btn-primary', disabled: busy }),
@@ -117,7 +171,8 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revisi
         group(button('带入并切换到已有会话', () => sync('prompt', target), { disabled: busy || !items.some(item => item.id === target) }),
           button('新开会话带入', start, { className: 'ar-btn-ghost', disabled: busy }))),
       notice(delivery), notice(job.error, true)),
-    h(NodeStream, { nodes, members }),
+    h(SavedFiles, { services, files: services.saved.get(sessionId)?.filter(file => result.data.files.some(row => row.id === file.fileId)) }),
+    h(NodeStream, { nodes, members, files: files.data }),
     thread.status !== 'archived' ? h('form', { className: 'ar-note-form', onSubmit: event => {
       event.preventDefault()
       if (busy || !note.trim()) return
@@ -147,7 +202,19 @@ function Center({ services, ctx, sessionId, inputActions }) {
   React.useLayoutEffect(() => { panelRef.current.scrollTop = 0 }, [view, threadId])
   const revision = services.useVersion()
   const summary = services.usePoll(sessionId)
+  const draft = services.useDraft(sessionId)
+  const count = trayCount(draft)
   const configured = summary.configured
+  function replace(file, saved) {
+    const path = saved?.location === 'workspace' ? saved.localPath : undefined
+    const attachments = draft.attachments.map(item => ({ ...item, replacesFileId: draft.threadId === threadId ? item.replacesFileId : undefined }))
+    const selected = attachments.find(item => item.path === path) ?? (attachments.length === 1 ? attachments[0] : undefined)
+    if (selected) selected.replacesFileId = file.fileId
+    else if (path && attachments.length < 10) attachments.push({ path, replacesFileId: file.fileId })
+    services.editDraft(sessionId, { kind: 'append', threadId, members: [], attachments,
+      nextReplacement: attachments.some(item => item.replacesFileId === file.fileId) ? undefined : file })
+    setView('pack')
+  }
   const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null, revision)
   function viewThread(id) {
     setView('center')
@@ -163,7 +230,7 @@ function Center({ services, ctx, sessionId, inputActions }) {
   return h('section', { ref: panelRef, className: 'ar-panel', 'aria-label': '消息中心' }, styles,
     h('nav', { className: 'ar-topbar', 'aria-label': '消息中心导航' },
       h('div', { className: 'ar-segments' }, button('消息中心', () => viewThread(null), { 'aria-pressed': view === 'center' }),
-        button('打包发出', () => setView('pack'), { 'aria-pressed': view === 'pack' })),
+        button('打包发出' + (count ? ' (' + count + ')' : ''), () => setView('pack'), { 'aria-pressed': view === 'pack' })),
       base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '打开完整 Web' }, 'Web ↗') : null),
     h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
     notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
@@ -173,7 +240,7 @@ function Center({ services, ctx, sessionId, inputActions }) {
       services.refresh()
     } }) : null,
     configured && view === 'center' && threadId ? h(ThreadDetail, { key: threadId, services, ctx, sessionId, inputActions, threadId,
-      revision, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
+      revision, onReplace: replace, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
     configured && view === 'center' && !threadId ? h('div', { className: 'ar-list', 'aria-label': '议题列表' },
       notice(results.loading && '正在读取议题…'), notice(results.data?.threads.length === 0 && '暂无议题。'),
       results.data?.threads.map(thread => h(ThreadCard, { key: thread.id, thread, onOpen: () => viewThread(thread.id) }))) : null)

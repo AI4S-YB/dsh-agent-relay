@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID, createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { sessionKey } from '../src/host/links.js'
 import { pack, skills, validate, withScratch } from './check.mjs'
 
 const repository = new URL('../../../', import.meta.url)
@@ -60,7 +61,7 @@ async function seed(origin, username) {
   return { user: (await login.json()).user, token: (await response.json()).plaintext }
 }
 
-async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff) {
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -100,7 +101,8 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       if (value) return value
       await delay(100, undefined, { signal: exitAbort.signal })
     } while (Date.now() < deadline)
-    throw new Error('DSH browser timed out: ' + stage)
+    const visible = await evaluate("(document.querySelector('.ar-panel') || document.body).innerText.split('\\n').filter(line => /待发|消息中心|加入|文件|路径|版本|失败|不可|配置|结论|发送|新增|附件|Smoke|替换|预览|原话|交接|relay|议题|修改|变化/.test(line)).slice(-30)")
+    throw new Error('DSH browser timed out: ' + stage + ' ' + JSON.stringify(visible))
   }
   async function evaluate(expression) {
     const result = await send('Runtime.evaluate', { expression, returnByValue: true })
@@ -113,11 +115,10 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
   const syncBar = panel + ' .ar-sync-bar'
   const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
   const conversation = '[data-conversation-session=' + JSON.stringify(sessionId) + ']'
-  const linksPath = join(filesRoot, '.session-links.json')
-  const links = async () => JSON.parse(await readFile(linksPath, 'utf8'))
+  const link = async id => JSON.parse(await readFile(join(filesRoot, 'links', sessionKey(id) + '.json'), 'utf8'))
   async function assertDelta(seq) {
-    await until('record delta sync through #' + seq, async () => (await links())[sessionId].syncedSeq === seq)
-    const envelope = JSON.parse(await readFile(join(filesRoot, thread.id, 'envelope.json'), 'utf8'))
+    await until('record delta sync through #' + seq, async () => (await link(sessionId)).syncedSeq === seq)
+    const envelope = JSON.parse(await readFile(join(filesRoot, 'sessions', sessionKey(sessionId), thread.id, 'envelope.json'), 'utf8'))
     assert.deepEqual([envelope.mode, envelope.fromSeq, envelope.toSeq], ['delta', seq, seq])
     assert.deepEqual(envelope.nodes.map(node => node.seq), [seq])
     await until('hide delta banner after sync', () => evaluate('!' + select(banner)))
@@ -143,7 +144,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       return title && count.getBoundingClientRect().right <= title.getBoundingClientRect().right - 30
     })()`))
     await until('show draft delta banner at the top of the hero sidebar', () => evaluate(`
-      ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条进展（#2 Smoke B：' + draftConclusion + '）')}) &&
+      ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条进展（#2 Smoke A：' + draftConclusion + '）')}) &&
         !${select(conversation + ' [data-composer-dock] .ar-dock')}`))
     await click('show pack view before opening linked thread', "button.textContent.trim() === '打包发出'", select(panel))
     await click('view linked thread from the top banner', "button.textContent.trim() === '查看'", select(banner))
@@ -151,7 +152,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await until('render compact boundary and full handoff fields', () => evaluate(`(() => {
       const card = ${select(boundary)}
       const panel = ${select(panel)}
-      return card?.querySelector('h3').textContent === '边界卡' && getComputedStyle(card).position !== 'sticky' &&
+      return card?.querySelector('h3').textContent === '当前状态' && getComputedStyle(card).position !== 'sticky' &&
         card.querySelector('s')?.textContent === 'Original boundary' &&
         card.querySelector('.ar-pill-corrected')?.textContent === '已由 #2 修正' &&
         [...panel.querySelectorAll('.ar-node .ar-copy')].some(node => node.textContent === 'Confirmed by smoke') &&
@@ -164,7 +165,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await click('return to the scannable thread list', "button.textContent.trim() === '← 返回列表'", select(panel))
     await until('render list preview and member names', () => evaluate(`(() => {
       const card = ${select(panel + ' .ar-thread-card')}
-      return card?.querySelector('.ar-preview')?.textContent === ${JSON.stringify('#2 Smoke B：' + draftConclusion)} &&
+      return card?.querySelector('.ar-preview')?.textContent === ${JSON.stringify('#2 Smoke A：' + draftConclusion)} &&
         card.querySelector('.ar-meta')?.textContent.includes('Smoke A、Smoke B')
     })()`))
     await click('reopen the thread from its card', "button.classList.contains('ar-thread-card')", select(panel))
@@ -181,7 +182,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await assertDelta(2)
     await appendHandoff(3, 'Colleague update for prompt sync')
     await evaluate("window.dispatchEvent(new Event('focus'))")
-    await until('show the next delta banner', () => evaluate(select(banner) + "?.textContent.includes('#3 Smoke B：')"))
+    await until('show the next delta banner', () => evaluate(select(banner) + "?.textContent.includes('#3 Smoke A：')"))
     await click('queue delta prompt from sidebar', "button.textContent.trim() === '一键同步增量（立即对齐）'", select(banner))
     await assertDelta(3)
     console.log('PASS hero sidebar banner, linked thread navigation, draft delta #2 and queued prompt delta #3')
@@ -194,16 +195,83 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       if (!details.open) details.querySelector('summary').click()
       return details.open
     })()`))
-    const previous = await links()
+    const panelClick = text => click(text, 'button.textContent.trim() === ' + JSON.stringify(text), select(panel))
+    await panelClick('保存')
+    await until('explicit workspace save', () => evaluate(select(boundary) + "?.textContent.includes('已保存到工作区')"))
+    await until('lazy history', () => evaluate(`(() => {
+      const details = ${select(boundary + ' .ar-file details')}
+      if (!details) return false
+      details.open = true
+      return details.textContent.includes('relay fixture.txt')
+    })()`))
+    await panelClick('在 Files 中打开')
+    await until('reveal workspace file', () => evaluate(`[...document.querySelectorAll('[data-files-entry=file]')].some(el =>
+      el.dataset.filesPath.endsWith('relay fixture.txt') && el.getClientRects().length)`))
+    await writeFile(localPath, 'B edit')
+    await inspectEdited()
+    async function queue(selector, label) {
+      await until('Files context menu trigger', () => evaluate(`(() => {
+        const button = ${select(selector)}
+        if (!button) return false
+        button.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 350, clientY: 200, button: 2 }))
+        return true
+      })()`))
+      await until(label, () => evaluate(`(() => {
+        const action = [...document.querySelectorAll('button,[role=menuitem]')].find(el => el.textContent.trim() === ${JSON.stringify(label)})
+        if (!action) return false
+        action.click()
+        return true
+      })()`))
+    }
+    await queue('[data-files-entry=file][data-files-path$="relay fixture.txt"] > div > button', '加入消息中心待发附件')
+    await queue('[data-files-entry=directory][data-files-path$="relay-files"] > div > button', '作为路径引用加入消息中心')
+    await until('tray title while still in Files', () => evaluate("!!document.querySelector('[data-files-page]') && [...document.querySelectorAll('.ar-tab-title')].some(el => el.textContent.includes('待发 2'))"))
+    await click('return to Relay', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    await panelClick('打包发出 (2)')
+    await until('lazy history stays closed', () => evaluate(select(panel + ' form details') + '?.open === false'))
+    async function change(selector, value) {
+      await until('set ' + selector, () => evaluate(`(() => {
+        const input = ${select(panel + ' ' + selector)}
+        if (!input || (input.tagName === 'SELECT' && !Array.from(input.options).some(option => option.value === ${JSON.stringify(value)}))) return false
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)})
+        input.dispatchEvent(new Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return true
+      })()`))
+    }
+    await change('form > label:first-child select', 'append')
+    await change('form > label:nth-child(2) select', thread.id)
+    await until('auto suggestion for edited v1', () => evaluate(`${select(panel + ' fieldset select')}?.selectedOptions[0]?.textContent.includes('v1') &&
+      ${select(panel)}.textContent.includes('已在本地修改')`))
+    await change('input[placeholder="工作区相对路径或绝对路径"]', join(workspacePath, 'sample.h5ad'))
+    await panelClick('按路径添加')
+    await until('prevent two attachments replacing the same version', () => evaluate(`(() => {
+      const [first, second] = ${select(panel)}.querySelectorAll('fieldset select')
+      return first?.value && !first.selectedOptions[0].disabled && second?.value === '' &&
+        [...second.options].some(option => option.value === first.value && option.disabled)
+    })()`))
+    await panelClick('预览交接')
+    await until('refs, replacement and manual upload in preview', () => evaluate(`(() => {
+      const text = ${select(panel + ' [aria-label="交接确认"]')}?.textContent
+      return text && ['未复制路径引用', '替换 relay fixture.txt v1', 'sample.h5ad', 'SHA-256'].every(label => text.includes(label))
+    })()`))
+    await panelClick('确认发送')
+    await until('version 2 in current files', () => evaluate(select(boundary) + "?.textContent.includes('v2')"))
+    console.log('PASS workspace reveal, native file and directory menus, manual .h5ad, auto replacement and B commit v2')
+    await until('open picker after send', () => evaluate(`(() => {
+      const element = ${select(otherSessions)}
+      if (!element) return false
+      element.open = true
+      return true
+    })()`))
     await click('create and sync a new session', "button.textContent.trim() === '新开会话带入'", select(otherSessions))
     const targetSessionId = await until('bind newly created session', async () => {
-      const current = await links()
-      return Object.keys(current).find(id => !Object.hasOwn(previous, id) && current[id].threadId === thread.id)
+      const id = await evaluate("[...document.querySelectorAll('[data-conversation-session]')].find(el => el.getClientRects().length)?.dataset.conversationSession")
+      if (id && id !== sessionId && (await link(id).catch(() => null))?.threadId === thread.id) return id
     })
     const target = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
     await until('navigate to new session', () => evaluate(select(target) + '?.getClientRects().length > 0'))
     assert.equal(exceptions.length, 0, 'Uncaught browser exceptions')
-    assert.equal(problems.filter(problem => /agent-relay|slots? .*not declared|missing service/i.test(problem)).length, 0,
+    assert.equal(problems.filter(problem => /agent-relay|slots? .*not declared|missing service|skip.*incompatible|incompatible.*skip/i.test(problem)).length, 0,
       'DSH plugin service errors')
     return targetSessionId
   } finally { ws.close() }
@@ -214,13 +282,17 @@ await withScratch('relay-web-smoke-', async temporary => {
   const home = join(temporary, 'dsh')
   const filesRoot = join(temporary, 'files')
   await mkdir(home, { mode: 0o700 })
-  const env = { ...process.env, TMPDIR: temporary, npm_config_cache: join(temporary, 'npm'),
+  const launchDirectory = join(temporary, 'launch')
+  await mkdir(launchDirectory, { mode: 0o700 })
+  const userHome = join(temporary, 'user')
+  await mkdir(userHome, { mode: 0o700 })
+  const env = { ...process.env, HOME: userHome, TMPDIR: temporary, npm_config_cache: join(temporary, 'npm'),
     XDG_CACHE_HOME: join(temporary, 'cache'), XDG_DATA_HOME: join(temporary, 'data'), XDG_CONFIG_HOME: join(temporary, 'config') }
   delete env.AGENT_RELAY_TOKEN
   for (const key of Object.keys(env)) if (key.startsWith('DEEPSEEK_')) delete env[key]
   const processes = []
   const launch = (command, args, extra = {}) => {
-    const process = spawnLogged(command, args, { cwd: repository, env: { ...env, ...extra, DSH_HOME: home } })
+    const process = spawnLogged(command, args, { cwd: command === 'dsh' ? launchDirectory : repository, env: { ...env, ...extra, DSH_HOME: home } })
     processes.unshift(process)
     return process
   }
@@ -228,13 +300,14 @@ await withScratch('relay-web-smoke-', async temporary => {
     const tarball = await pack(temporary)
     const relay = launch(process.execPath, ['packages/server/dist/main.js'], {
       HOST: '127.0.0.1', PORT: '0', SQLITE_PATH: ':memory:', STORAGE_ROOT: join(temporary, 'storage'),
-      AUTH_MODE: 'local', LOCAL_TEAM_PASSCODE: '', LOCAL_ALLOW_SELF_REGISTER: 'true', LOCAL_USERS: 'smoke_a:Smoke A,smoke_b:Smoke B',
+      AUTH_MODE: 'local', LOCAL_TEAM_PASSCODE: '', LOCAL_ALLOW_SELF_REGISTER: 'true', LOCAL_USERS: 'smoke_a:Smoke A,smoke_b:Smoke B,smoke_c:Smoke C',
       DEV_AUTH_BYPASS: 'false', COOKIE_SECURE: 'false', WEB_DIST_DIR: '',
     })
     const [, relayPort] = await wait(relay, /Agent Relay listening on 127\.0\.0\.1 port (\d+)/)
     const origin = 'http://127.0.0.1:' + relayPort
     const owner = await seed(origin, 'smoke_a')
     const colleague = await seed(origin, 'smoke_b')
+    const recipient = await seed(origin, 'smoke_c')
     const install = launch('dsh', ['plugin', '--profile', 'web', 'add', tarball.path, '--ignore-scripts'])
     const installed = await Promise.race([install.result, delay(180_000, { code: 'timeout' }, { signal: exitAbort.signal, ref: false })])
     assert.equal(installed.code, 0, 'DSH plugin add failed: ' + install.logs.split('\n').slice(-12).map(safe).join('\n'))
@@ -277,11 +350,16 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.equal((await gateway('getConfig', { sessionId: 'invalid' })).error.code, 'gateway/input-invalid')
     console.log('PASS root RPCs, credential persistence, origin isolation and strict root codec')
 
-    const { workspace } = await call('create', { path: temporary }, 'workspace')
-    const { sessionId } = await call('create', { workspaceId: workspace.workspaceId }, 'session')
-    const session = { sessionId }
+    async function createSession(name) {
+      const path = join(temporary, name)
+      await mkdir(path)
+      const { workspace } = await call('create', { path }, 'workspace')
+      const { sessionId } = await call('create', { workspaceId: workspace.workspaceId }, 'session')
+      return { sessionId }
+    }
+    const session = await createSession('A')
     assert.equal((await call('status', session)).user.id, owner.user.id)
-    assert.equal((await call('listThreads', session)).users.length, 2)
+    assert.equal((await call('listThreads', session)).users.length, 3)
     assert.deepEqual((await call('getSessionTurns', session)).turns, [])
     const catalog = await call('list', session, 'skills')
     for (const skill of skills) assert.ok(catalog.skills.some(item => item.name === skill), skill)
@@ -291,7 +369,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     const file = join(temporary, 'relay fixture.txt')
     const content = 'isolated relay smoke attachment\n'
     await writeFile(file, content)
-    const draft = { kind: 'new', title: 'Relay smoke', memberIds: [colleague.user.id],
+    const draft = { kind: 'new', title: 'Relay smoke', memberIds: [colleague.user.id, recipient.user.id],
       packet: { schemaVersion: 1, conclusion: 'Confirmed by smoke', locked: ['Original boundary'],
         ask: [{ toUserIds: [colleague.user.id], text: 'Review the boundary' }],
         excerpts: [{ speaker: 'agent', label: 'External analysis', content: 'Unchecked reasoning' }] }, attachmentPaths: [file] }
@@ -300,17 +378,31 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.equal(receipt.node.seq, 1)
     assert.equal((await gateway('commitHandoff', { ...session, confirmationCode: preview.confirmationCode })).value.code, 'confirmation_expired')
     assert.equal((await call('pollSync', session)).linked.threadId, receipt.thread.id)
-    const synced = await call('syncToSession', { ...session, threadId: receipt.thread.id, mode: 'full', deliver: 'draft' })
+    const b = await createSession('B')
+    const { sessionId } = b
+    const workspacePath = join(temporary, 'B')
+    await writeFile(join(workspacePath, 'sample.h5ad'), 'viewerless')
+    await call('saveCredential', { token: colleague.token })
+    const synced = await call('syncToSession', { ...b, threadId: receipt.thread.id, mode: 'full', deliver: 'draft' })
     assert.equal(synced.downloadedFiles[0].sha256, createHash('sha256').update(content).digest('hex'))
     assert.equal(await readFile(synced.downloadedFiles[0].localPath, 'utf8'), content)
     assert.match(synced.envelopeText, /^<agent-relay-handoff /)
-    assert.equal((await call('pollSync', session)).linked.behindCount, 0)
+    const { localPath, location } = synced.downloadedFiles[0]
+    assert.equal(location, 'workspace')
+    assert.equal(localPath, join(workspacePath, 'relay-files', 'Relay-smoke-' + receipt.thread.id.slice(0, 6), 'relay fixture.txt'))
+    assert.equal(await readFile(join(workspacePath, 'relay-files', '.gitignore'), 'utf8'), '*\n')
+    assert.equal(synced.localDir, join(filesRoot, 'sessions', sessionKey(sessionId), receipt.thread.id))
+    assert.deepEqual((await readdir(synced.localDir)).sort(), ['HANDOFF.md', 'envelope.json'])
+    assert.equal(synced.syncedSeq, 0)
+    assert.equal((await call('status', b)).linkedThread, undefined)
+    assert.equal((await call('ackSyncDelivery', { ...b, ...synced.pendingAck })).syncedSeq, 1)
+    assert.equal((await call('pollSync', b)).linked.behindCount, 0)
     console.log('PASS two skills, session RPCs, invalid session, strict session codec, single use and verified file sync')
 
     async function appendHandoff(seq, conclusion) {
       const response = await fetch(origin + '/api/v1/threads/' + receipt.thread.id + '/nodes', {
         method: 'POST', signal: timeout(),
-        headers: { Authorization: 'Bearer ' + colleague.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+        headers: { Authorization: 'Bearer ' + owner.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
         body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion,
           ...(seq === 2 ? { supersedes: [{ targetSeq: 1, whatChanged: 'Correct the original boundary' }] } : {}) } }),
       })
@@ -318,15 +410,41 @@ await withScratch('relay-web-smoke-', async temporary => {
       assert.equal((await response.json()).node.seq, seq)
     }
     await appendHandoff(2, draftConclusion)
-    const { linked } = await call('pollSync', session)
+    const { linked } = await call('pollSync', b)
     assert.deepEqual([linked.syncedSeq, linked.latestSeq, linked.behindCount], [1, 2, 1])
 
     const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
     const browser = launch(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
       '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + resolve(temporary, 'chrome'), 'about:blank'])
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff)
+    async function inspectEdited() {
+      const { files } = await call('inspectTrayFiles', { ...b, threadId: receipt.thread.id, paths: [localPath] })
+      assert.equal(files[0].suggestedReplace?.modified, true)
+      assert.equal(files[0].suggestedReplace.versionNo, 1)
+    }
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited)
+    const files = await call('getThreadFiles', { ...b, threadId: receipt.thread.id })
+    assert.equal(files.items.find(file => file.filename === 'relay fixture.txt').versionNo, 2)
+    const detail = await call('getThreadDetail', { ...b, threadId: receipt.thread.id })
+    assert.ok(detail.nodes.find(node => node.seq === 4).packet.refs[0].path.endsWith('relay-files'))
     assert.equal((await call('status', { sessionId: newSessionId })).linkedThread.threadId, receipt.thread.id)
+    const c = await createSession('C')
+    await call('saveCredential', { token: recipient.token })
+    const pull = { ...c, threadId: receipt.thread.id, mode: 'full', deliver: 'draft' }
+    const latest = await call('syncToSession', pull)
+    assert.equal(latest.downloadedFiles.length, 2)
+    const current = latest.downloadedFiles.find(file => file.filename === 'relay fixture.txt')
+    assert.equal(await readFile(current.localPath, 'utf8'), 'B edit')
+    assert.equal(current.location, 'workspace')
+    assert.equal((await call('status', c)).linkedThread, undefined)
+    await call('ackSyncDelivery', { ...c, ...latest.pendingAck })
+    await writeFile(current.localPath, 'C edit')
+    const again = await call('syncToSession', pull)
+    const alternate = again.downloadedFiles.find(file => file.fileId === current.fileId)
+    assert.equal(await readFile(alternate.conflictSavedAs, 'utf8'), 'B edit')
+    assert.equal(await readFile(current.localPath, 'utf8'), 'C edit')
+    assert.doesNotMatch(web.logs, /skip.*incompatible|incompatible.*skip/i)
+    console.log('PASS C sync only latest files, preserve C edit and gate draft acknowledgement')
     console.log('PASS live DSH browser clicked footer and thread, rendered boundary, nodes, picker and handoff quote, and created, linked and opened a new session with zero uncaught exceptions')
   } finally {
     for (const process of processes) await stop(process)

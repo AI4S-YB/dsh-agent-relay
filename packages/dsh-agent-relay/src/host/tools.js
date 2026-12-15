@@ -25,12 +25,15 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
       session(exec)
       const plan = await runtime.prepare(exec.agent, checked(handoffDraft, exec.arguments.draft), exec.signal)
       approvals.set(exec.token, plan)
-      const { title, recipients, conclusion, excerptsCount, attachments, privacyNotice } = plan.preview
+      const { title, recipients, conclusion, excerptsCount, attachments, refs, privacyNotice } = plan.preview
       return { kind: 'ask', reason: [
         '即将发送交接到「' + title + '」' + (plan.draft.kind === 'append' ? '（' + plan.draft.threadId + '）' : '（新议题）'),
         '同事：' + (recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无'),
         '结论：' + conclusion, '摘录：' + excerptsCount + ' 条',
-        '附件：' + (attachments.map(file => file.filename + '（' + file.sizeBytes + ' B）').join('、') || '无'), privacyNotice,
+        ...attachments.map((file, index) => ['附件 ' + plan.attachments[index].path, file.sizeBytes + ' B',
+          file.replacesLabel ? '替换 ' + file.replacesLabel + ' (' + file.replacesFileId + ')' : '新文件', file.note,
+          file.unchanged && '内容未变化', file.staleTip && '目标已过期'].filter(Boolean).join(' · ')),
+        ...refs.map(ref => '未复制路径引用 ' + [ref.host, ref.path, ref.label, ref.note].filter(Boolean).join(' · ')), privacyNotice,
       ].join('\n') }
     } catch (error) {
       return exec.signal.aborted ? { kind: 'cancel' } : { kind: 'deny', reason: '无法准备交接（' + (error instanceof RelayError ? error.code : 'operation_failed') + '）。' }
@@ -51,7 +54,7 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
         memberIds: members.map(member => member.userId), latestSeq })), users: users.map(({ id, username, displayName }) => ({ id, username, displayName })) }
     }],
     [writeTool, '经用户审批后新建议题或追加交接。提供要分享的结论、摘录及明确允许上传的本机文件。', {
-      draft: description('json', '草稿：kind 为 new（title、memberIds）或 append（threadId、replyToSeq、mentions）。packet 为 HandoffPacketV1。attachmentPaths 为已获准的本机文件路径数组。', true),
+      draft: description('json', '草稿：kind 为 new（title、memberIds）或 append（threadId、replyToSeq、mentions）。packet 为 HandoffPacketV1。使用 attachments: [{ path, replacesFileId?, note? }] 或旧 attachmentPaths，二选一。packet.refs: [{ path, host?, label?, note? }] 仅引用路径。', true),
     }, async (_args, exec) => {
       const plan = approvals.get(exec.token)
       approvals.delete(exec.token)
@@ -67,6 +70,7 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
       if (!id) throw new RelayError('thread_unlinked')
       const result = await runtime.session.syncToSession({ sessionId, threadId: checked(threadId, id),
         mode: args.mode ?? 'delta', deliver: 'draft' }, exec.signal)
+      if (result.pendingAck) await runtime.session.ackSyncDelivery({ sessionId, ...result.pendingAck }, exec.signal, exec.agent)
       return { threadId: result.threadId, title: result.title, seq: result.toSeq, attachments: result.downloadedFiles.length,
         envelopeText: result.envelopeText }
     }],

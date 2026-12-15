@@ -38,12 +38,14 @@ pnpm start:server
 pnpm --filter @local/dsh-agent-relay build
 pnpm --filter @local/dsh-agent-relay pack:check
 npm pack --ignore-scripts ./packages/dsh-agent-relay
-dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.3.tgz" --ignore-scripts
+dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.0.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
 
-消息中心支持交接预览、留言和会话同步。附件和交接文件下载到 `<filesRoot>/<threadId>/`，会话关联保存在同一文件根目录的 `.session-links.json`。新开会话带入会创建并关联会话，再将交接内容放入该会话的队列。
+在 Files 右键加入文件或引用目录，也可在「打包发出」按路径添加文件。选择议题，核对收件人、版本、改动说明和引用后预览发送。将附件保存到本地不会把内容带入 Agent 会话。同步仅下载最新可交接版本，保留本地修改并另存冲突文件。
+
+请将 `filesRoot` 配置在工作区外。默认根目录为 `~/agent-relay-files`，其中 `cache/` 保存校验后的版本，`sessions/` 隔离各会话交接，`links/` 和 `index/` 保存关联与版本记录。工作区可写时，文件另存到 `relay-files/<议题名>-<短ID>/`，可在 Files 中定位。工作区不可用时请复制缓存路径。
 
 集成冒烟使用临时 Relay 服务和 DSH profile。先运行 `pnpm build`，再运行 `pnpm --filter @local/dsh-agent-relay smoke:dsh`。设置 `RELAY_SMOKE_CHROME` 可指定 Chrome 或 Chromium 可执行文件。
 
@@ -73,6 +75,6 @@ dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.2.3.tgz" --ignore-scr
 - 创建议题、追加节点和上传附件时必须发送 `Idempotency-Key`。其他 POST 可选择发送。同一键跨请求全局唯一，已成功请求用同一键重试会重播原响应，另一个请求用同一键会返回 `409`。令牌创建重播只返回元数据。本地登录重播沿用原会话，缺少有效的原 Cookie 时会轮换会话凭据。
 - 议题详情返回 `{ thread, nodes, files }`。`thread` 内含 `members` 和 `liveState`。追加节点使用 `{ kind, bodyText?, packet?, replyToSeq?, mentions?, fileIds? }`。`handoff` 要求 `packet`，`note` 要求 `bodyText`。读取节点可用 `?sinceSeq=N&kind=handoff` 拉取正式接力增量。
 - 上传附件发送原始字节、`Content-Type: application/octet-stream` 和 URL 编码后的 `X-Filename`，可提供 `X-Mime-Type`。上传返回 `{ file }`，暂存期间只有上传者可认领。追加节点用 `fileIds` 或 `attachments: [{ fileId, replacesFileId?, note? }]`，可带 `expectedMemberIds` 防止发给变更后的成员。过期返回 `410 stage_expired`，用新键重传。发布后成员可用 `/api/v1/files/:fileId/download` 下载。
-- `GET /api/v1/threads/:id/files` 默认列出每个系列最新版。传 `artifactId` 读历史，或用 `view=all` 读所有版本。每页 `limit` 为 1 至 200，默认 50。续页沿用查询条件，传回 `snapshotSeq` 和 `cursor=nextCursor`。备注文件仅供人查看。交接可附加 `packet.refs` 外部路径描述，服务不会访问路径。DSH 0.2.3 尚不支持非空引用。
+- `GET /api/v1/threads/:id/files` 默认列出每个系列最新版。传 `artifactId` 读历史，或用 `view=all` 读所有版本。每页 `limit` 为 1 至 200，默认 50。续页沿用查询条件，传回 `snapshotSeq` 和 `cursor=nextCursor`。备注文件仅供人查看。交接可附加 `packet.refs` 外部路径描述，服务不会访问路径。DSH 插件 0.3.0 支持预览并发送这些引用。
 - `POST /api/v1/threads/:id/read` 接受 `{ lastReadSeq }`。`GET /api/v1/sync/summary?threadIds=...` 返回收到请求用户的全局未读总数，`threadIds` 仅筛选响应中的各议题摘要。
 - 共享包导出 REST 请求与响应的 Zod schema。调用 `renderRelayContextEnvelope` 或 `renderHandoffMarkdown` 时，传入 `thread`、`nodes`、`mode` 及 `fromSeq` / `toSeq`，并可用 `localFilePaths` 提供已下载附件的本地路径。
