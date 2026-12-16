@@ -9,6 +9,7 @@ const errors = {
   server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
   configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
   attachment_too_large: '附件总量超过 100 MiB。', attachment_changed: '附件已变化。请重新预览。',
+  too_many_downloads: '下载任务过多，请稍后重试。', download_expired: '下载已过期，请重新下载。',
   attachment_checksum_mismatch: '附件校验失败。', invalid_input: '请检查输入。',
   composer_busy: '输入框暂时无法插入内容。', invalid_recipient: '请检查收件人是否都属于议题。',
 }
@@ -125,6 +126,10 @@ const styles = h('style', null, `
   /* Keep each file's actions beside its version and separate adjacent series. */
   .ar-file{padding-block:8px;border-bottom:1px solid var(--ar-border)}
   .ar-file .ar-meta{margin-block:4px}
+  .ar-file .ar-pill-file,.ar-file .ar-size{color:inherit;font-size:12px}
+  .ar-panel .ar-file button{min-width:44px;min-height:44px;padding-inline:7px}
+  .ar-node-file{padding-block:5px;border-top:1px solid var(--ar-border);border-bottom:0}
+  .ar-node-file > .ar-row{margin-block-end:3px}
   .ar-section{margin-block:6px}
   .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
   .ar-section ul,.ar-redline ul{margin-block:2px 0}
@@ -269,6 +274,41 @@ function createClientServices(ctx) {
     if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
     return reply.value
   }
+  async function downloadFile(sessionId, threadId, fileId, onProgress, signal) {
+    const { downloadId, filename, sizeBytes, chunkSize } = await call('prepareFileDownload', { sessionId, threadId, fileId }, signal)
+    const parts = []
+    let offset = 0
+    try {
+      while (offset < sizeBytes) {
+        const length = Math.min(chunkSize, sizeBytes - offset)
+        const chunk = await call('readFileDownloadChunk', { sessionId, downloadId, offset, length }, signal)
+        const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(chunk.dataBase64) :
+          Uint8Array.from(atob(chunk.dataBase64), char => char.charCodeAt(0))
+        if (chunk.offset !== offset || !length || bytes.length !== length || chunk.byteLength !== length ||
+          chunk.done !== (offset + length === sizeBytes)) throw new Error('attachment_checksum_mismatch')
+        parts.push(bytes)
+        offset += length
+        onProgress?.(Math.floor(100 * offset / sizeBytes))
+      }
+      signal.throwIfAborted()
+      const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }))
+      const link = document.createElement('a')
+      try {
+        link.href = url
+        link.download = filename
+        document.body.append(link)
+        link.click()
+      } finally {
+        link.remove()
+        // Give the browser time to start consuming the Blob after the click.
+        setTimeout(() => URL.revokeObjectURL(url), 30_000)
+      }
+    } catch (error) {
+      if (offset < sizeBytes) void call('cancelFileDownload', { sessionId, downloadId }, AbortSignal.timeout(5000)).catch(noop)
+      if (error.message === 'confirmation_expired') throw new Error('download_expired')
+      throw error
+    }
+  }
   async function insertDraft(sessionId, actions, value, span, signal) {
     signal.throwIfAborted()
     if (activeSession() !== sessionId) throw new Error('composer_busy')
@@ -367,7 +407,7 @@ function createClientServices(ctx) {
       clearDrafts()
     }
   })
-  return { call, files, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+  return { call, files, downloadFile, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
     showSaved(id, files) { saved.set(id, files) },
     reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
     refresh, useActive, useSessions, usePoll, useVersion, navigation,

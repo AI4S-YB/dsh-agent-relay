@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { RelayError } from './api.js'
-import { conflictDetails, threadId } from './contracts.js'
-import { saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
+import { conflictDetails, downloadChunkSize, maxAttachmentBytes, threadId } from './contracts.js'
+import { cachedFile, readCachedChunk, saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
 import { readTurns } from './history.js'
 import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
 import { fileResponseSchema, markReadSchema, nodeResponseSchema, renderHandoffMarkdown,
@@ -13,6 +13,7 @@ import { createSettings } from './settings.js'
 const threadsPath = '/api/v1/threads'
 const pathFor = id => threadsPath + '/' + encodeURIComponent(threadId.parse(id))
 const previewLifetime = 300_000
+const downloadLifetime = 300_000
 const privacyNotice = '议题成员可查看结论、摘录、附件和引用路径。引用不复制内容。请核对接收范围，并删除凭据、私聊及无关内容。'
 const sessionDir = (root, sessionId, id) => join(root, 'sessions', sessionKey(sessionId), threadId.parse(id))
 const sortedIds = ids => JSON.stringify([...new Set(ids)].sort())
@@ -34,6 +35,7 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
   const root = expandPath(config.filesRoot)
   const links = createLinks(root)
   const confirmations = new Map()
+  const downloads = new Map()
   const getLink = links.read
   const pending = new WeakMap()
   const lock = sessionId => join(root, 'links', sessionKey(sessionId))
@@ -237,6 +239,29 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     })
   }
 
+  async function committedFiles(threadId, fileIds, signal) {
+    const token = await settings.resolveToken()
+    if (!token) throw new RelayError('credential_missing')
+    const { thread } = await detail(threadId, signal, token)
+    const files = await vault(threadId, thread.latestSeq, signal, token)
+    const selected = [...new Set(fileIds)].map(id => files.get(id))
+    if (selected.some(file => !file)) throw new RelayError('invalid_attachment')
+    return { thread, selected, token }
+  }
+
+  function getDownload({ sessionId, downloadId }, agent) {
+    const entry = downloads.get(downloadId)
+    if (!entry || entry.agent !== agent || entry.sessionId !== sessionId || entry.expires <= Date.now()) {
+      throw new RelayError('confirmation_expired')
+    }
+    return entry
+  }
+
+  function endDownload(downloadId) {
+    clearTimeout(downloads.get(downloadId)?.timer)
+    downloads.delete(downloadId)
+  }
+
   const session = {
     async ackSyncDelivery({ sessionId, threadId, toSeq }, signal, agent) {
       return serialize(lock(sessionId), async () => {
@@ -253,13 +278,44 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       return { files: await inspectTrayFiles(root, paths, cwd(agent), threadId, signal) }
     },
     async saveThreadFiles({ threadId, fileIds, workspace = true }, signal, agent) {
-      const token = await settings.resolveToken()
-      if (!token) throw new RelayError('credential_missing')
-      const { thread } = await detail(threadId, signal, token)
-      const files = await vault(threadId, thread.latestSeq, signal, token)
-      const selected = [...new Set(fileIds)].map(id => files.get(id))
-      if (selected.some(file => !file)) throw new RelayError('invalid_attachment')
+      const { thread, selected, token } = await committedFiles(threadId, fileIds, signal)
       return { savedFiles: await saveFiles(root, api, thread, selected, workspace ? cwd(agent) : null, signal, token) }
+    },
+    async prepareFileDownload({ sessionId, threadId, fileId }, signal, agent) {
+      const { selected: [file], token } = await committedFiles(threadId, [fileId], signal)
+      const { filename, mimeType, sizeBytes, sha256 } = file
+      if (sizeBytes > maxAttachmentBytes) throw new RelayError('attachment_too_large')
+      const cache = await cachedFile(root, api, threadId, file, signal, token)
+      signal.throwIfAborted()
+      const downloadId = randomUUID()
+      if (sizeBytes) {
+        if (downloads.size >= 32) throw new RelayError('too_many_downloads')
+        const timer = setTimeout(() => downloads.delete(downloadId), downloadLifetime).unref()
+        downloads.set(downloadId, { agent, sessionId, token, cache, sizeBytes, timer, expires: Date.now() + downloadLifetime })
+      }
+      return { downloadId, filename, mimeType, sizeBytes, sha256, chunkSize: downloadChunkSize }
+    },
+    async readFileDownloadChunk(request, signal, agent) {
+      const { downloadId, offset, length } = request
+      const entry = getDownload(request, agent)
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) ||
+        length < 1 || length > downloadChunkSize || offset + length > entry.sizeBytes) throw new RelayError('invalid_input')
+      try {
+        if (entry.token !== await settings.resolveToken()) throw new RelayError('confirmation_expired')
+        const dataBase64 = await readCachedChunk(entry.cache, offset, length, signal)
+        getDownload(request, agent)
+        const done = offset + length === entry.sizeBytes
+        if (done) endDownload(downloadId)
+        return { dataBase64, offset, byteLength: length, done }
+      } catch (error) {
+        endDownload(downloadId)
+        throw error
+      }
+    },
+    async cancelFileDownload(request, signal, agent) {
+      getDownload(request, agent)
+      endDownload(request.downloadId)
+      return {}
     },
     async status({ sessionId }, signal) {
       const { bound } = await settings.credential()

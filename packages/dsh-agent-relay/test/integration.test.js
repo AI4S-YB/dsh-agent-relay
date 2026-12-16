@@ -13,7 +13,7 @@ import { renderRelayContextEnvelope, threadDetailResponseSchema } from '../../sh
 import { sessionKey } from '../src/host/links.js'
 import { registerBusinessTools } from '../src/host/tools.js'
 import { createRuntime } from '../src/host/runtime.js'
-import { rpc } from '../src/host/contracts.js'
+import { downloadChunkSize, rpc } from '../src/host/contracts.js'
 import { withScratch } from '../scripts/check.mjs'
 
 const require = createRequire(new URL('../../server/package.json', import.meta.url))
@@ -32,7 +32,7 @@ async function seed(origin, username) {
 }
 
 test('real Relay REST integration covers confirmations, file verification, full/delta sync, prompt target and origin safety',
-  () => withScratch('relay-integration-', async dir => {
+  t => withScratch('relay-integration-', async dir => {
     const config = readConfig({ SQLITE_PATH: ':memory:', LOCAL_USERS: 'a:Test A,b:Test B', STORAGE_ROOT: join(dir, 'storage') })
     const application = createApp(config)
     const relay = serve({ fetch: application.app.fetch, hostname: '127.0.0.1', port: 0 })
@@ -211,6 +211,9 @@ test('real Relay REST integration covers confirmations, file verification, full/
         headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/octet-stream',
           'X-Filename': 'private.txt', 'Idempotency-Key': 'human-only-file' }, body: 'human only' })
       const { file } = await upload.json()
+      for (const fileId of [file.id, 'absent']) {
+        await assert.rejects(call('prepareFileDownload', { ...source, threadId, fileId }), { code: 'invalid_attachment' })
+      }
       const note = await fetch(origin + '/api/v1/threads/' + threadId + '/nodes', { method: 'POST',
         headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/json', 'Idempotency-Key': 'human-only-note' },
         body: JSON.stringify({ kind: 'note', bodyText: 'private', attachments: [{ fileId: file.id, note: 'private note',
@@ -235,6 +238,58 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
       assert.equal(inline.node.seq, 1)
       assert.equal(inline.node.files.length, 0)
+
+      await t.test('browser downloads verify binary chunks, empty files, bounds and session ownership', async () => {
+        const binary = Buffer.alloc(downloadChunkSize + 19)
+        for (let i = 0; i < binary.length; i++) binary[i] = i % 256
+        await writeFile(join(workspace, 'binary.bin'), binary)
+        await writeFile(join(workspace, 'empty.txt'), '')
+        remote = false
+        const plan = await call('prepareHandoff', { ...source, draft: { ...draft, attachmentPaths: ['binary.bin', 'empty.txt'] } })
+        const sent = await call('commitHandoff', { ...source, confirmationCode: plan.confirmationCode })
+        const prepare = filename => call('prepareFileDownload', { ...source, threadId: sent.thread.id,
+          fileId: sent.node.files.find(row => row.filename === filename).id })
+        const zero = await prepare('empty.txt')
+        assert.equal(zero.sizeBytes, 0)
+        assert.equal(zero.sha256, createHash('sha256').digest('hex'))
+        const info = await prepare('binary.bin')
+        assert.equal(info.filename, 'binary.bin')
+        assert.equal(info.sizeBytes, binary.length)
+        assert.equal(info.chunkSize, 512 * 1024)
+        assert.ok(!JSON.stringify(info).includes(token))
+        assert.ok(!JSON.stringify(info).includes(raw.filesRoot))
+        const first = { ...source, downloadId: info.downloadId, offset: 0, length: info.chunkSize }
+        const read = changes => call('readFileDownloadChunk', { ...first, ...changes })
+        const rejected = { code: 'confirmation_expired' }
+        await assert.rejects(read(target), rejected)
+        await assert.rejects(runtime.session.readFileDownloadChunk(first, signal(), agents.get('target')), rejected)
+        await assert.rejects(call('cancelFileDownload', { ...target, downloadId: info.downloadId }), rejected)
+        for (const changes of [{ offset: -1 }, { length: 0 }, { length: 1.5 }, { length: info.chunkSize + 1 }]) {
+          assert.equal(rpc.readFileDownloadChunk.request.safeParse({ ...first, ...changes }).success, false)
+        }
+        await assert.rejects(read({ offset: binary.length, length: 1 }), { code: 'invalid_input' })
+        await assert.rejects(read({ offset: info.chunkSize, length: 20 }), { code: 'invalid_input' })
+        const a = await read()
+        const b = await read({ offset: info.chunkSize, length: 19 })
+        assert.deepEqual([a.offset, a.byteLength, a.done, b.offset, b.byteLength, b.done], [0, info.chunkSize, false, info.chunkSize, 19, true])
+        const bytes = Buffer.concat([a, b].map(chunk => Buffer.from(chunk.dataBase64, 'base64')))
+        assert.deepEqual(bytes, binary)
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), info.sha256)
+        await assert.rejects(read(), rejected)
+        const { downloadId } = await prepare('binary.bin')
+        await call('cancelFileDownload', { ...source, downloadId })
+        await assert.rejects(read({ downloadId }), rejected)
+        const rotated = await prepare('binary.bin')
+        token = userB.token
+        await assert.rejects(read({ downloadId: rotated.downloadId }), rejected)
+        token = userA.token
+        const changed = await prepare('binary.bin')
+        const id = sent.node.files.find(row => row.filename === 'binary.bin').id
+        const cache = join(raw.filesRoot, 'cache', sent.thread.id, id, 'binary.bin')
+        await writeFile(cache, Buffer.alloc(binary.length, 9))
+        await assert.rejects(read({ downloadId: changed.downloadId }), { code: 'attachment_changed' })
+        await assert.rejects(prepare('binary.bin'), { code: 'attachment_checksum_mismatch' })
+      })
     } finally {
       await Promise.all([close(relay), close(candidate)])
       application.close()

@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
       server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
       configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
       attachment_too_large: '附件总量超过 100 MiB。', attachment_changed: '附件已变化。请重新预览。',
+      too_many_downloads: '下载任务过多，请稍后重试。', download_expired: '下载已过期，请重新下载。',
       attachment_checksum_mismatch: '附件校验失败。', invalid_input: '请检查输入。',
       composer_busy: '输入框暂时无法插入内容。', invalid_recipient: '请检查收件人是否都属于议题。',
     }
@@ -133,6 +134,10 @@ window.__ModuleLoader__.load({
       /* Keep each file's actions beside its version and separate adjacent series. */
       .ar-file{padding-block:8px;border-bottom:1px solid var(--ar-border)}
       .ar-file .ar-meta{margin-block:4px}
+      .ar-file .ar-pill-file,.ar-file .ar-size{color:inherit;font-size:12px}
+      .ar-panel .ar-file button{min-width:44px;min-height:44px;padding-inline:7px}
+      .ar-node-file{padding-block:5px;border-top:1px solid var(--ar-border);border-bottom:0}
+      .ar-node-file > .ar-row{margin-block-end:3px}
       .ar-section{margin-block:6px}
       .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
       .ar-section ul,.ar-redline ul{margin-block:2px 0}
@@ -277,6 +282,41 @@ window.__ModuleLoader__.load({
         if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
         return reply.value
       }
+      async function downloadFile(sessionId, threadId, fileId, onProgress, signal) {
+        const { downloadId, filename, sizeBytes, chunkSize } = await call('prepareFileDownload', { sessionId, threadId, fileId }, signal)
+        const parts = []
+        let offset = 0
+        try {
+          while (offset < sizeBytes) {
+            const length = Math.min(chunkSize, sizeBytes - offset)
+            const chunk = await call('readFileDownloadChunk', { sessionId, downloadId, offset, length }, signal)
+            const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(chunk.dataBase64) :
+              Uint8Array.from(atob(chunk.dataBase64), char => char.charCodeAt(0))
+            if (chunk.offset !== offset || !length || bytes.length !== length || chunk.byteLength !== length ||
+              chunk.done !== (offset + length === sizeBytes)) throw new Error('attachment_checksum_mismatch')
+            parts.push(bytes)
+            offset += length
+            onProgress?.(Math.floor(100 * offset / sizeBytes))
+          }
+          signal.throwIfAborted()
+          const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }))
+          const link = document.createElement('a')
+          try {
+            link.href = url
+            link.download = filename
+            document.body.append(link)
+            link.click()
+          } finally {
+            link.remove()
+            // Give the browser time to start consuming the Blob after the click.
+            setTimeout(() => URL.revokeObjectURL(url), 30_000)
+          }
+        } catch (error) {
+          if (offset < sizeBytes) void call('cancelFileDownload', { sessionId, downloadId }, AbortSignal.timeout(5000)).catch(noop)
+          if (error.message === 'confirmation_expired') throw new Error('download_expired')
+          throw error
+        }
+      }
       async function insertDraft(sessionId, actions, value, span, signal) {
         signal.throwIfAborted()
         if (activeSession() !== sessionId) throw new Error('composer_busy')
@@ -375,7 +415,7 @@ window.__ModuleLoader__.load({
           clearDrafts()
         }
       })
-      return { call, files, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+      return { call, files, downloadFile, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
         showSaved(id, files) { saved.set(id, files) },
         reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
         refresh, useActive, useSessions, usePoll, useVersion, navigation,
@@ -673,27 +713,50 @@ window.__ModuleLoader__.load({
           h(CopyPath, { path: file.localPath })))), notice(job.error, true)) : null
     }
 
-    function FileRow({ file, services, request, onReplace, historical = false }) {
-      const [open, setOpen] = React.useState(false)
+    function FileActions({ file, services, request, onReplace, compact = false }) {
       const [saved, setSaved] = React.useState()
+      const [progress, setProgress] = React.useState(null)
       const job = useJob()
-      const history = useRequest(signal => services.files({ ...request, view: 'all', artifactId: file.artifactId }, signal),
-        open ? file.fileId : null, 0)
-      const save = () => job.run(signal => services.call('saveThreadFiles', { ...request, fileIds: [file.fileId] }, signal),
-        value => setSaved(value.savedFiles))
+      function download() {
+        setProgress(0)
+        return job.run(signal => services.downloadFile(request.sessionId, request.threadId, file.fileId, setProgress, signal))
+      }
+      function save() {
+        setProgress(null)
+        return job.run(signal => services.call('saveThreadFiles', { ...request, fileIds: [file.fileId] }, signal),
+          value => setSaved(value.savedFiles))
+      }
+      return h(React.Fragment, null,
+        group(button(job.busy && progress !== null ? '下载中… ' + progress + '%' : '下载', download, { disabled: job.busy }),
+          button(job.busy && progress === null ? '保存中…' : compact ? '保存' : '保存到工作区', save, { disabled: job.busy }),
+          onReplace ? button('发新版', () => onReplace(file, saved?.[0])) : null),
+        notice(job.error, true), h(SavedFiles, { files: saved, services }))
+    }
+
+    function FileRow({ file, services, request, onReplace, history }) {
+      const [open, setOpen] = React.useState(false)
       return h('article', { className: 'ar-file' },
         group(h('strong', null, file.filename), pill('v' + file.versionNo, 'file'),
           pill(file.agentEligible ? '交接文件' : '仅人看', file.agentEligible ? 'human' : 'mention')),
         !file.agentEligible && file.latestAgentFileId ? h('small', null, '带入会话时使用上一个可交接版本。') : null,
         h('div', { className: 'ar-meta' }, '#' + file.nodeSeq, file.author.displayName, time(file.createdAt), formatBytes(file.sizeBytes)),
         file.note ? h('p', null, file.note) : null,
-        group(button(job.busy ? '保存中…' : '保存', save, { disabled: job.busy }),
-          !historical && onReplace ? button('发新版', () => onReplace(file, saved?.[0])) : null),
-        notice(job.error, true), h(SavedFiles, { files: saved, services }),
-        historical ? null : h('details', { onToggle: event => setOpen(event.currentTarget.open) },
-          h('summary', null, '历史（' + (file.versionCount ?? file.versionNo) + ' 版）'),
-          notice(history.loading && '正在读取版本…'), notice(history.error, true),
-          history.data?.map(row => h(FileRow, { key: row.fileId, file: row, services, request, historical: true }))))
+        h(FileActions, { file, services, request, onReplace }),
+        history ? h('details', { onToggle: event => setOpen(event.currentTarget.open) },
+          h('summary', null, '历史（' + history.length + ' 版）'),
+          open ? history.map(row => h(FileRow, { key: row.fileId, file: row, services, request })) : null) : null)
+    }
+
+    // The vault returns committed versions newest first, including human-only notes.
+    function fileSeries(files) {
+      const series = new Map()
+      for (const file of files) {
+        if (!series.has(file.artifactId)) series.set(file.artifactId, [])
+        series.get(file.artifactId).push(file)
+      }
+      return Array.from(series.values(), history => ({
+        file: { ...history[0], latestAgentFileId: history.find(file => file.agentEligible)?.fileId }, history,
+      }))
     }
 
     function CurrentState({ state, files, services, request, onReplace }) {
@@ -708,7 +771,7 @@ window.__ModuleLoader__.load({
           state.latestHandoffSeq > 0 ? h('span', { className: 'ar-meta' }, '更新自 #' + state.latestHandoffSeq) : null),
         h('h3', null, '当前文件'), notice(files.loading && '正在读取文件…'), notice(files.error, true),
         files.data?.length === 0 ? notice('暂无文件。') : null,
-        files.data?.map(file => h(FileRow, { key: file.fileId, file, services, request, onReplace })),
+        files.data && fileSeries(files.data).map(({ file, history }) => h(FileRow, { key: file.fileId, file, history, services, request, onReplace })),
         h('h3', null, '当前结论'),
         h('p', { className: 'ar-copy' }, state.latestConclusion ?? '暂无交接。'),
         detailList('有效红线', active, item => item.text),
@@ -724,7 +787,7 @@ window.__ModuleLoader__.load({
         h('ul', null, entries.map((entry, index) => h('li', { key: index }, entry)))) : null
     }
 
-    function NodeStream({ nodes, members, files }) {
+    function NodeStream({ nodes, members, files, services, request }) {
       const metadata = new Map(files?.map(file => [file.fileId, file]))
       const names = ids => ids.map(id => '@' + (members.get(id) ?? id)).join('、')
       if (!nodes.length) return notice('议题暂无动态。')
@@ -749,10 +812,14 @@ window.__ModuleLoader__.load({
               group(pill(provenance[item.speaker], item.speaker), h('span', null, item.label), item.redacted ? pill('已删节', 'status') : null),
               h('blockquote', { className: 'ar-copy' }, item.content)))) : null,
           nodeSection('外部路径引用（未复制）', packet?.refs?.map(ref => group(refText(ref), h(CopyPath, { path: ref.path })))),
-          node.files.length ? group(...node.files.map(file => {
+          node.files.map(file => {
             const meta = metadata.get(file.id)
-            return pill([file.filename, meta && 'v' + meta.versionNo, meta?.note].filter(Boolean).join(' · '), 'file', { key: file.id })
-          })) : null)
+            return h('div', { className: 'ar-file ar-node-file', key: file.id },
+              group(h('strong', null, file.filename), meta ? pill('v' + meta.versionNo, 'file') : null,
+                h('span', { className: 'ar-size' }, formatBytes(file.sizeBytes))),
+              meta?.note ? h('p', null, meta.note) : null,
+              h(FileActions, { file: meta ?? { fileId: file.id }, services, request, compact: true }))
+          }))
       }))
     }
 
@@ -768,8 +835,9 @@ window.__ModuleLoader__.load({
       const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
         .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
       const request = { sessionId, threadId }
-      const files = useRequest(signal => services.files({ ...request, view: 'latest', snapshotSeq: result.data.thread.latestSeq }, signal),
-        result.data ? threadId : null, revision)
+      const snapshot = result.data?.thread.latestSeq
+      const files = useRequest(signal => services.files({ ...request, view: 'all', snapshotSeq: snapshot }, signal),
+        result.data?.files.length ? threadId : null, snapshot)
       function sync(deliver, targetSessionId) {
         setDelivery('')
         const span = !targetSessionId && deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
@@ -808,7 +876,7 @@ window.__ModuleLoader__.load({
               h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
           h('h2', null, thread.title),
           group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })))),
-        h(CurrentState, { state: thread.liveState, files, services, request, onReplace: thread.status !== 'archived' ? onReplace : null }),
+        h(CurrentState, { state: thread.liveState, files: result.data.files.length ? files : { data: [] }, services, request, onReplace: thread.status !== 'archived' ? onReplace : null }),
         h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
           h('div', { className: 'ar-row ar-sync-bar' },
             button('带入当前会话并对齐', () => sync('prompt'), { className: 'ar-btn-primary', disabled: busy }),
@@ -822,7 +890,7 @@ window.__ModuleLoader__.load({
               button('新开会话带入', start, { className: 'ar-btn-ghost', disabled: busy }))),
           notice(delivery), notice(job.error, true)),
         h(SavedFiles, { services, files: services.saved.get(sessionId)?.filter(file => result.data.files.some(row => row.id === file.fileId)) }),
-        h(NodeStream, { nodes, members, files: files.data }),
+        h(NodeStream, { nodes, members, files: files.data, services, request }),
         thread.status !== 'archived' ? h('form', { className: 'ar-note-form', onSubmit: event => {
           event.preventDefault()
           if (busy || !note.trim()) return

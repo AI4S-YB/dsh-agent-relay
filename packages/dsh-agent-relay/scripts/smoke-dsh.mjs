@@ -9,6 +9,7 @@ import { sessionKey } from '../src/host/links.js'
 import { pack, skills, validate, withScratch } from './check.mjs'
 
 const repository = new URL('../../../', import.meta.url)
+const fixtureContent = 'isolated relay smoke attachment\n'.repeat(18_000)
 const draftConclusion = 'Colleague update for draft sync'
 const exitAbort = new AbortController()
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => exitAbort.abort(new Error(signal)))
@@ -131,6 +132,15 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       return true
     })()`))
   }
+  async function verifyDownload(name, scope) {
+    const downloadPath = join(filesRoot, 'browser-' + name)
+    await mkdir(downloadPath)
+    await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath })
+    await click('download ' + name, "button.textContent.trim() === '下载'", scope)
+    const file = join(downloadPath, 'relay fixture.txt')
+    await until(name + ' Chrome download', async () => (await readdir(downloadPath)).includes('relay fixture.txt'))
+    assert.deepEqual(await readFile(file), Buffer.from(fixtureContent))
+  }
   try {
     await once(ws, 'open', { signal: timeout() })
     await send('Runtime.enable')
@@ -196,7 +206,8 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       return details.open
     })()`))
     const panelClick = text => click(text, 'button.textContent.trim() === ' + JSON.stringify(text), select(panel))
-    await panelClick('保存')
+    await verifyDownload('current', select(boundary + ' > .ar-file'))
+    await panelClick('保存到工作区')
     await until('explicit workspace save', () => evaluate(select(boundary) + "?.textContent.includes('已保存到工作区')"))
     await until('lazy history', () => evaluate(`(() => {
       const details = ${select(boundary + ' .ar-file details')}
@@ -256,6 +267,11 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     })()`))
     await panelClick('确认发送')
     await until('version 2 in current files', () => evaluate(select(boundary) + "?.textContent.includes('v2')"))
+    const nodeVersion = version => `[...document.querySelectorAll('${panel} .ar-node-file')].find(item =>
+      item.querySelector('strong').textContent === 'relay fixture.txt' && item.querySelector('.ar-pill-file')?.textContent === 'v${version}')`
+    await until('render the v2 node attachment', () => evaluate('!!' + nodeVersion(2)))
+    await verifyDownload('historical', nodeVersion(1))
+    console.log('PASS Chrome downloaded exact multi-chunk bytes from current files and the historical v1 node')
     console.log('PASS workspace reveal, native file and directory menus, manual .h5ad, auto replacement and B commit v2')
     await until('open picker after send', () => evaluate(`(() => {
       const element = ${select(otherSessions)}
@@ -367,7 +383,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.deepEqual(absent.value, { outcome: 'error', code: 'session_not_accessible' })
     assert.equal((await gateway('status', { ...session, extra: true })).error.code, 'gateway/input-invalid')
     const file = join(temporary, 'relay fixture.txt')
-    const content = 'isolated relay smoke attachment\n'
+    const content = fixtureContent
     await writeFile(file, content)
     const draft = { kind: 'new', title: 'Relay smoke', memberIds: [colleague.user.id, recipient.user.id],
       packet: { schemaVersion: 1, conclusion: 'Confirmed by smoke', locked: ['Original boundary'],

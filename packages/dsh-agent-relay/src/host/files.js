@@ -7,11 +7,11 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { atomicWrite, privateDirectory, readPrivate, serialize } from './links.js'
-import { threadId as safeId } from './contracts.js'
+import { maxAttachmentBytes, threadId as safeId } from './contracts.js'
 import { RelayError } from './api.js'
 import { safeFilename } from './protocol.js'
 
-export const maxAttachmentBytes = 100 * 1024 * 1024
+export { maxAttachmentBytes }
 export function expandPath(path, cwd = homedir()) {
   if (path === '~') return homedir()
   if (!isAbsolute(path) && !path.startsWith('~/') && !(cwd && isAbsolute(cwd))) throw new RelayError('attachment_unreadable')
@@ -135,7 +135,7 @@ async function statIfPresent(path) {
   catch (error) { if (error.code !== 'ENOENT') throw error }
 }
 
-async function cachedFile(root, api, id, file, signal, token) {
+export async function cachedFile(root, api, id, file, signal, token) {
   const dir = await privateDirectory(join(root, 'cache', safeId.parse(id), safeId.parse(file.fileId)), { recursive: true })
   const path = join(dir, localName(file.filename))
   if (!await statIfPresent(path)) {
@@ -147,8 +147,28 @@ async function cachedFile(root, api, id, file, signal, token) {
       catch (error) { if (error.code !== 'EEXIST') throw error }
     } finally { await rm(temp, { force: true }) }
   }
+  const identity = await lstat(path, { bigint: true })
   if (!matches(file, await readLocal(path, file.sizeBytes, signal))) throw new RelayError('attachment_checksum_mismatch')
-  return path
+  return { path, identity }
+}
+
+export async function readCachedChunk({ path, identity }, offset, length, signal) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    async function check() {
+      signal.throwIfAborted()
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.ino !== identity.ino || info.dev !== identity.dev || info.ctimeNs !== identity.ctimeNs) {
+        throw new RelayError('attachment_changed')
+      }
+    }
+    await check()
+    const bytes = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(bytes, 0, length, offset)
+    if (bytesRead !== length) throw new RelayError('attachment_changed')
+    await check()
+    return bytes.toString('base64')
+  } finally { await handle.close() }
 }
 
 async function workspaceDirectory(cwd, thread, index) {
@@ -215,7 +235,7 @@ export async function saveFiles(root, api, thread, files, cwd, signal, token) {
     const saved = []
     for (const file of files) {
       const { fileId, filename, sizeBytes, sha256, artifactId, versionNo } = file
-      const cache = await cachedFile(root, api, thread.id, file, signal, token)
+      const { path: cache } = await cachedFile(root, api, thread.id, file, signal, token)
       const record = { threadId: thread.id, fileId, artifactId, versionNo, filename, sha256, updatedAt: new Date().toISOString() }
       index[cache] = record
       let result = { location: 'cache', localPath: cache }

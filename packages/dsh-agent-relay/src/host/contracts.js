@@ -26,9 +26,13 @@ export const threadId = id.regex(/^[a-zA-Z0-9_-]+$/)
 const cursor = z.number().int().nonnegative()
 const seq = cursor.min(1)
 const key = z.uuid()
+export const maxAttachmentBytes = 100 * 1024 * 1024
+export const downloadChunkSize = 512 * 1024
+const range = { offset: cursor.max(maxAttachmentBytes), length: seq.max(downloadChunkSize) }
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/)
 const session = z.strictObject({ sessionId: id })
 const thread = session.extend({ threadId })
+const download = session.extend({ downloadId: key })
 const mode = z.enum(['full', 'delta'])
 const deliver = z.enum(['draft', 'prompt'])
 export const limit = z.number().int().min(1).max(40).optional()
@@ -87,6 +91,15 @@ export const rpc = {
       z.strictObject({ path: filename, filename, readable: z.literal(false), errorCode: id }),
     ])),
   }),
+  prepareFileDownload: contract(thread.extend({ fileId: threadId }), {
+    downloadId: key, filename, mimeType: z.string().nullable(), sizeBytes: cursor.max(maxAttachmentBytes),
+    sha256: fingerprint, chunkSize: z.literal(downloadChunkSize),
+  }),
+  readFileDownloadChunk: contract(download.extend(range), {
+    offset: range.offset, byteLength: range.length, done: z.boolean(),
+    dataBase64: z.string().max(4 * Math.ceil(downloadChunkSize / 3)).base64(),
+  }),
+  cancelFileDownload: contract(download, {}),
   saveThreadFiles: contract(thread.extend({ fileIds: z.array(threadId).min(1).max(10), workspace: z.boolean().optional() }),
     { savedFiles: z.array(savedFile) }),
   ackSyncDelivery: contract(session.extend(pendingAck.shape), { syncedSeq: cursor }),

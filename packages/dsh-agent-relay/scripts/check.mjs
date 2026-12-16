@@ -48,7 +48,7 @@ export async function pack(destination) {
 export async function validate() {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
   assert.equal(manifest.name, packageId)
-  assert.equal(manifest.version, '0.3.0')
+  assert.equal(manifest.version, '0.3.1')
   assert.equal(manifest.engines.dsh, '0.3.0-rc.1')
   for (const name of ['dsh-credentials', 'dsh-tools']) {
     assert.equal(manifest.dependencies['@deepseek-ai/' + name], manifest.engines.dsh)
@@ -62,7 +62,7 @@ export async function validate() {
   assert.ok(inject.includes('typert'))
   const tools = []
   const commands = []
-  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 17) },
+  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 20) },
     tools: { guard() {}, register: tool => tools.push(tool.name) }, commands: { register: command => commands.push(command.name) } })
   assert.deepEqual(tools, ['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
   assert.deepEqual(commands, ['relay-status', 'relay-sync'])
