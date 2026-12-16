@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { RelayError } from './api.js'
 import { conflictDetails, downloadChunkSize, maxAttachmentBytes, threadId } from './contracts.js'
-import { cachedFile, readCachedChunk, saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
+import { browserStaging, listWorkspaceDir, cachedFile, readCachedChunk, saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
 import { readTurns } from './history.js'
 import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
 import { fileResponseSchema, markReadSchema, nodeResponseSchema, renderHandoffMarkdown,
@@ -36,6 +36,7 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
   const links = createLinks(root)
   const confirmations = new Map()
   const downloads = new Map()
+  const browser = browserStaging(root)
   const getLink = links.read
   const pending = new WeakMap()
   const lock = sessionId => join(root, 'links', sessionKey(sessionId))
@@ -94,7 +95,9 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     const expectedMemberIds = [...ids, account.id]
     if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
     const items = draft.attachments ?? draft.attachmentPaths?.map(path => ({ path }))
-    const attachments = await inspectAttachments(items, cwd(agent), signal)
+    const workspace = cwd(agent)
+    if (items) await browser.check(items.map(item => item.path), workspace, agent)
+    const attachments = await inspectAttachments(items, workspace, signal)
     const files = existing && attachments.some(item => item.replacesFileId)
       ? await vault(existing.thread.id, existing.thread.latestSeq, signal) : new Map()
     const previews = attachments.map(({ path, ...file }) => {
@@ -176,6 +179,8 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       const through = node.seq === 1 || node.seq === previous + 1 ? node.seq : previous
       await linkThread(sessionId, result.thread, through, sessionDir(root, sessionId, id))
       if (pending.get(agent)?.thread.id !== id) pending.delete(agent)
+      // A cleanup failure must never turn an acknowledged send into a retry.
+      await browser.committed(attachments, agent).catch(() => {})
       return { thread: result.thread, node }
     }))
   }
@@ -274,8 +279,16 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     getThreadFiles({ sessionId, threadId, ...query }, signal) {
       return page(threadId, query, signal)
     },
+    listWorkspaceDir(request, signal, agent) {
+      return listWorkspaceDir(cwd(agent), request, signal)
+    },
+    stageBrowserFileStart: browser.start,
+    stageBrowserFileChunk: browser.chunk,
+    discardBrowserFile: browser.discard,
     async inspectTrayFiles({ paths, threadId }, signal, agent) {
-      return { files: await inspectTrayFiles(root, paths, cwd(agent), threadId, signal) }
+      const workspace = cwd(agent)
+      await browser.check(paths, workspace, agent)
+      return { files: await inspectTrayFiles(root, paths, workspace, threadId, signal) }
     },
     async saveThreadFiles({ threadId, fileIds, workspace = true }, signal, agent) {
       const { thread, selected, token } = await committedFiles(threadId, fileIds, signal)

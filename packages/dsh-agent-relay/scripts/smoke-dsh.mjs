@@ -10,6 +10,7 @@ import { pack, skills, validate, withScratch } from './check.mjs'
 
 const repository = new URL('../../../', import.meta.url)
 const fixtureContent = 'isolated relay smoke attachment\n'.repeat(18_000)
+const picked = Buffer.concat([Buffer.from([255, 0, 128]), Buffer.from(fixtureContent)])
 const draftConclusion = 'Colleague update for draft sync'
 const exitAbort = new AbortController()
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => exitAbort.abort(new Error(signal)))
@@ -74,7 +75,11 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
   function send(method, params = {}) {
     return new Promise((resolve, reject) => {
       const id = ++count
-      waiting.set(id, { resolve, reject })
+      const timer = setTimeout(() => {
+        waiting.delete(id)
+        reject(new Error('Chrome timed out: ' + method + '\n' + chrome.logs.split('\n').slice(-10).map(safe).join('\n')))
+      }, 20_000).unref()
+      waiting.set(id, { resolve, reject, timer })
       ws.send(JSON.stringify({ id, method, params }))
     })
   }
@@ -83,6 +88,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     if (data.id) {
       const entry = waiting.get(data.id)
       waiting.delete(data.id)
+      clearTimeout(entry?.timer)
       if (data.error) entry?.reject(new Error(data.error.message))
       else entry?.resolve(data.result)
     }
@@ -94,7 +100,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     }
   })
   async function until(stage, check) {
-    const deadline = Date.now() + 15_000
+    const deadline = Date.now() + 45_000
     do {
       exitAbort.signal.throwIfAborted()
       assert.equal(exceptions.length, 0, 'Uncaught browser exceptions during ' + stage)
@@ -239,7 +245,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await until('tray title while still in Files', () => evaluate("!!document.querySelector('[data-files-page]') && [...document.querySelectorAll('.ar-tab-title')].some(el => el.textContent.includes('待发 2'))"))
     await click('return to Relay', "button.getAttribute('aria-label')?.startsWith('消息中心')")
     await panelClick('打包发出 (2)')
-    await until('lazy history stays closed', () => evaluate(select(panel + ' form details') + '?.open === false'))
+    await until('lazy history stays closed', () => evaluate(select(panel + ' .ar-excerpts') + '?.open === false'))
     async function change(selector, value) {
       await until('set ' + selector, () => evaluate(`(() => {
         const input = ${select(panel + ' ' + selector)}
@@ -249,21 +255,94 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         return true
       })()`))
     }
-    await change('form > label:first-child select', 'append')
-    await change('form > label:nth-child(2) select', thread.id)
-    await until('auto suggestion for edited v1', () => evaluate(`${select(panel + ' fieldset select')}?.selectedOptions[0]?.textContent.includes('v1') &&
+    await panelClick('追加到议题')
+    await change('.ar-destination select', thread.id)
+    await until('auto suggestion for edited v1', () => evaluate(`${select(panel + ' .ar-version select')}?.selectedOptions[0]?.textContent.includes('v1') &&
       ${select(panel)}.textContent.includes('已在本地修改')`))
+    await until('manual host path fallback', () => evaluate(`(() => {
+      const details = ${select(panel + ' .ar-manual')}
+      if (!details) return false
+      details.open = true
+      return true
+    })()`))
     await change('input[placeholder="工作区相对路径或绝对路径"]', join(workspacePath, 'sample.h5ad'))
     await panelClick('按路径添加')
+    await click('remove manual entry', "button.getAttribute('aria-label') === '移除附件 sample.h5ad'", select(panel))
+    await evaluate(select(panel + ' .ar-manual') + '.open = false')
+    await until('check viewerless workspace file', () => evaluate(`(() => {
+      const checkbox = ${select(panel + ' .ar-tree input[aria-label="sample.h5ad"]')}
+      if (!checkbox) return false
+      if (!checkbox.checked) checkbox.click()
+      return true
+    })()`))
+    await click('reference folder from inline tree', "button.getAttribute('aria-label') === '引用目录 analysis'", select(panel))
+    await until('show both referenced directories', () => evaluate(`${select(panel + ' .ar-refs')}?.open &&
+      ${select(panel + ' .ar-refs')}.querySelectorAll('code').length === 2`))
     await until('prevent two attachments replacing the same version', () => evaluate(`(() => {
-      const [first, second] = ${select(panel)}.querySelectorAll('fieldset select')
+      const [first, second] = ${select(panel)}.querySelectorAll('.ar-version select')
       return first?.value && !first.selectedOptions[0].disabled && second?.value === '' &&
         [...second.options].some(option => option.value === first.value && option.disabled)
     })()`))
+    const local = join(filesRoot, 'measurements.bin')
+    await writeFile(local, picked)
+    const { result: { objectId } } = await send('Runtime.evaluate', { expression: select(panel + ' input[type=file]') })
+    await send('DOM.setFileInputFiles', { objectId, files: [local] })
+    await until('stage a multi-chunk computer file', () => evaluate(`(() => {
+      const form = ${select(panel + ' .ar-pack')}
+      return form.querySelectorAll('.ar-version').length === 3 && form.innerText.includes('本地选取') &&
+        !form.querySelector('.ar-send .ar-btn-primary').disabled && !form.innerText.includes('.browser-staged')
+    })()`))
+    await click('expand the analysis folder', "button.classList.contains('ar-folder') && button.textContent.includes('analysis')", select(panel))
+    await until('lazy folder contents', () => evaluate(`${select(panel + ' .ar-tree')}?.innerText.includes('qc.tsv')`))
+    await evaluate(`(() => {
+      const transfer = new DataTransfer()
+      transfer.items.add(new File(['dragged'], 'drop-test.txt'))
+      const bar = ${select(panel + ' .ar-drop')}
+      for (const type of ['dragover', 'drop']) bar.dispatchEvent(new DragEvent(type, {
+        bubbles: true, cancelable: true, dataTransfer: transfer
+      }))
+    })()`)
+    await click('remove dropped file', "button.getAttribute('aria-label') === '移除附件 drop-test.txt'", select(panel))
+    await until('discard only the dropped file', async () => (await readdir(join(filesRoot, '.browser-staged'))).length === 1)
+    await panelClick('Smoke A')
+    await evaluate(select(panel + ' .ar-refs') + '.open = false')
+    await until('collapse references and select a mention', () => evaluate(`!${select(panel + ' .ar-refs')}.open &&
+      ${select(panel + ' .ar-chip[aria-pressed=true]')}?.textContent === 'Smoke A'`))
+    console.log('PASS drag-and-drop, discard and colleague chip')
+    const screenshots = process.env.RELAY_SMOKE_SCREENSHOT_DIR
+    if (screenshots) {
+      await mkdir(screenshots, { recursive: true })
+      for (const width of [810, 780, 740, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 1160, deviceScaleFactor: 1, mobile: false })
+        await delay(350)
+        const actual = await evaluate(select(panel) + '?.getBoundingClientRect().width')
+        if (actual >= 320 && actual <= 420) break
+      }
+      for (const [number, theme] of [['06', 'light'], ['07', 'dark']]) {
+        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+        await until('DSH ' + theme + ' theme', () => evaluate(`getComputedStyle(${select(panel)}).colorScheme.includes('${theme}')`))
+        await delay(300)
+        const clip = await evaluate(`(() => {
+          const panel = ${select(panel)}
+          panel.scrollTop = 0
+          const { x, y, width, height } = panel.getBoundingClientRect()
+          return { x, y, width, height, scale: 1.5 }
+        })()`)
+        assert.ok(clip.width >= 320 && clip.width <= 420, 'Sidebar width: ' + clip.width)
+        assert.ok(await evaluate(`(() => {
+          const panel = ${select(panel)}
+          return panel.scrollWidth <= panel.clientWidth && getComputedStyle(panel.querySelector('.ar-send')).position === 'sticky'
+        })()`), 'Narrow sidebar fits and keeps preview sticky')
+        const { data } = await send('Page.captureScreenshot', { format: 'png', clip })
+        console.log('Captured ' + theme + ' sidebar at ' + clip.width + ' CSS px')
+        await writeFile(join(screenshots, number + '-pack-v032-' + theme + '.png'), Buffer.from(data, 'base64'))
+      }
+      await send('Emulation.clearDeviceMetricsOverride')
+    }
     await panelClick('预览交接')
     await until('refs, replacement and manual upload in preview', () => evaluate(`(() => {
       const text = ${select(panel + ' [aria-label="交接确认"]')}?.textContent
-      return text && ['未复制路径引用', '替换 relay fixture.txt v1', 'sample.h5ad', 'SHA-256'].every(label => text.includes(label))
+      return text && ['未复制路径引用', '替换 relay fixture.txt v1', 'sample.h5ad', 'measurements.bin', 'SHA-256'].every(label => text.includes(label))
     })()`))
     await panelClick('确认发送')
     await until('version 2 in current files', () => evaluate(select(boundary) + "?.textContent.includes('v2')"))
@@ -398,6 +477,8 @@ await withScratch('relay-web-smoke-', async temporary => {
     const { sessionId } = b
     const workspacePath = join(temporary, 'B')
     await writeFile(join(workspacePath, 'sample.h5ad'), 'viewerless')
+    await mkdir(join(workspacePath, 'analysis'))
+    await writeFile(join(workspacePath, 'analysis', 'qc.tsv'), 'sample\tcount\nA\t42\n')
     await call('saveCredential', { token: colleague.token })
     const synced = await call('syncToSession', { ...b, threadId: receipt.thread.id, mode: 'full', deliver: 'draft' })
     assert.equal(synced.downloadedFiles[0].sha256, createHash('sha256').update(content).digest('hex'))
@@ -431,7 +512,7 @@ await withScratch('relay-web-smoke-', async temporary => {
 
     const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
-    const browser = launch(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
+    const browser = launch(chrome, ['--headless', '--window-size=1420,1200', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--use-mock-keychain', '--no-proxy-server',
       '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + resolve(temporary, 'chrome'), 'about:blank'])
     async function inspectEdited() {
       const { files } = await call('inspectTrayFiles', { ...b, threadId: receipt.thread.id, paths: [localPath] })
@@ -448,7 +529,12 @@ await withScratch('relay-web-smoke-', async temporary => {
     await call('saveCredential', { token: recipient.token })
     const pull = { ...c, threadId: receipt.thread.id, mode: 'full', deliver: 'draft' }
     const latest = await call('syncToSession', pull)
-    assert.equal(latest.downloadedFiles.length, 2)
+    assert.equal(latest.downloadedFiles.length, 3)
+    assert.deepEqual(await readFile(latest.downloadedFiles.find(file => file.filename === 'measurements.bin').localPath), picked)
+    assert.equal(await readFile(latest.downloadedFiles.find(file => file.filename === 'sample.h5ad').localPath, 'utf8'), 'viewerless')
+    assert.ok(detail.nodes.find(node => node.seq === 4).packet.refs.some(ref => ref.path === join(workspacePath, 'analysis')))
+    assert.deepEqual(await readdir(join(filesRoot, '.browser-staged')), [])
+    console.log('PASS embedded tree, folder reference, local picker, exact multi-chunk and viewerless server bytes, stage cleanup')
     const current = latest.downloadedFiles.find(file => file.filename === 'relay fixture.txt')
     assert.equal(await readFile(current.localPath, 'utf8'), 'B edit')
     assert.equal(current.location, 'workspace')
@@ -460,6 +546,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.equal(await readFile(alternate.conflictSavedAs, 'utf8'), 'B edit')
     assert.equal(await readFile(current.localPath, 'utf8'), 'C edit')
     assert.doesNotMatch(web.logs, /skip.*incompatible|incompatible.*skip/i)
+    console.log('PASS zero incompatible bundle skips')
     console.log('PASS C sync only latest files, preserve C edit and gate draft acknowledgement')
     console.log('PASS live DSH browser clicked footer and thread, rendered boundary, nodes, picker and handoff quote, and created, linked and opened a new session with zero uncaught exceptions')
   } finally {

@@ -263,7 +263,7 @@ function Center({ services, ctx, sessionId, inputActions }) {
     h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
     notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
     notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
-    configured && view === 'pack' ? h(Pack, { services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
+    configured && view === 'pack' ? h(Pack, { key: sessionId, services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
       viewThread(id)
       services.refresh()
     } }) : null,

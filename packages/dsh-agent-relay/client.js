@@ -17,6 +17,8 @@ window.__ModuleLoader__.load({
       server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
       configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
       attachment_too_large: '附件总量超过 100 MiB。', attachment_changed: '附件已变化。请重新预览。',
+      browser_stage_expired: '本地选取的附件已过期，请移除后重新选择。', too_many_stages: '暂存文件已满，请先清理草稿。',
+      too_many_attachments: '每次最多发送 10 个附件。',
       too_many_downloads: '下载任务过多，请稍后重试。', download_expired: '下载已过期，请重新下载。',
       attachment_checksum_mismatch: '附件校验失败。', invalid_input: '请检查输入。',
       composer_busy: '输入框暂时无法插入内容。', invalid_recipient: '请检查收件人是否都属于议题。',
@@ -142,6 +144,55 @@ window.__ModuleLoader__.load({
       .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
       .ar-section ul,.ar-redline ul{margin-block:2px 0}
       .ar-node blockquote{margin:3px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+      /* Keep the destination, picker and file metadata usable in a narrow sidebar. */
+      .ar-pack{--ar-accent:light-dark(#17573e,#a0e5c4);--ar-selected:light-dark(#e4f3ea,#193d30);
+        --ar-muted:light-dark(#535e66,#b8c2c9);padding-bottom:1px}
+      .ar-pack :is(input,textarea)::placeholder{color:var(--ar-muted);opacity:1}
+      .ar-pack .ar-segments{margin-bottom:5px}
+      .ar-pack .ar-segments button{flex:1}
+      .ar-pack .ar-attachments{margin:10px 0 8px;padding:8px;border:1px solid var(--ar-border);border-radius:8px}
+      .ar-pack .ar-attachments.ar-dragging{outline:2px solid var(--ar-accent);background:var(--ar-selected)}
+      .ar-pack .ar-drop,.ar-tree-tools,.ar-inline,.ar-tree-row,.ar-file-head,.ar-pack button.ar-folder{
+        display:flex;align-items:center;gap:6px;min-width:0}
+      .ar-pack .ar-drop{margin-block:7px;flex-wrap:wrap;padding:5px;border:1px dashed var(--ar-border);border-radius:6px}
+      .ar-drop button{flex:auto}
+      .ar-drop .ar-meta{margin-inline:auto}
+      .ar-pack .ar-drop input[hidden]{display:none}
+      .ar-pack button[aria-expanded=true]:not(.ar-folder),.ar-panel .ar-pack button.ar-chip[aria-pressed=true]{
+        color:var(--ar-accent);background:var(--ar-selected);border-color:color-mix(in srgb,var(--ar-accent) 40%,transparent)}
+      .ar-workspace{padding:6px;background:var(--ar-fill);border:1px solid var(--ar-border);border-radius:6px}
+      .ar-workspace > strong{display:block;font-size:12px;margin:0 3px 4px}
+      .ar-tree-tools{font-size:12px;gap:3px}
+      .ar-tree-tools label,.ar-tree-row .ar-meta,.ar-inline button,.ar-file-head :is(.ar-meta,.ar-pill),.ar-workspace button:not(.ar-folder){flex:none;white-space:nowrap}
+      .ar-tree-tools label{display:flex;align-items:center;gap:3px;cursor:pointer}
+      .ar-tree{max-height:220px;overflow:auto;margin-top:4px;overscroll-behavior:contain}
+      .ar-tree-row{cursor:pointer;min-height:29px;padding-inline-end:4px;border-radius:4px;font-size:12.5px}
+      .ar-tree-row:hover{background:var(--ar-hover)}
+      .ar-tree-row:has(:checked){color:var(--ar-accent);background:var(--ar-selected)}
+      .ar-workspace input[type=checkbox]{width:14px;height:14px;flex:none;margin:0;accent-color:#1f5c43}
+      .ar-pack .ar-workspace button,.ar-pack .ar-file-head button{font-size:12px;min-height:28px;padding:3px 5px}
+      .ar-pack .ar-workspace .ar-folder{flex:1;text-align:start;padding-inline:0}
+      .ar-folder > span:first-child{font-size:10px;width:14px;text-align:center}
+      .ar-filename{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      .ar-pack .ar-queued{margin-block:6px;padding:4px 6px 6px;border-radius:6px;border:1px solid var(--ar-border)}
+      .ar-pack .ar-file-head button{font-size:17px;line-height:1;min-width:28px}
+      .ar-version{display:grid;grid-template-columns:minmax(0,54fr) minmax(0,46fr);gap:6px;margin-top:2px}
+      .ar-pack .ar-queued :is(select,input),.ar-pack .ar-workspace input[type=search]{padding:4px 6px;font-size:12px}
+      .ar-pack .ar-inline{margin-block:5px}
+      .ar-pack .ar-field > span{font-weight:600}
+      .ar-pack .ar-people{margin-block:8px}
+      .ar-pack button.ar-chip{border-radius:6px;padding:3px 9px}
+      .ar-chip[aria-pressed=true]::before{content:'✓ '}
+      .ar-pack > details > summary{padding-block:7px}
+      .ar-pack [role=alert]{color:light-dark(#93334a,#ffc1cd)}
+      /* Keep feedback visible with the actions, even when excerpts are open. */
+      .ar-pack .ar-send{position:sticky;bottom:0;background:var(--dsw-alias-bg-base,Canvas);border-top:1px solid var(--ar-border);padding-block:8px}
+      .ar-pack .ar-send .ar-btn-primary{flex:1;font-weight:600}
+      .ar-panel:has(.ar-pack){padding-bottom:0;scroll-padding-bottom:64px}
+      @media(pointer:coarse){
+        .ar-pack .ar-workspace button,.ar-pack .ar-file-head button,.ar-tree-row,.ar-tree-tools label{min-height:44px}
+        .ar-pack .ar-file-head button{min-width:44px}
+      }
       .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
       @media (pointer:coarse){
         .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
@@ -238,16 +289,49 @@ window.__ModuleLoader__.load({
         else drafts.set(id, { ...draftFor(id), ...changes })
         for (const listener of draftListeners) listener()
       }
-      function enqueue(id, key, path) {
+      function enqueue(id, key, path, metadata) {
         if (!id || !path) return
         const draft = draftFor(id)
         if (draft[key].some(item => item.path === path)) return
         if (draft[key].length >= (key === 'attachments' ? 10 : 50)) throw new Error('invalid_input')
-        const item = { path }
+        const item = { path, ...metadata }
         if (key === 'attachments' && draft.nextReplacement) item.replacesFileId = draft.nextReplacement.fileId
         editDraft(id, { [key]: [...draft[key], item], ...(key === 'attachments' ? { nextReplacement: undefined } : {}) })
       }
+      function discard(sessionId, stageId) {
+        if (stageId) void call('discardBrowserFile', { sessionId, stageId }, AbortSignal.timeout(5000)).catch(noop)
+      }
+      async function importFiles(sessionId, files, signal) {
+        if (files.length + draftFor(sessionId).attachments.length > 10) throw new Error('too_many_attachments')
+        for (const file of files) {
+          if (file.size > 104857600) throw new Error('attachment_too_large')
+          const { stageId, path, chunkSize } = await call('stageBrowserFileStart', {
+            sessionId, filename: file.name, sizeBytes: file.size,
+          }, signal)
+          try {
+            if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 524288) throw new Error('invalid_input')
+            for (let offset = 0; offset < file.size; offset += chunkSize) {
+              const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer())
+              let dataBase64
+              if (bytes.toBase64) dataBase64 = bytes.toBase64()
+              else {
+                let binary = ''
+                for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+                dataBase64 = btoa(binary)
+              }
+              const chunk = await call('stageBrowserFileChunk', { sessionId, stageId, offset, dataBase64 }, signal)
+              if (chunk.done !== (offset + bytes.length === file.size)) throw new Error('attachment_checksum_mismatch')
+            }
+            signal.throwIfAborted()
+            enqueue(sessionId, 'attachments', path, { stageId, source: 'browser' })
+          } catch (error) {
+            discard(sessionId, stageId)
+            throw error
+          }
+        }
+      }
       function clearDrafts() {
+        for (const [id, draft] of drafts) for (const file of draft.attachments) discard(id, file.stageId)
         drafts.clear()
         saved.clear()
         for (const listener of draftListeners) listener()
@@ -415,7 +499,7 @@ window.__ModuleLoader__.load({
           clearDrafts()
         }
       })
-      return { call, files, downloadFile, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+      return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
         showSaved(id, files) { saved.set(id, files) },
         reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
         refresh, useActive, useSessions, usePoll, useVersion, navigation,
@@ -495,8 +579,89 @@ window.__ModuleLoader__.load({
       return '第 ' + turn.displayTurn + ' 轮'
     }
 
+    function WorkspaceRows({ tree, result, depth = 0 }) {
+      if (result.loading) return notice('正在读取工作区…')
+      if (result.error) return notice(result.error, true)
+      if (!result.data?.available) return notice('当前会话无本地工作区，请用「选择电脑文件」或手动路径')
+      const { entries, truncated } = result.data
+      const { draft, services, sessionId, expanded, toggle, remove, query } = tree
+      return h(React.Fragment, null,
+        !entries.length ? notice(query && !depth ? '未找到匹配项' : '此目录为空') : null,
+        entries.map(({ path, name, relPath, sizeBytes, kind }) => {
+          const label = query && !depth ? relPath : name
+          const title = h('span', { className: 'ar-filename', title: path }, label)
+          const style = { paddingInlineStart: Math.min(depth, 5) * 12 + 4 }
+          if (kind === 'directory') {
+            const open = expanded.has(relPath)
+            return h(React.Fragment, { key: path },
+              h('div', { className: 'ar-tree-row', style },
+                button(h(React.Fragment, null, h('span', { 'aria-hidden': true }, open ? '▼' : '▶'), title),
+                  () => toggle(relPath), { className: 'ar-folder ar-btn-ghost', 'aria-expanded': open }),
+                draft.refs.some(ref => ref.path === path) ? pill('已引用', 'human') :
+                  button('+ 引用', () => services.enqueue(sessionId, 'refs', path), { className: 'ar-btn-ghost',
+                    'aria-label': '引用目录 ' + label, disabled: draft.refs.length >= 50 })),
+              open ? h(WorkspaceBranch, { tree, relPath, depth: depth + 1 }) : null)
+          }
+          const index = draft.attachments.findIndex(item => item.path === path)
+          return h('label', { className: 'ar-tree-row', key: path, style },
+            h('input', { type: 'checkbox', checked: index >= 0, 'aria-label': label,
+              disabled: index < 0 && draft.attachments.length >= 10,
+              onChange: () => index < 0 ? services.enqueue(sessionId, 'attachments', path) : remove('attachments', index) }),
+            title, h('span', { className: 'ar-meta' }, formatBytes(sizeBytes)))
+        }),
+        truncated ? notice(query && !depth ? '搜索范围有限，请细化关键词或展开目录。' : '仅显示前 200 项，请用搜索定位文件。') : null)
+    }
+
+    function WorkspaceBranch({ tree, relPath, depth }) {
+      const { services, sessionId, showHidden, revision } = tree
+      const result = useRequest(signal => services.call('listWorkspaceDir', { sessionId, relPath, showHidden }, signal),
+        JSON.stringify([sessionId, relPath, showHidden]), revision)
+      return h(WorkspaceRows, { tree, result, depth })
+    }
+
+    function FilePicker({ services, sessionId, draft, remove, importing, onFiles }) {
+      const input = React.useRef(null)
+      const [open, setOpen] = React.useState(true)
+      const [expanded, setExpanded] = React.useState(new Set())
+      const [showHidden, setHidden] = React.useState(false)
+      const [filter, setFilter] = React.useState('')
+      const [query, search] = React.useState('')
+      const [revision, refresh] = React.useState(0)
+      React.useEffect(() => {
+        const timer = setTimeout(() => search(filter.trim()), 180)
+        return () => clearTimeout(timer)
+      }, [filter])
+      const result = useRequest(signal => services.call('listWorkspaceDir', { sessionId, query, showHidden }, signal),
+        open ? JSON.stringify([sessionId, query, showHidden]) : null, revision)
+      const toggle = path => {
+        const next = new Set(expanded)
+        if (!next.delete(path)) next.add(path)
+        setExpanded(next)
+      }
+      const tree = { services, sessionId, draft, query, showHidden, expanded, toggle, remove, revision }
+      return h(React.Fragment, null,
+        h('div', { className: 'ar-drop' },
+          h('input', { type: 'file', multiple: true, ref: input, hidden: true, 'aria-label': '选择电脑文件',
+            onChange: e => { onFiles(Array.from(e.target.files)); e.target.value = '' } }),
+          button('选择电脑文件', () => input.current.click(), { disabled: importing || draft.attachments.length >= 10 }),
+          button('工作区文件', () => setOpen(!open), { 'aria-expanded': open }),
+          h('span', { className: 'ar-meta', role: 'status' }, importing ? '导入中…' : '也可拖入文件')),
+        open ? h('section', { className: 'ar-workspace', 'aria-label': '工作区文件' },
+          result.data?.available ? h('strong', { className: 'ar-filename', title: result.data.rootPath },
+            '工作区：' + result.data.rootLabel) : null,
+          h('div', { className: 'ar-tree-tools' },
+            h('input', { type: 'search', placeholder: '筛选工作区文件…', 'aria-label': '筛选工作区文件',
+              value: filter, maxLength: 200, onChange: e => setFilter(e.target.value) }),
+            button('刷新', () => refresh(revision + 1), { className: 'ar-btn-ghost' }),
+            h('label', null, h('input', { type: 'checkbox', checked: showHidden,
+              onChange: e => setHidden(e.target.checked) }), '隐藏文件')),
+          h('div', { className: 'ar-tree' }, h(WorkspaceRows, { tree, result }))) : null)
+    }
+
     function Pack({ services, sessionId, currentUserId, data, onSent }) {
       const job = useJob()
+      const importer = useJob()
+      const [dragging, setDragging] = React.useState(false)
       const draft = services.useDraft(sessionId)
       const [expanded, setExpanded] = React.useState(false)
       const history = useRequest(signal => services.call('getSessionTurns', { sessionId }, signal), expanded ? sessionId : null, 0)
@@ -527,9 +692,12 @@ window.__ModuleLoader__.load({
       const preview = confirmation?.draft === draft ? confirmation.preview : undefined
       const validation = conflict?.draft === draft ? conflict : undefined
       const changeDestination = changes => patch({ ...changes, members: [], nextReplacement: undefined,
-        attachments: attachments.map(({ path, note }) => ({ path, note })) })
+        attachments: attachments.map(({ replacesFileId, ...item }) => item) })
       const update = (key, index, changes) => edit(key, draft[key].map((item, i) => i === index ? { ...item, ...changes } : item))
-      const remove = (key, index) => edit(key, draft[key].filter((_, i) => i !== index))
+      const remove = (key, index) => {
+        if (key === 'attachments') services.discard(sessionId, attachments[index].stageId)
+        edit(key, draft[key].filter((_, i) => i !== index))
+      }
       const threads = data?.threads.filter(item => item.status !== 'archived') ?? []
       const users = data?.users.filter(user => user.id !== currentUserId && (draft.kind === 'new' ||
         threads.find(thread => thread.id === draft.threadId)?.members.some(member => member.userId === user.id))) ?? []
@@ -617,74 +785,124 @@ window.__ModuleLoader__.load({
         services.enqueue(sessionId, key, value.trim())
         reset('')
       }
-      return h('form', { onSubmit: event => { event.preventDefault(); prepare() } },
-            field('发送到', h('select', { value: draft.kind, onChange: e => changeDestination({ kind: e.target.value }) },
-              h('option', { value: 'new' }, '新建议题'), h('option', { value: 'append' }, '追加到议题'))),
-            draft.kind === 'new' ? field('议题标题', h('input', { required: true, value: draft.title, maxLength: 500,
-              onChange: e => edit('title', e.target.value) })) :
-              field('议题', h('select', { required: true, value: draft.threadId,
-                onChange: e => changeDestination({ threadId: e.target.value }) },
+      const pending = path.trim() ? '请先添加或清除手动输入的主机路径。' : reference.trim() ? '请先添加或清除引用路径。' : ''
+      const duplicate = attachments.some((item, index) => {
+        const target = targetFor(item, index)
+        return target && attachments.some((other, i) => i < index && targetFor(other, i) === target)
+      })
+      const disabled = job.busy || importer.busy || !data || invalid || duplicate || tray.loading || !!tray.error ||
+        vault.loading || !!vault.error || !!draft.nextReplacement || !!pending
+      const onFiles = files => {
+        if (files.length && !job.busy) importer.run(signal => services.importFiles(sessionId, files, signal))
+      }
+      const filled = [draft.locked, draft.assumptions, draft.ruledOut, draft.supersedes].some(value => value.trim())
+      return h('form', { className: 'ar-pack', onSubmit: event => { event.preventDefault(); if (!disabled) prepare() },
+        onDragOver: e => {
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = importer.busy ? 'none' : 'copy'
+            setDragging(true)
+          }
+        },
+        onDragLeave: e => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false) },
+        onDrop: e => { e.preventDefault(); setDragging(false); onFiles(Array.from(e.dataTransfer.files)) } },
+        h('div', { className: 'ar-destination' },
+          h('div', { className: 'ar-segments', role: 'group', 'aria-label': '发送到' },
+            [['append', '追加到议题'], ['new', '新建议题']].map(([kind, label]) =>
+              button(label, () => { if (draft.kind !== kind) changeDestination({ kind }) }, { key: kind, 'aria-pressed': draft.kind === kind }))),
+          draft.kind === 'new' ? h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
+            placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }) :
+            h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
               h('option', { value: '' }, '选择议题'), threads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)))),
-            h('fieldset', null, h('legend', null, '待发附件 · ' + formatBytes(total) + ' / 100 MiB'),
-              draft.nextReplacement ? group('下一份附件将替换 ' + draft.nextReplacement.filename + ' v' + draft.nextReplacement.versionNo,
-                button('取消替换', () => edit('nextReplacement', undefined))) : null,
-              attachments.map((item, index) => {
-                const info = tray.data?.files[index]
-                const target = targetFor(item, index)
-                const suggested = info?.suggestedReplace
-                const older = target && !vault.data?.some(file => file.fileId === target)
-                return h('div', { key: item.path, className: 'ar-file' },
-                  h('strong', null, info?.filename ?? item.path), info?.readable ? ' · ' + formatBytes(info.sizeBytes) : null,
-                  h('div', { className: 'ar-meta' }, item.path), notice(info?.errorCode && message(new Error(info.errorCode)), true),
+        h('section', { className: 'ar-attachments' + (dragging ? ' ar-dragging' : ''), 'aria-label': '待发附件' },
+          h('div', { className: 'ar-toolbar' }, h('h3', null, '待发附件'),
+            pill('已选 ' + attachments.length + ' 件 · ' + (tray.loading ? '校验中' : formatBytes(total)) + ' / 100 MiB', 'size')),
+          h(FilePicker, { services, sessionId, draft, remove, importing: importer.busy, onFiles }),
+          notice(importer.error, true),
+          draft.nextReplacement ? h('div', { className: 'ar-ask ar-toolbar' },
+            '待选新版文件：将替换 ' + draft.nextReplacement.filename + ' v' + draft.nextReplacement.versionNo,
+            button('取消', () => edit('nextReplacement', undefined), { className: 'ar-btn-ghost' })) : null,
+          attachments.map((item, index) => {
+            const info = tray.data?.files[index]
+            const target = targetFor(item, index)
+            const suggested = info?.suggestedReplace
+            const current = vault.data?.find(file => file.fileId === target)
+            const replacement = current ?? (suggested?.fileId === target ? suggested : undefined)
+            const targetLabel = replacement ? '替换 ' + replacement.filename + ' v' + replacement.versionNo : '替换 ' + target
+            const name = info?.filename ?? item.path.split(/[\\/]/).pop()
+            const local = item.source === 'browser'
+            return h('div', { key: item.path, className: 'ar-queued' },
+              h('div', { className: 'ar-file-head' },
+                h('strong', { className: 'ar-filename', title: local ? name : item.path }, name),
+                info?.readable ? h('span', { className: 'ar-meta' }, formatBytes(info.sizeBytes)) : null,
+                info?.errorCode ? pill('不可读', 'corrected') : local ? pill('本地选取', 'human') :
                   suggested ? pill(suggested.modified ? '已在本地修改' : '内容未变化', 'mention') : null,
-                  field('版本', h('select', { value: target, disabled: !threadId, onChange: e => update('attachments', index, { replacesFileId: e.target.value }) },
-                    h('option', { value: '' }, '新文件'),
-                    older ? h('option', { value: target }, '替换 ' + (suggested?.fileId === target ? suggested.filename + ' v' + suggested.versionNo : target)) : null,
-                    vault.data?.map(file => h('option', { key: file.fileId, value: file.fileId,
-                      disabled: attachments.some((other, i) => i !== index && targetFor(other, i) === file.fileId) },
-                    '替换 ' + file.filename + ' v' + file.versionNo + ' · #' + file.nodeSeq)))),
-                  field('改动说明', h('input', { value: item.note ?? '', onChange: e => update('attachments', index, { note: e.target.value }) })),
-                  button('移除附件', () => remove('attachments', index)))
-              }),
-              notice(tray.loading && '正在校验附件…'), notice(tray.error || vault.error, true),
-              notice(total > 104857600 && errors.attachment_too_large, true),
-              field('本机文件路径', h('input', { value: path, maxLength: 4096, placeholder: '工作区相对路径或绝对路径', onChange: e => setPath(e.target.value) })),
-              button('按路径添加', () => add('attachments', path, setPath), { disabled: !path.trim() || attachments.length >= 10 })),
-            h('fieldset', null, h('legend', null, '外部路径引用（未复制）'),
-              refs.map((ref, index) => h('div', { key: ref.path, className: 'ar-file' }, h('code', null, ref.path),
-                ...[['host', '主机'], ['label', '标签'], ['note', '备注']].map(([key, label]) =>
-                  field(label, h('input', { value: ref[key] ?? '', onChange: e => update('refs', index, { [key]: e.target.value }) }))),
-                button('移除引用', () => remove('refs', index)))),
-              field('引用路径', h('input', { value: reference, onChange: e => setReference(e.target.value) })),
-              button('添加路径引用', () => add('refs', reference, setReference), { disabled: !reference.trim() || refs.length >= 50 })),
-            editText('conclusion', '结论'),
-            users.length ? h('fieldset', null, h('legend', null, draft.kind === 'new' ? '邀请同事' : '提及同事'),
-              users.map(user => h('label', { key: user.id, className: 'ar-row' },
-                h('input', { type: 'checkbox', checked: draft.members.includes(user.id), onChange: e => edit('members',
-                  e.target.checked ? [...draft.members, user.id] : draft.members.filter(id => id !== user.id)) }),
-                user.displayName + ' @' + user.username))) : null,
-            editText('ask', '请同事处理（可选）'),
-            h('details', { onToggle: e => setExpanded(e.currentTarget.open) }, h('summary', null, '原话摘录 (' + Object.keys(pick).length + ')'), notice(history.loading && '正在读取原话…'), notice(history.error, true),
-              history.data?.turns.length === 0 ? notice('当前会话暂无原话。') : null,
-              history.data?.turns.map((turn, index) => h('section', { key: index },
-                excerptPicker(turn.turnSeq + turn.speaker, turn.text, turnLabel(turn) + ' · ' + (turn.speaker === 'human' ? '本人原话' : 'Agent 回答') +
-                  (turn.hasAttachments ? ' · 有附件' : ''), '查看原文', '编辑摘录以删节私密内容',
-                  { sourceTurnSeq: turn.turnSeq, speaker: turn.speaker, label: turnLabel(turn) }),
-                turn.toolResults?.length ? h('details', { className: 'ar-tools-box' },
-                  h('summary', null, '工具反馈 (' + turn.toolResults.length + ')'),
-                  turn.toolResults.map(tool => h('div', { key: tool.callId, className: 'ar-tool-result' },
-                    excerptPicker(turn.turnSeq + ':' + tool.callId, tool.text,
-                      h(React.Fragment, null, pill(tool.toolName, 'external'), tool.isError ? pill('失败', 'corrected') : null,
-                        tool.summary ? h('span', null, tool.summary) : null), '查看输出', '编辑工具反馈以删节敏感内容',
-                      { sourceTurnSeq: turn.turnSeq, speaker: 'external', redacted: tool.truncated,
-                        label: turnLabel(turn) + ' · 工具 · ' + tool.toolName + (tool.isError ? '（失败）' : '') })))) : null))),
-            h('details', null, h('summary', null, '边界和修订（可选）'),
-              editText('locked', '已锁定红线', '每行一条'), editText('assumptions', '待核实前提', '每行一条'),
-              editText('ruledOut', '已排除方案', '每行：方案 | 否决原因'), editText('supersedes', '修订', '每行：旧序号 | 修订内容')),
-            notice(job.error, true),
-            group(h('button', { className: 'ar-btn-primary', disabled: job.busy || !data || invalid || tray.loading || !!tray.error ||
-              vault.loading || !!vault.error || !!draft.nextReplacement || !!path.trim() || !!reference.trim() }, '预览交接'),
-              button('清空草稿', () => { services.editDraft(sessionId, null); setPath(''); setReference(''); back() }, { disabled: job.busy })))
+                button('×', () => remove('attachments', index), { className: 'ar-btn-ghost', 'aria-label': '移除附件 ' + name })),
+              notice(info?.errorCode && message(new Error(info.errorCode)), true),
+              h('div', { className: 'ar-version' },
+                h('select', { value: target, disabled: !threadId, 'aria-label': '版本 ' + name, title: target ? targetLabel : '新文件',
+                  onChange: e => update('attachments', index, { replacesFileId: e.target.value }) },
+                  h('option', { value: '' }, '新文件'),
+                  target && !current ? h('option', { value: target }, targetLabel) : null,
+                  vault.data?.map(file => h('option', { key: file.fileId, value: file.fileId,
+                    disabled: attachments.some((other, i) => i !== index && targetFor(other, i) === file.fileId) },
+                  file.fileId === target ? '替换 v' + file.versionNo + ' · ' + file.filename :
+                    '替换 ' + file.filename + ' v' + file.versionNo + ' · #' + file.nodeSeq))),
+                h('input', { value: item.note ?? '', 'aria-label': '改动说明 ' + name, placeholder: '改动说明（可选）',
+                  onChange: e => update('attachments', index, { note: e.target.value }) })))
+          }),
+          notice(tray.error || vault.error, true), notice(duplicate && '请为每个附件选择不同的替换目标。', true),
+          notice(total > 104857600 && errors.attachment_too_large, true),
+          h('details', { className: 'ar-manual' }, h('summary', null, '+ 手动输入主机路径'),
+            h('div', { className: 'ar-inline' },
+              h('input', { value: path, maxLength: 4096, 'aria-label': '本机文件路径', placeholder: '工作区相对路径或绝对路径', onChange: e => setPath(e.target.value) }),
+              button('按路径添加', () => add('attachments', path, setPath), { disabled: !path.trim() || attachments.length >= 10 })))),
+        editText('conclusion', '结论', '简述本次交接结论或文件改动要点…'),
+        users.length ? h('div', { className: 'ar-row ar-people', role: 'group', 'aria-label': draft.kind === 'new' ? '邀请同事' : '提及同事' },
+          h('strong', null, draft.kind === 'new' ? '邀请同事' : '提及同事'),
+          users.map(user => {
+            const active = draft.members.includes(user.id)
+            return button(user.displayName, () => edit('members', active ? draft.members.filter(id => id !== user.id) : [...draft.members, user.id]),
+              { key: user.id, title: '@' + user.username, 'aria-pressed': active, className: 'ar-chip' })
+          })) : null,
+        h('details', { open: !!draft.ask.trim() }, h('summary', null, '请同事处理（可选）' + (draft.ask.trim() ? ' · 已填写' : '')),
+          h('textarea', { rows: 2, value: draft.ask, 'aria-label': '请同事处理', onChange: e => edit('ask', e.target.value) })),
+        h('details', { className: 'ar-refs', open: refs.length > 0 },
+          h('summary', null, '外部路径引用（' + refs.length + '）'),
+          refs.map((ref, index) => h('div', { key: ref.path, className: 'ar-queued' },
+            h('div', { className: 'ar-file-head' }, h('code', { className: 'ar-filename', title: ref.path }, ref.path),
+              button('×', () => remove('refs', index), { className: 'ar-btn-ghost', 'aria-label': '移除引用 ' + ref.path })),
+            h('div', { className: 'ar-inline' }, [['host', '主机'], ['label', '标签'], ['note', '备注']].map(([key, label]) =>
+              h('input', { key, value: ref[key] ?? '', placeholder: label, 'aria-label': label, onChange: e => update('refs', index, { [key]: e.target.value }) }))))),
+          h('div', { className: 'ar-inline' },
+            h('input', { value: reference, 'aria-label': '引用路径', placeholder: '引用路径（不复制内容）', onChange: e => setReference(e.target.value) }),
+            button('+ 添加路径引用', () => add('refs', reference, setReference), { disabled: !reference.trim() || refs.length >= 50 }))),
+        h('details', { className: 'ar-excerpts', onToggle: e => setExpanded(e.currentTarget.open) }, h('summary', null, '原话摘录（' + Object.keys(pick).length + '）'), notice(history.loading && '正在读取原话…'), notice(history.error, true),
+          history.data?.turns.length === 0 ? notice('当前会话暂无原话。') : null,
+          history.data?.turns.map((turn, index) => h('section', { key: index },
+            excerptPicker(turn.turnSeq + turn.speaker, turn.text, turnLabel(turn) + ' · ' + (turn.speaker === 'human' ? '本人原话' : 'Agent 回答') +
+              (turn.hasAttachments ? ' · 有附件' : ''), '查看原文', '编辑摘录以删节私密内容',
+              { sourceTurnSeq: turn.turnSeq, speaker: turn.speaker, label: turnLabel(turn) }),
+            turn.toolResults?.length ? h('details', { className: 'ar-tools-box' },
+              h('summary', null, '工具反馈 (' + turn.toolResults.length + ')'),
+              turn.toolResults.map(tool => h('div', { key: tool.callId, className: 'ar-tool-result' },
+                excerptPicker(turn.turnSeq + ':' + tool.callId, tool.text,
+                  h(React.Fragment, null, pill(tool.toolName, 'external'), tool.isError ? pill('失败', 'corrected') : null,
+                    tool.summary ? h('span', null, tool.summary) : null), '查看输出', '编辑工具反馈以删节敏感内容',
+                  { sourceTurnSeq: turn.turnSeq, speaker: 'external', redacted: tool.truncated,
+                    label: turnLabel(turn) + ' · 工具 · ' + tool.toolName + (tool.isError ? '（失败）' : '') })))) : null))),
+        h('details', null, h('summary', null, '边界和修订（可选）' + (filled ? ' · 已填写' : '')),
+          editText('locked', '已锁定红线', '每行一条'), editText('assumptions', '待核实前提', '每行一条'),
+          editText('ruledOut', '已排除方案', '每行：方案 | 否决原因'), editText('supersedes', '修订', '每行：旧序号 | 修订内容')),
+        h('div', { className: 'ar-send' }, notice(job.error, true), notice(pending),
+          group(h('button', { className: 'ar-btn-primary', disabled, title: pending || undefined }, '预览交接'),
+            button('清空草稿', () => {
+              for (const item of attachments) services.discard(sessionId, item.stageId)
+              services.editDraft(sessionId, null)
+              setPath('')
+              setReference('')
+              back()
+            }, { className: 'ar-btn-ghost', disabled: job.busy || importer.busy }))))
     }
 
     // src/client/center.js
@@ -953,7 +1171,7 @@ window.__ModuleLoader__.load({
         h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
         notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
         notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
-        configured && view === 'pack' ? h(Pack, { services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
+        configured && view === 'pack' ? h(Pack, { key: sessionId, services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
           viewThread(id)
           services.refresh()
         } }) : null,

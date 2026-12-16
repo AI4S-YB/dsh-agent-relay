@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { mkdir, stat, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { createApp } from '../../server/dist/app.js'
@@ -220,6 +220,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
           replacesFileId: v2.node.files[0].id }] }) })
       assert.equal(note.status, 201)
       remote = true
+      assert.equal((await call('listWorkspaceDir', source)).available, false)
       const onlyNote = await call('syncToSession', { ...fullRequest, mode: 'delta' })
       assert.match(onlyNote.quoteSummary.detail, /无新增交接/)
       assert.equal(onlyNote.downloadedFiles[0].location, 'cache')
@@ -238,6 +239,57 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
       assert.equal(inline.node.seq, 1)
       assert.equal(inline.node.files.length, 0)
+
+      await t.test('local file staging enforces session, order, bounds, commit and discard cleanup', async () => {
+        remote = false
+        const exact = join(workspace, 'exact ')
+        await writeFile(exact, 'exact')
+        assert.ok((await call('listWorkspaceDir', source)).entries.some(entry => entry.path === exact))
+        assert.equal((await call('inspectTrayFiles', { ...source, paths: [exact] })).files[0].sizeBytes, 5)
+        await assert.rejects(call('listWorkspaceDir', { ...source, query: 'x'.repeat(201) }))
+        const start = sizeBytes => call('stageBrowserFileStart', { ...source, filename: '../local.bin', sizeBytes })
+        await assert.rejects(start(100 * 1024 * 1024 + 1))
+        const zero = await start(0)
+        assert.equal(zero.done, true)
+        assert.equal(zero.sha256, createHash('sha256').digest('hex'))
+        const discard = stageId => call('discardBrowserFile', { ...source, stageId })
+        await discard(zero.stageId)
+        await assert.rejects(stat(dirname(zero.path)), { code: 'ENOENT' })
+        const partial = await start(10)
+        await discard(partial.stageId)
+        await assert.rejects(stat(partial.path), { code: 'ENOENT' })
+        const binary = Buffer.alloc(downloadChunkSize + 17, 255)
+        const stage = await start(binary.length)
+        assert.equal(stage.chunkSize, downloadChunkSize)
+        assert.equal(dirname(stage.path), join(raw.filesRoot, '.browser-staged', stage.stageId))
+        assert.equal((await stat(dirname(stage.path))).mode & 0o777, 0o700)
+        assert.equal((await stat(stage.path)).mode & 0o777, 0o600)
+        const key = { ...source, stageId: stage.stageId }
+        const chunk = (offset, bytes, other = {}) => call('stageBrowserFileChunk', { ...key,
+          offset, dataBase64: bytes.toString('base64'), ...other })
+        const rejected = { code: 'browser_stage_expired' }
+        const first = binary.subarray(0, downloadChunkSize)
+        await assert.rejects(chunk(0, first, target), rejected)
+        await assert.rejects(call('discardBrowserFile', { ...key, ...target }), rejected)
+        await assert.rejects(chunk(1, first), { code: 'invalid_input' })
+        await assert.rejects(chunk(0, binary.subarray(0, downloadChunkSize + 1)))
+        const send = { kind: 'new', title: 'Local', packet, attachments: [{ path: stage.path, note: 'binary' }] }
+        await assert.rejects(call('prepareHandoff', { ...source, draft: send }), { code: 'invalid_input' })
+        assert.equal((await chunk(0, first)).done, false)
+        await assert.rejects(chunk(0, first), { code: 'invalid_input' })
+        await assert.rejects(chunk(first.length, first), { code: 'invalid_input' })
+        const final = await chunk(first.length, binary.subarray(first.length))
+        assert.equal(final.done, true)
+        assert.equal(final.sha256, createHash('sha256').update(binary).digest('hex'))
+        assert.deepEqual(await readFile(final.path), binary)
+        await assert.rejects(call('prepareHandoff', { ...target, draft: send }), rejected)
+        await assert.rejects(call('inspectTrayFiles', { ...target, paths: [stage.path] }), rejected)
+        const plan = await call('prepareHandoff', { ...source, draft: send })
+        assert.equal(plan.preview.attachments[0].sha256, final.sha256)
+        const sent = await call('commitHandoff', { ...source, confirmationCode: plan.confirmationCode })
+        assert.equal(sent.node.files[0].sha256, final.sha256)
+        await assert.rejects(stat(dirname(stage.path)), { code: 'ENOENT' })
+      })
 
       await t.test('browser downloads verify binary chunks, empty files, bounds and session ownership', async () => {
         const binary = Buffer.alloc(downloadChunkSize + 19)

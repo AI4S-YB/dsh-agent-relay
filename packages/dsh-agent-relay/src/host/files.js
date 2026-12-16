@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream, createWriteStream } from 'node:fs'
-import { access, link, lstat, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { access, link, lstat, mkdtemp, open, opendir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { atomicWrite, privateDirectory, readPrivate, serialize } from './links.js'
-import { maxAttachmentBytes, threadId as safeId } from './contracts.js'
+import { downloadChunkSize, maxAttachmentBytes, threadId as safeId } from './contracts.js'
 import { RelayError } from './api.js'
 import { safeFilename } from './protocol.js'
 
@@ -96,6 +96,163 @@ function localName(name, suffix = '') {
     prefix += char
   }
   return safeFilename((prefix || '_') + suffix + ext)
+}
+
+export async function listWorkspaceDir(cwd, { relPath = '', query = '', showHidden = false }, signal) {
+  signal.throwIfAborted()
+  const unavailable = { available: false, rootLabel: '', entries: [], truncated: false }
+  if (!cwd || !isAbsolute(cwd)) return unavailable
+  if (isAbsolute(relPath) || relPath.includes('\0') || relPath.split(/[\\/]/).includes('..')) throw new RelayError('invalid_input')
+  const rootPath = await realpath(cwd).catch(() => null)
+  if (!rootPath) return unavailable
+  const hidden = name => !showHidden && (name.startsWith('.') || name === 'node_modules')
+  let directory = rootPath
+  for (const name of relPath.split(sep).filter(Boolean)) {
+    if (hidden(name)) throw new RelayError('invalid_input')
+    directory = join(directory, name)
+    if (!(await statIfPresent(directory))?.isDirectory()) throw new RelayError('invalid_input')
+  }
+  const needle = query.trim().toLowerCase()
+  const limit = needle ? 50 : 200
+  const queue = [{ path: needle ? rootPath : directory, depth: 0 }]
+  const entries = []
+  let visited = 0
+  let truncated = false
+  for (const { path, depth } of queue) {
+    signal.throwIfAborted()
+    // Recheck queued directories before opening them in case the tree changed.
+    if (await realpath(path).catch(() => null) !== path) {
+      if (!depth) throw new RelayError('invalid_input')
+      continue
+    }
+    const dir = await opendir(path).catch(() => null)
+    if (!dir) {
+      if (!depth) return unavailable
+      continue
+    }
+    try {
+      for await (const item of dir) {
+        signal.throwIfAborted()
+        if (needle && ++visited > 2000) { truncated = true; break }
+        if (hidden(item.name) || !(item.isFile() || item.isDirectory())) continue
+        const child = join(path, item.name)
+        const relPath = relative(rootPath, child)
+        if (needle && item.isDirectory()) {
+          if (depth < 4) queue.push({ path: child, depth: depth + 1 })
+          else truncated = true
+        }
+        if (!needle || relPath.toLowerCase().includes(needle)) {
+          entries.push({ relPath, path: child, name: item.name, kind: item.isDirectory() ? 'directory' : 'file' })
+          if (needle && entries.length === limit) { truncated = true; break }
+        }
+      }
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!depth) return unavailable
+    }
+    if (needle && (visited > 2000 || entries.length === limit)) break
+  }
+  entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.relPath.localeCompare(b.relPath))
+  const selected = await Promise.all(entries.slice(0, limit).map(async entry => {
+    const info = await lstat(entry.path).catch(() => null)
+    if (info?.isDirectory()) return { ...entry, kind: 'directory', mtimeMs: info.mtimeMs }
+    if (info?.isFile()) return { ...entry, kind: 'file', sizeBytes: info.size, mtimeMs: info.mtimeMs }
+  }))
+  signal.throwIfAborted()
+  return { available: true, rootLabel: basename(rootPath) || rootPath, rootPath,
+    entries: selected.filter(Boolean), truncated: truncated || entries.length > limit }
+}
+
+export function browserStaging(root) {
+  const base = join(root, '.browser-staged')
+  const stages = new Map()
+  const lifetime = 30 * 60_000
+  function owned({ stageId, sessionId }, agent) {
+    const stage = stages.get(stageId)
+    if (!stage || stage.agent !== agent || stage.sessionId !== sessionId || stage.expires <= Date.now()) {
+      throw new RelayError('browser_stage_expired')
+    }
+    return stage
+  }
+  async function remove(stage) {
+    clearTimeout(stage.timer)
+    stages.delete(stage.stageId)
+    try { await stage.handle?.close() }
+    finally { await rm(stage.directory, { recursive: true, force: true }) }
+  }
+  async function progress(stage) {
+    const { path, filename, received: sizeBytes } = stage
+    const done = sizeBytes === stage.expected
+    if (done) {
+      await stage.handle.close()
+      stage.handle = null
+      stage.sha256 = stage.hash.digest('hex')
+    }
+    return { path, filename, sizeBytes, done, sha256: stage.sha256 }
+  }
+  async function start({ sessionId, filename, sizeBytes }, signal, agent) {
+    if (stages.size >= 20) throw new RelayError('too_many_stages')
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > maxAttachmentBytes) throw new RelayError('invalid_input')
+    const stageId = randomUUID()
+    const directory = join(base, stageId)
+    filename = localName(filename)
+    const path = join(directory, filename)
+    const stage = { stageId, agent, sessionId, directory, path, filename, received: 0, expected: sizeBytes,
+      hash: createHash('sha256'), expires: Date.now() + lifetime }
+    stages.set(stageId, stage)
+    try {
+      await privateDirectory(directory, { recursive: true })
+      stage.handle = await open(path, 'wx', 0o600)
+      signal.throwIfAborted()
+      stage.timer = setTimeout(() => {
+        void serialize(directory, () => remove(stage)).catch(() => {})
+      }, lifetime).unref()
+      return { stageId, chunkSize: downloadChunkSize, ...await progress(stage) }
+    } catch (error) {
+      stages.delete(stageId)
+      if (stage.handle) await remove(stage)
+      throw error
+    }
+  }
+  function chunk(request, signal, agent) {
+    const stage = owned(request, agent)
+    return serialize(stage.directory, async () => {
+      owned(request, agent)
+      signal.throwIfAborted()
+      const data = Buffer.from(request.dataBase64, 'base64')
+      if (!stage.handle || request.offset !== stage.received || !data.length || data.length > downloadChunkSize ||
+        stage.received + data.length > stage.expected) throw new RelayError('invalid_input')
+      try {
+        await stage.handle.writeFile(data, { signal })
+        stage.hash.update(data)
+        stage.received += data.length
+        return await progress(stage)
+      } catch (error) {
+        await remove(stage)
+        throw error
+      }
+    })
+  }
+  async function discard(request, signal, agent) {
+    const stage = owned(request, agent)
+    await serialize(stage.directory, () => remove(stage))
+    return {}
+  }
+  async function check(paths, cwd, agent) {
+    for (const input of paths) {
+      const path = expandPath(input, cwd)
+      const actual = await realpath(path).catch(() => path)
+      if (!actual.startsWith(base + sep)) continue
+      const stage = owned({ stageId: basename(dirname(actual)), sessionId: agent.session.id }, agent)
+      if (!stage.sha256 || stage.path !== path || path !== actual) throw new RelayError('invalid_input')
+    }
+  }
+  async function committed(attachments, agent) {
+    for (const stage of stages.values()) {
+      if (stage.agent === agent && attachments.some(file => file.path === stage.path)) await remove(stage)
+    }
+  }
+  return { start, chunk, discard, check, committed }
 }
 
 const indexSchema = z.record(z.string(), z.strictObject({

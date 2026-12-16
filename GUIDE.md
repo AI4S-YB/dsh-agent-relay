@@ -1,6 +1,6 @@
-# Agent Relay v0.3.1 使用指引
+# Agent Relay v0.3.2 使用指引
 
-用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.3.1`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
+用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.3.2`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
 
 ## 一、核心概念（30 秒看懂）
 
@@ -16,7 +16,7 @@
 2. **安装或升级插件。** 已拿到 `.tgz` 的同事直接运行下面的命令，把示例路径换成安装包的实际绝对路径。维护者可按后面的命令从仓库打包。完成安装或升级后，**重启 DSH Web 并刷新浏览器**。
 
    ```sh
-   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.1.tgz --ignore-scripts
+   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.2.tgz --ignore-scripts
    ```
 
    维护者在仓库根目录用 pnpm `12.4.2` 安装依赖、构建和打包。
@@ -31,7 +31,7 @@
    在仓库根目录运行下面的命令，即可试用源码打出的包。
 
    ```sh
-   dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.1.tgz" --ignore-scripts
+   dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.2.tgz" --ignore-scripts
    ```
 
 3. **配置地址并绑定令牌。** 在 DSH 的 Relay 插件配置中填写「服务地址」和「主机文件目录」（`filesRoot`，默认 `~/agent-relay-files`，须在工作区外）。先点「测试连接」确认服务可达，再点「保存配置」。将个人令牌粘贴到 `AGENT_RELAY_TOKEN`，点「验证并绑定令牌」。测试未保存的新地址时只检查 `/healthz`，绑定成功后可确认连接账号。令牌由 DSH 凭据库保存。
@@ -62,7 +62,7 @@
 
 ### 1. A 在右栏发起或续版
 
-1. 在 DSH 的 Files 右键文件，选「加入消息中心待发附件」。右键目录，选「作为路径引用加入消息中心」。遇到 `.h5ad` 等没有预览器的文件，在右栏「消息中心」切到「打包发出」，填「本机文件路径」并点「按路径添加」。可填工作区相对路径或绝对路径。
+1. 在右栏「消息中心」打开「打包发出」。展开「工作区文件」搜索并勾选文件，目录点「+ 引用」只发路径。也可在 DSH 的 Files 右键加入文件或引用目录。电脑上的文件可点「选择电脑文件」多选，或直接拖入待发区。选取后文件会暂存到 DSH 主机，发送成功、移除、清空草稿或暂存满 30 分钟后清理。
 2. 选择「新建议题」并邀请同事，或选择「追加到议题」。在「待发附件」核对大小，插件单次打包总量上限为 **100 MiB**。选「新文件」或「替换 文件名 vN」，填「改动说明」。
 3. 写清结论和要同事处理的事项。按需展开「原话摘录」挑选原话，或在「工具反馈」挑选输出。发送前可删节敏感内容。在「边界和修订（可选）」补充红线、已排除方案及原因，或注明修订了哪条旧结论。
 4. 点「预览交接」，核对收件人、附件版本、摘录和引用，再点「确认发送」。
@@ -122,7 +122,7 @@
 | 用途 | 命令 |
 | --- | --- |
 | 构建、检查、打包 | `pnpm --filter @local/dsh-agent-relay build`、`pnpm --filter @local/dsh-agent-relay pack:check`、`npm pack --ignore-scripts ./packages/dsh-agent-relay` |
-| 安装或升级 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.1.tgz --ignore-scripts` |
+| 安装或升级 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.2.tgz --ignore-scripts` |
 | 查看 DSH 和插件版本 | `dsh --version`、`dsh plugin --profile web list @local/dsh-agent-relay` |
 | 检查服务 | `curl -f 'http://<relay-host>:8090/healthz'` |
 | 本地研发 | `pnpm typecheck`、`pnpm build`、`pnpm test`。构建后可运行 `pnpm --filter @local/dsh-agent-relay smoke:dsh`。 |
@@ -134,8 +134,8 @@
 | `<工作区>/relay-files/<议题>-<短ID>/` | 可直接编辑的附件。`relay-files/` 下自动生成内容为 `*` 的 `.gitignore`（已有文件保留）。 |
 | `~/agent-relay-files/`（默认 `filesRoot`） | `cache/` 存经校验的文件版本。`sessions/` 按会话和议题保存 `HANDOFF.md`、`envelope.json`。`links/` 存会话关联和同步位置，`index/` 存本地路径与版本的对应记录。 |
 
-1. **升级后界面仍是旧版。** 用速查表的插件版本命令确认 `web` profile 已安装 `0.3.1`，再重启 DSH Web 并刷新浏览器。
-2. **文件没有预览器，找不到右键菜单。** 在「打包发出」填「本机文件路径」并点「按路径添加」。路径以 DSH 主机为准。
+1. **升级后界面仍是旧版。** 用速查表的插件版本命令确认 `web` profile 已安装 `0.3.2`，再重启 DSH Web 并刷新浏览器。
+2. **文件没有预览器，找不到右键菜单。** 在「工作区文件」直接搜索 `.h5ad` 等文件并勾选。没有本地工作区时，可选择电脑文件，或展开「手动输入主机路径」，填写 DSH 主机的绝对路径。
 3. **附件能打开，但 Agent 看不到。** 检查版本是否标着「仅人看」。轻回复附件可手动下载或保存。要让 Agent 同步，请把相应文件通过交接节点发布，再带入会话。若有较早的可交接版本，同步会使用该版本。
 4. **macOS 上的 Chrome 打开内网消息中心报 `ERR_ADDRESS_UNREACHABLE`。** 若服务在其他浏览器或机器上可达，检查 macOS「系统设置」中的「隐私与安全性」，在「本地网络」里允许 Chrome 访问。重新打开 Chrome 再试。
 5. **`private_root_in_workspace`。** 私有文件目录位于当前工作区内。把「主机文件目录」设到工作区外，保存配置后重试同步。如果当前工作区就是主目录，请另选外部目录或换到项目子目录工作区。

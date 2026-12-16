@@ -4,8 +4,8 @@ import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promis
 import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { withScratch } from '../scripts/check.mjs'
-import { inspectTrayFiles, saveFiles } from '../src/host/files.js'
-import { createLinks, sessionKey } from '../src/host/links.js'
+import { browserStaging, inspectTrayFiles, listWorkspaceDir, saveFiles } from '../src/host/files.js'
+import { createLinks, serialize, sessionKey } from '../src/host/links.js'
 
 const signal = AbortSignal.timeout(30000)
 const thread = { id: 'abcdef1234', title: '../Thread' }
@@ -83,6 +83,60 @@ test('unsafe workspaces fall back to verified private cache, with no symlink tra
     await assert.rejects(save(null), { code: 'attachment_checksum_mismatch' })
     assert.equal(await readFile(cache, 'utf8'), 'corrupt')
     await assert.rejects(saveFiles(root, api, thread, [{ ...revision(1), fileId: '../escape' }], null, signal))
+  }))
+
+test('workspace listing filters noise, confines paths and bounds recursive search', () =>
+  withScratch('browser-tree-', async dir => {
+    const root = join(dir, 'workspace')
+    await mkdir(root)
+    for (const name of ['relay-files', 'dist', 'node_modules', '.git']) await mkdir(join(root, name))
+    for (const name of ['b.txt', 'a.h5ad', '.DS_Store', 'dist/QC.tsv', 'node_modules/qc.tsv']) await writeFile(join(root, name), 'abc')
+    await symlink(dir, join(root, 'escape'))
+    await symlink(join(root, 'b.txt'), join(root, 'link'))
+    const list = options => listWorkspaceDir(root, options, signal)
+    const names = result => result.entries.map(row => row.name)
+    const result = await list({})
+    assert.deepEqual(names(result), ['dist', 'relay-files', 'a.h5ad', 'b.txt'])
+    assert.equal(result.rootLabel, 'workspace')
+    assert.equal(result.rootPath, root)
+    assert.equal(result.entries[0].kind, 'directory')
+    assert.equal(result.entries[2].sizeBytes, 3)
+    assert.equal(result.entries[2].path, join(root, 'a.h5ad'))
+    assert.deepEqual(names(await list({ relPath: 'dist' })), ['QC.tsv'])
+    assert.deepEqual(names(await list({ showHidden: true })).sort(), ['.DS_Store', '.git', 'a.h5ad', 'b.txt', 'dist', 'node_modules', 'relay-files'])
+    assert.deepEqual(names(await list({ query: ' qC.tsV ' })), ['QC.tsv'])
+    assert.equal((await list({ showHidden: true, query: 'QC' })).entries.length, 2)
+    assert.equal((await list({ query: 'dist/q' })).entries[0].relPath, 'dist/QC.tsv')
+    for (const relPath of ['..', 'dist/../../', 'escape', 'escape/workspace', '/absolute', '\0']) {
+      await assert.rejects(list({ relPath }), { code: 'invalid_input' })
+    }
+    for (const path of [null, 'ssh://example', join(root, 'absent'), join(root, 'b.txt')]) {
+      assert.equal((await listWorkspaceDir(path, {}, signal)).available, false)
+    }
+    await assert.rejects(listWorkspaceDir(root, { query: 'abc' }, AbortSignal.abort()), { name: 'AbortError' })
+    await Promise.all(Array.from({ length: 201 }, (_, i) => writeFile(join(root, 'dist', i + '.log'), '')))
+    for (const [options, limit] of [[{ relPath: 'dist' }, 200], [{ query: '.log' }, 50]]) {
+      const page = await list(options)
+      assert.equal(page.entries.length, limit)
+      assert.equal(page.truncated, true)
+    }
+  }))
+
+test('staging reserves 20 slots atomically and expires incomplete and finished files', t =>
+  withScratch('stage-ttl-', async root => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const staging = browserStaging(root)
+    const agent = { session: { id: 'test' } }
+    const start = sizeBytes => staging.start({ sessionId: 'test', filename: 'item', sizeBytes }, signal, agent)
+    const stages = await Promise.all(Array.from({ length: 20 }, (_, index) => start(index)))
+    await assert.rejects(start(1), { code: 'too_many_stages' })
+    t.mock.timers.tick(30 * 60_000)
+    await Promise.all(stages.map(async stage => {
+      const directory = dirname(stage.path)
+      await serialize(directory, () => assert.rejects(stat(directory), { code: 'ENOENT' }))
+    }))
+    const { stageId } = await start(1)
+    await staging.discard({ sessionId: 'test', stageId }, signal, agent)
   }))
 
 test('legacy session links migrate separately, retaining each monotone cursor', () =>

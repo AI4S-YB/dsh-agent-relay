@@ -4,7 +4,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 
 ## 文档
 
-- 安装与使用指引（v0.3.1）：[GUIDE.md](./GUIDE.md)
+- 安装与使用指引（v0.3.2）：[GUIDE.md](./GUIDE.md)
 - 设计文档（v0.3）：[DESIGN.md](./DESIGN.md)
 
 ## 本地运行
@@ -39,12 +39,12 @@ pnpm start:server
 pnpm --filter @local/dsh-agent-relay build
 pnpm --filter @local/dsh-agent-relay pack:check
 npm pack --ignore-scripts ./packages/dsh-agent-relay
-dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.1.tgz" --ignore-scripts
+dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.2.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
 
-在 Files 右键加入文件或引用目录，也可在「打包发出」按路径添加文件。选择议题，核对收件人、版本、改动说明和引用后预览发送。将附件保存到本地不会把内容带入 Agent 会话。同步仅下载最新可交接版本，保留本地修改并另存冲突文件。
+在「打包发出」的工作区文件树中搜索并勾选文件，或引用目录。也可点「选择电脑文件」或拖入本地文件。Files 右键和手动输入主机路径仍可用。选择议题，核对收件人、版本、改动说明和引用后预览发送。将附件保存到本地不会把内容带入 Agent 会话。同步仅下载最新可交接版本，保留本地修改并另存冲突文件。
 
 请将 `filesRoot` 配置在工作区外。默认根目录为 `~/agent-relay-files`，其中 `cache/` 保存校验后的版本，`sessions/` 隔离各会话交接，`links/` 和 `index/` 保存关联与版本记录。工作区可写时，文件另存到 `relay-files/<议题名>-<短ID>/`，可在 Files 中定位。工作区不可用时请复制缓存路径。
 

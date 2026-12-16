@@ -14,6 +14,8 @@ export function originOf(value) {
 
 const origin = z.string().trim().max(2048).refine(value => originOf(value) !== undefined)
 const filename = z.string().trim().min(1).max(4096).refine(value => !value.includes('\0'))
+// FileTree paths are exact. Trimming can select a different file with the same stem.
+const attachmentPath = z.string().max(4096).refine(value => !!value.trim() && !value.includes('\0'))
 const config = {
   serverUrl: origin.default('http://127.0.0.1:8090'),
   filesRoot: filename.default('~/agent-relay-files'),
@@ -33,12 +35,14 @@ const fingerprint = z.string().regex(/^[a-f0-9]{64}$/)
 const session = z.strictObject({ sessionId: id })
 const thread = session.extend({ threadId })
 const download = session.extend({ downloadId: key })
+const stage = session.extend({ stageId: key })
+const chunkData = z.string().min(1).max(4 * Math.ceil(downloadChunkSize / 3)).base64()
 const mode = z.enum(['full', 'delta'])
 const deliver = z.enum(['draft', 'prompt'])
 export const limit = z.number().int().min(1).max(40).optional()
 const draftFields = {
-  packet: handoffPacketV1Schema, attachmentPaths: z.array(filename).max(10).optional(),
-  attachments: z.array(z.strictObject({ path: filename, replacesFileId: threadId.optional(),
+  packet: handoffPacketV1Schema, attachmentPaths: z.array(attachmentPath).max(10).optional(),
+  attachments: z.array(z.strictObject({ path: attachmentPath, replacesFileId: threadId.optional(),
     note: z.string().trim().min(1).optional() })).max(10).optional(),
   expectedMemberIds: z.array(id).max(101).optional(),
 }
@@ -85,10 +89,24 @@ export const rpc = {
   getThreadFiles: contract(thread.extend({ view: z.enum(['latest', 'all']).optional(), artifactId: threadId.optional(),
     snapshotSeq: cursor.optional(), limit: seq.max(200).optional(), cursor: z.string().min(1).max(4096).optional() }),
     threadFilesResponseSchema.shape),
-  inspectTrayFiles: contract(session.extend({ paths: z.array(filename).max(10), threadId: threadId.optional() }), {
+  listWorkspaceDir: contract(session.extend({ relPath: z.string().max(4096).default(''),
+    query: z.string().max(200).optional(), showHidden: z.boolean().default(false) }), {
+    available: z.boolean(), rootLabel: z.string(), rootPath: z.string().optional(), truncated: z.boolean(),
+    entries: z.array(z.strictObject({ relPath: z.string(), path: z.string(), name: z.string(),
+      kind: z.enum(['file', 'directory']), sizeBytes: cursor.optional(), mtimeMs: z.number().optional() })).max(200),
+  }),
+  stageBrowserFileStart: contract(session.extend({ filename, sizeBytes: cursor.max(maxAttachmentBytes) }), {
+    stageId: key, filename, path: filename, chunkSize: z.literal(downloadChunkSize), done: z.boolean(),
+    sizeBytes: cursor, sha256: fingerprint.optional(),
+  }),
+  stageBrowserFileChunk: contract(stage.extend({ offset: range.offset, dataBase64: chunkData }), {
+    done: z.boolean(), path: filename, filename, sizeBytes: cursor, sha256: fingerprint.optional(),
+  }),
+  discardBrowserFile: contract(stage, {}),
+  inspectTrayFiles: contract(session.extend({ paths: z.array(attachmentPath).max(10), threadId: threadId.optional() }), {
     files: z.array(z.discriminatedUnion('readable', [
-      fileInfo.extend({ path: filename, readable: z.literal(true), suggestedReplace: replacement.optional() }),
-      z.strictObject({ path: filename, filename, readable: z.literal(false), errorCode: id }),
+      fileInfo.extend({ path: attachmentPath, readable: z.literal(true), suggestedReplace: replacement.optional() }),
+      z.strictObject({ path: attachmentPath, filename, readable: z.literal(false), errorCode: id }),
     ])),
   }),
   prepareFileDownload: contract(thread.extend({ fileId: threadId }), {
@@ -97,7 +115,7 @@ export const rpc = {
   }),
   readFileDownloadChunk: contract(download.extend(range), {
     offset: range.offset, byteLength: range.length, done: z.boolean(),
-    dataBase64: z.string().max(4 * Math.ceil(downloadChunkSize / 3)).base64(),
+    dataBase64: chunkData,
   }),
   cancelFileDownload: contract(download, {}),
   saveThreadFiles: contract(thread.extend({ fileIds: z.array(threadId).min(1).max(10), workspace: z.boolean().optional() }),

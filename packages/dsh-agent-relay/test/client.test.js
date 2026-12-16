@@ -118,3 +118,73 @@ test('current files, history and node cards download exact bytes through the hos
   assert.equal(calls.at(-1)[0], 'agentRelay/cancelFileDownload')
   assert.equal(clicks.length, 3)
 })
+
+test('Pack toggles files, refs, local chunks and colleagues without loading collapsed history', async () => {
+  const source = await Promise.all(['shared', 'pack'].map(name =>
+    readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const nodes = []
+  function h(type, props, ...children) {
+    if (typeof type === 'function') return type(props)
+    const text = children.flat(Infinity).join(' ')
+    nodes.push({ ...props, type, text })
+    return text
+  }
+  const React = { useState: value => [value, () => {}], useEffect() {}, useRef: current => ({ current }),
+    useSyncExternalStore: (_, read) => read() }
+  const { Pack, createClientServices } = runInNewContext(source.join('\n') + `
+    useRequest = (_, key) => key?.startsWith('["session",') ? { data: {
+      available: true, rootLabel: 'workspace', entries: [
+        { path: '/work/qc', relPath: 'qc', name: 'qc', kind: 'directory' },
+        { path: '/work/data.h5ad', relPath: 'data.h5ad', name: 'data.h5ad', kind: 'file', sizeBytes: 23 }
+      ]
+    } } : {}
+    ;({ Pack, createClientServices })`, { React, h, AbortController, AbortSignal, btoa })
+  const calls = []
+  const services = createClientServices({ sidebarRight: { mounted: {} }, sessions: {}, effect() {}, on() {},
+    connection: { rpc: { call: async (_, method, { args: { request } }) => {
+      calls.push({ method, request })
+      const result = method.endsWith('Start') ? { stageId: 'local', path: '/.browser-staged/local/sample.bin', chunkSize: 3 } :
+        { done: request.offset === 3 }
+      return { ok: true, value: { outcome: 'ok', ...result } }
+    } } } })
+  const draft = () => services.draftFor('session')
+  function render() {
+    nodes.length = 0
+    return Pack({ services, sessionId: 'session', data: { threads: [], users: [{ id: 'u', displayName: '小林', username: 'lin' }] } })
+  }
+  const find = label => nodes.find(node => node['aria-label'] === label)
+  assert.match(render(), /工作区：workspace.*data.h5ad/)
+  assert.equal(nodes.filter(node => node.type === 'details' && !node.open).length, 5)
+  find('data.h5ad').onChange()
+  assert.equal(draft().attachments[0].path, '/work/data.h5ad')
+  render()
+  assert.equal(find('data.h5ad').checked, true)
+  find('data.h5ad').onChange()
+  assert.equal(draft().attachments.length, 0)
+  render()
+  nodes.find(node => node.text === '+ 引用').onClick()
+  assert.equal(draft().refs[0].path, '/work/qc')
+  render()
+  assert.equal(nodes.find(node => node.className === 'ar-refs').open, true)
+  nodes.find(node => node.title === '@lin').onClick()
+  assert.equal(draft().members[0], 'u')
+  render()
+  assert.equal(nodes.find(node => node.title === '@lin')['aria-pressed'], true)
+  nodes.find(node => node.title === '@lin').onClick()
+  assert.equal(draft().members.length, 0)
+  const bytes = Buffer.from([0, 255, 8, 7, 6])
+  nodes.find(node => node.type === 'input' && node.multiple).onChange({ target: { files: [new File([bytes], 'sample.bin')] } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls.map(call => call.method), ['agentRelay/stageBrowserFileStart', 'agentRelay/stageBrowserFileChunk',
+    'agentRelay/stageBrowserFileChunk'])
+  assert.deepEqual(calls.slice(1).map(call => call.request.offset), [0, 3])
+  assert.deepEqual(Buffer.concat(calls.slice(1).map(call => Buffer.from(call.request.dataBase64, 'base64'))), bytes)
+  assert.equal(draft().attachments[0].source, 'browser')
+  assert.equal(draft().attachments[0].stageId, 'local')
+  const text = render()
+  assert.match(text, /本地选取/)
+  assert.doesNotMatch(text, /browser-staged/)
+  find('移除附件 sample.bin').onClick()
+  assert.equal(calls.at(-1).method, 'agentRelay/discardBrowserFile')
+  assert.equal(draft().attachments.length, 0)
+})

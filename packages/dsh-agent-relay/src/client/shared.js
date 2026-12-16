@@ -9,6 +9,8 @@ const errors = {
   server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
   configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
   attachment_too_large: '附件总量超过 100 MiB。', attachment_changed: '附件已变化。请重新预览。',
+  browser_stage_expired: '本地选取的附件已过期，请移除后重新选择。', too_many_stages: '暂存文件已满，请先清理草稿。',
+  too_many_attachments: '每次最多发送 10 个附件。',
   too_many_downloads: '下载任务过多，请稍后重试。', download_expired: '下载已过期，请重新下载。',
   attachment_checksum_mismatch: '附件校验失败。', invalid_input: '请检查输入。',
   composer_busy: '输入框暂时无法插入内容。', invalid_recipient: '请检查收件人是否都属于议题。',
@@ -134,6 +136,55 @@ const styles = h('style', null, `
   .ar-section h4{margin:0;font:inherit;font-weight:600;color:var(--ar-muted)}
   .ar-section ul,.ar-redline ul{margin-block:2px 0}
   .ar-node blockquote{margin:3px 0 8px;padding-inline-start:8px;border-inline-start:2px solid var(--ar-border)}
+  /* Keep the destination, picker and file metadata usable in a narrow sidebar. */
+  .ar-pack{--ar-accent:light-dark(#17573e,#a0e5c4);--ar-selected:light-dark(#e4f3ea,#193d30);
+    --ar-muted:light-dark(#535e66,#b8c2c9);padding-bottom:1px}
+  .ar-pack :is(input,textarea)::placeholder{color:var(--ar-muted);opacity:1}
+  .ar-pack .ar-segments{margin-bottom:5px}
+  .ar-pack .ar-segments button{flex:1}
+  .ar-pack .ar-attachments{margin:10px 0 8px;padding:8px;border:1px solid var(--ar-border);border-radius:8px}
+  .ar-pack .ar-attachments.ar-dragging{outline:2px solid var(--ar-accent);background:var(--ar-selected)}
+  .ar-pack .ar-drop,.ar-tree-tools,.ar-inline,.ar-tree-row,.ar-file-head,.ar-pack button.ar-folder{
+    display:flex;align-items:center;gap:6px;min-width:0}
+  .ar-pack .ar-drop{margin-block:7px;flex-wrap:wrap;padding:5px;border:1px dashed var(--ar-border);border-radius:6px}
+  .ar-drop button{flex:auto}
+  .ar-drop .ar-meta{margin-inline:auto}
+  .ar-pack .ar-drop input[hidden]{display:none}
+  .ar-pack button[aria-expanded=true]:not(.ar-folder),.ar-panel .ar-pack button.ar-chip[aria-pressed=true]{
+    color:var(--ar-accent);background:var(--ar-selected);border-color:color-mix(in srgb,var(--ar-accent) 40%,transparent)}
+  .ar-workspace{padding:6px;background:var(--ar-fill);border:1px solid var(--ar-border);border-radius:6px}
+  .ar-workspace > strong{display:block;font-size:12px;margin:0 3px 4px}
+  .ar-tree-tools{font-size:12px;gap:3px}
+  .ar-tree-tools label,.ar-tree-row .ar-meta,.ar-inline button,.ar-file-head :is(.ar-meta,.ar-pill),.ar-workspace button:not(.ar-folder){flex:none;white-space:nowrap}
+  .ar-tree-tools label{display:flex;align-items:center;gap:3px;cursor:pointer}
+  .ar-tree{max-height:220px;overflow:auto;margin-top:4px;overscroll-behavior:contain}
+  .ar-tree-row{cursor:pointer;min-height:29px;padding-inline-end:4px;border-radius:4px;font-size:12.5px}
+  .ar-tree-row:hover{background:var(--ar-hover)}
+  .ar-tree-row:has(:checked){color:var(--ar-accent);background:var(--ar-selected)}
+  .ar-workspace input[type=checkbox]{width:14px;height:14px;flex:none;margin:0;accent-color:#1f5c43}
+  .ar-pack .ar-workspace button,.ar-pack .ar-file-head button{font-size:12px;min-height:28px;padding:3px 5px}
+  .ar-pack .ar-workspace .ar-folder{flex:1;text-align:start;padding-inline:0}
+  .ar-folder > span:first-child{font-size:10px;width:14px;text-align:center}
+  .ar-filename{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .ar-pack .ar-queued{margin-block:6px;padding:4px 6px 6px;border-radius:6px;border:1px solid var(--ar-border)}
+  .ar-pack .ar-file-head button{font-size:17px;line-height:1;min-width:28px}
+  .ar-version{display:grid;grid-template-columns:minmax(0,54fr) minmax(0,46fr);gap:6px;margin-top:2px}
+  .ar-pack .ar-queued :is(select,input),.ar-pack .ar-workspace input[type=search]{padding:4px 6px;font-size:12px}
+  .ar-pack .ar-inline{margin-block:5px}
+  .ar-pack .ar-field > span{font-weight:600}
+  .ar-pack .ar-people{margin-block:8px}
+  .ar-pack button.ar-chip{border-radius:6px;padding:3px 9px}
+  .ar-chip[aria-pressed=true]::before{content:'✓ '}
+  .ar-pack > details > summary{padding-block:7px}
+  .ar-pack [role=alert]{color:light-dark(#93334a,#ffc1cd)}
+  /* Keep feedback visible with the actions, even when excerpts are open. */
+  .ar-pack .ar-send{position:sticky;bottom:0;background:var(--dsw-alias-bg-base,Canvas);border-top:1px solid var(--ar-border);padding-block:8px}
+  .ar-pack .ar-send .ar-btn-primary{flex:1;font-weight:600}
+  .ar-panel:has(.ar-pack){padding-bottom:0;scroll-padding-bottom:64px}
+  @media(pointer:coarse){
+    .ar-pack .ar-workspace button,.ar-pack .ar-file-head button,.ar-tree-row,.ar-tree-tools label{min-height:44px}
+    .ar-pack .ar-file-head button{min-width:44px}
+  }
   .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
   @media (pointer:coarse){
     .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
@@ -230,16 +281,49 @@ function createClientServices(ctx) {
     else drafts.set(id, { ...draftFor(id), ...changes })
     for (const listener of draftListeners) listener()
   }
-  function enqueue(id, key, path) {
+  function enqueue(id, key, path, metadata) {
     if (!id || !path) return
     const draft = draftFor(id)
     if (draft[key].some(item => item.path === path)) return
     if (draft[key].length >= (key === 'attachments' ? 10 : 50)) throw new Error('invalid_input')
-    const item = { path }
+    const item = { path, ...metadata }
     if (key === 'attachments' && draft.nextReplacement) item.replacesFileId = draft.nextReplacement.fileId
     editDraft(id, { [key]: [...draft[key], item], ...(key === 'attachments' ? { nextReplacement: undefined } : {}) })
   }
+  function discard(sessionId, stageId) {
+    if (stageId) void call('discardBrowserFile', { sessionId, stageId }, AbortSignal.timeout(5000)).catch(noop)
+  }
+  async function importFiles(sessionId, files, signal) {
+    if (files.length + draftFor(sessionId).attachments.length > 10) throw new Error('too_many_attachments')
+    for (const file of files) {
+      if (file.size > 104857600) throw new Error('attachment_too_large')
+      const { stageId, path, chunkSize } = await call('stageBrowserFileStart', {
+        sessionId, filename: file.name, sizeBytes: file.size,
+      }, signal)
+      try {
+        if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 524288) throw new Error('invalid_input')
+        for (let offset = 0; offset < file.size; offset += chunkSize) {
+          const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer())
+          let dataBase64
+          if (bytes.toBase64) dataBase64 = bytes.toBase64()
+          else {
+            let binary = ''
+            for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+            dataBase64 = btoa(binary)
+          }
+          const chunk = await call('stageBrowserFileChunk', { sessionId, stageId, offset, dataBase64 }, signal)
+          if (chunk.done !== (offset + bytes.length === file.size)) throw new Error('attachment_checksum_mismatch')
+        }
+        signal.throwIfAborted()
+        enqueue(sessionId, 'attachments', path, { stageId, source: 'browser' })
+      } catch (error) {
+        discard(sessionId, stageId)
+        throw error
+      }
+    }
+  }
   function clearDrafts() {
+    for (const [id, draft] of drafts) for (const file of draft.attachments) discard(id, file.stageId)
     drafts.clear()
     saved.clear()
     for (const listener of draftListeners) listener()
@@ -407,7 +491,7 @@ function createClientServices(ctx) {
       clearDrafts()
     }
   })
-  return { call, files, downloadFile, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+  return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
     showSaved(id, files) { saved.set(id, files) },
     reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
     refresh, useActive, useSessions, usePoll, useVersion, navigation,
