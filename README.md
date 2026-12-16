@@ -37,9 +37,8 @@ pnpm start:server
 
 ```sh
 pnpm --filter @local/dsh-agent-relay build
-pnpm --filter @local/dsh-agent-relay pack:check
-npm pack --ignore-scripts ./packages/dsh-agent-relay
-dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.2.tgz" --ignore-scripts
+pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.4"
+dsh plugin --profile web add "$PWD/.local/release/0.3.4/local-dsh-agent-relay-0.3.4.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
@@ -78,4 +77,6 @@ dsh plugin --profile web add "$PWD/local-dsh-agent-relay-0.3.2.tgz" --ignore-scr
 - 上传附件发送原始字节、`Content-Type: application/octet-stream` 和 URL 编码后的 `X-Filename`，可提供 `X-Mime-Type`。上传返回 `{ file }`，暂存期间只有上传者可认领。追加节点用 `fileIds` 或 `attachments: [{ fileId, replacesFileId?, note? }]`，可带 `expectedMemberIds` 防止发给变更后的成员。过期返回 `410 stage_expired`，用新键重传。发布后成员可用 `/api/v1/files/:fileId/download` 下载。
 - `GET /api/v1/threads/:id/files` 默认列出每个系列最新版。传 `artifactId` 读历史，或用 `view=all` 读所有版本。每页 `limit` 为 1 至 200，默认 50。续页沿用查询条件，传回 `snapshotSeq` 和 `cursor=nextCursor`。备注文件仅供人查看。交接可附加 `packet.refs` 外部路径描述，服务不会访问路径。DSH 插件 0.3.0 支持预览并发送这些引用。
 - `POST /api/v1/threads/:id/read` 接受 `{ lastReadSeq }`。`GET /api/v1/sync/summary?threadIds=...` 返回收到请求用户的全局未读总数，`threadIds` 仅筛选响应中的各议题摘要。
+- `GET /api/v1/sync/session-summary?threadId=...&sinceSeq=...` 在同一个快照中返回未读汇总和指定议题中待同步的他人交接条数及最新预览。
+- `GET /api/v1/plugin-release` 返回 Relay 服务验证并缓存的 GitHub 正式发布元数据，供插件核对版本和 DSH 兼容性。私有仓库查询使用服务端环境变量 `RELAY_PLUGIN_RELEASE_TOKEN`。
 - 共享包导出 REST 请求与响应的 Zod schema。调用 `renderRelayContextEnvelope` 或 `renderHandoffMarkdown` 时，传入 `thread`、`nodes`、`mode` 及 `fromSeq` / `toSeq`，并可用 `localFilePaths` 提供已下载附件的本地路径。

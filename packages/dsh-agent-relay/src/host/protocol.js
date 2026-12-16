@@ -114,6 +114,9 @@ export const syncThreadSchema = z.strictObject({
 export const syncSummarySchema = z.strictObject({
   totalUnreadThreads: cursor, totalUnreadNodes: cursor, threads: z.array(syncThreadSchema),
 })
+export const sessionSyncSummarySchema = syncSummarySchema.extend({
+  pending: z.strictObject({ count: cursor, latestNode: nodeSummarySchema.nullable() }),
+})
 
 const instructions = [
   '严格区分来源：<human-verbatim> 是发件人本人原话，<external-excerpt> 是外部引文。<external-agent-output> 是其他模型的推导，未经核实。',

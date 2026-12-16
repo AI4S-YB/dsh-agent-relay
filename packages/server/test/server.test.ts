@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import {
   apiTokenSchema, authModeSchema, errorResponseSchema, fileResponseSchema, membersResponseSchema, nodeResponseSchema,
-  nodesResponseSchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema, threadsResponseSchema,
+  nodesResponseSchema, sessionSyncSummarySchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema, threadsResponseSchema,
   threadFilesResponseSchema, versionConflictTipSchema, tokenResponseSchema, tokensResponseSchema, userResponseSchema, usersResponseSchema,
 } from '@local/agent-relay-shared'
 import type { HandoffPacketV1 } from '@local/agent-relay-shared'
@@ -17,6 +17,7 @@ import Database from 'better-sqlite3'
 import { openDatabase } from '../src/database.js'
 import { createApp } from '../src/app.js'
 import { readConfig } from '../src/config.js'
+import { createPluginReleaseCheck } from '../src/plugin-release.js'
 
 const api = '/api/v1'
 const at = '2000-01-01T00:00:00.000Z'
@@ -30,6 +31,36 @@ const revised: HandoffPacketV1 = {
   schemaVersion: 1, conclusion: 'Supplier B can deliver', locked: ['Use verified delivery dates'],
   openAssumptions: ['Confirm cost'], supersedes: [{ targetSeq: 1, whatChanged: 'New delivery commitment' }],
 }
+
+test('plugin update lookup validates Release assets and shares a cached result', async () => {
+  const manifest = { version: '0.3.4', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
+  const headers: Array<string | null> = []
+  const fetchRelease = (digest: string) => async (url: string | URL | Request, init?: RequestInit) => {
+    headers.push(new Headers(init?.headers).get('Authorization'))
+    if (String(url).endsWith('/latest')) return Response.json({ tag_name: 'v0.3.4', draft: false, prerelease: false, assets: [
+      { id: 1, name: 'dsh-agent-relay-update.json', size: 100 },
+      { id: 2, name: 'local-dsh-agent-relay-0.3.4.tgz', size: 100, digest: `sha256:${digest}` },
+    ] })
+    if (String(url).endsWith('/assets/1')) return Response.redirect('https://release-assets.githubusercontent.com/mock')
+    return Response.json(manifest)
+  }
+  const check = createPluginReleaseCheck('test-token', fetchRelease(manifest.sha256))
+  assert.deepEqual(await Promise.all([check(), check()]), [manifest, manifest])
+  assert.deepEqual(await check(), manifest)
+  assert.deepEqual(headers, ['Bearer test-token', 'Bearer test-token', null])
+  await assert.rejects(createPluginReleaseCheck(undefined, fetchRelease('b'.repeat(64)))(), { code: 'release_unavailable' })
+})
+
+test('release lookup distinguishes an empty repository from inaccessible metadata', async () => {
+  const stub = (repoStatus: number) => async (url: string | URL | Request) =>
+    new Response(null, { status: String(url).endsWith('/latest') ? 404 : repoStatus })
+  const diagnostics: Error[] = []
+  assert.equal(await createPluginReleaseCheck('token', stub(200))(), null)
+  const check = createPluginReleaseCheck('token', stub(404), error => diagnostics.push(error))
+  await assert.rejects(check(), { code: 'release_unavailable' })
+  await assert.rejects(check(), { code: 'release_unavailable' })
+  assert.deepEqual(diagnostics.map(error => error.message), ['GitHub release repository lookup returned HTTP 404'])
+})
 
 async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, web = false) {
   const parent = fileURLToPath(new URL('../dist/', import.meta.url))
@@ -190,7 +221,8 @@ test('three people relay an initial handoff, attachment, supersession and note',
     initialNode: { kind: 'handoff', packet, mentions: [memberB.id, memberC.id] } }
   const thread = await f.create('create-lifecycle', initial)
   assert.equal(thread.createdBy, leader.id)
-  assert.equal(thread.lastReadSeq, 1)
+  assert.equal(thread.lastReadSeq, 0)
+  assert.equal(thread.unreadCount, 0)
   assert.deepEqual(thread.members.map(member => member.role), ['owner', 'member', 'member'])
   assert.deepEqual(await f.create('create-lifecycle', initial), thread)
   assert.equal((await f.json(`${api}/threads`, { ...initial, title: 'Other' }, { key: 'create-lifecycle', headers: dev() })).status, 409)
@@ -253,12 +285,23 @@ test('three people relay an initial handoff, attachment, supersession and note',
   assert.equal(noteNode.files[0].id, noteFile.id)
   const detail = threadDetailResponseSchema.parse(await (await f.request(path, { headers: member })).json())
   assert.equal(detail.thread.latestSeq, 3)
-  assert.equal(detail.thread.lastReadSeq, 3)
+  assert.equal(detail.thread.lastReadSeq, 0)
+  assert.equal(detail.thread.unreadCount, 2)
+  const sessionSummary = async (headers: HeadersInit) => sessionSyncSummarySchema.parse(await (await f.request(
+    `${api}/sync/session-summary?threadId=${thread.id}&sinceSeq=1`, { headers })).json())
+  const pending = await sessionSummary(member)
+  assert.equal(pending.pending.count, 1)
+  assert.equal(pending.pending.latestNode?.seq, 2)
+  assert.deepEqual((await sessionSummary(dev('member_b'))).pending, { count: 0, latestNode: null })
+  assert.equal((await f.json(`${path}/read`, { lastReadSeq: 3 }, { headers: member })).status, 200)
+  const afterRead = await sessionSummary(member)
+  assert.equal(afterRead.totalUnreadNodes, 0)
+  assert.deepEqual(afterRead.pending, pending.pending)
   assert.equal(detail.thread.latestNodeSummary?.preview, 'Acknowledged. Next line.')
   assert.deepEqual(detail.thread.liveState, live)
   assert.deepEqual(detail.nodes.map(item => item.seq), [1, 2, 3])
   assert.deepEqual(new Set(detail.files.map(item => item.id)), new Set([file.id, noteFile.id]))
-  const updated = await f.json(path, { title: 'Completed relay', status: 'resolved' }, { method: 'PATCH', headers: member })
+  const updated = await f.json(path, { title: 'Completed relay', status: 'resolved' }, { method: 'PATCH', headers: dev() })
   assert.equal(threadResponseSchema.parse(await updated.json()).thread.status, 'resolved')
   assert.deepEqual(threadsResponseSchema.parse(await (await f.request(`${api}/threads?status=open`, { headers: member })).json()), { threads: [] })
 })
@@ -394,7 +437,7 @@ async function vaultFixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   return { ...f, path, files, headers, stage, append, list, detail, thread }
 }
 
-test('only owners archive and reopen, members can still read archived publications', async t => {
+test('only owners end, archive and reopen, members can still read archived publications', async t => {
   const f = await vaultFixture(t)
   const member = dev('member_b')
   const patch = (status: string, headers = member) => f.json(f.path, { status }, { headers, method: 'PATCH' })
@@ -403,7 +446,8 @@ test('only owners archive and reopen, members can still read archived publicatio
   const invite = () => f.json(f.path + '/members', { memberIds: [f.thread.createdBy] }, { headers: member, key: 'invite' })
   assert.equal((await publish()).status, 201)
   assert.equal((await invite()).status, 200)
-  assert.equal((await patch('resolved')).status, 200)
+  await failure(await patch('resolved'), 403, 'forbidden')
+  assert.equal((await patch('resolved', dev())).status, 200)
   await failure(await patch('archived'), 403, 'forbidden')
   assert.equal((await patch('archived', dev())).status, 200)
   await failure(await patch('open'), 403, 'forbidden')

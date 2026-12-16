@@ -15,15 +15,18 @@ const fileColumns = `id, thread_id AS threadId, node_id AS nodeId, filename, mim
 const personJson = `json_object('id', u.id, 'username', u.username, 'displayName', u.display_name,
   'email', u.email, 'createdAt', u.created_at)`
 
-type ThreadRow = Pick<Thread, 'id' | 'title' | 'createdBy' | 'status' | 'createdAt' | 'updatedAt' | 'lastReadSeq' | 'latestSeq'> & {
-  liveStateJson: string
-  hasUnreadMention: number
+type NodePreviewRow = {
+  latestSeq: number
   latestKind: NodeKind | null
   latestAuthorId: string | null
   latestAuthorDisplayName: string | null
   latestBodyText: string | null
   latestConclusion: string | null
   latestNodeCreatedAt: string | null
+}
+type ThreadRow = NodePreviewRow & Pick<Thread, 'id' | 'title' | 'createdBy' | 'status' | 'createdAt' | 'updatedAt' | 'lastReadSeq' | 'unreadCount'> & {
+  liveStateJson: string
+  hasUnreadMention: number
 }
 type BaseNode = Pick<ThreadNode, 'id' | 'threadId' | 'seq' | 'authorId' | 'replyToSeq' | 'bodyText' | 'createdAt'>
 type NodeRow = BaseNode & { kind: NodeKind; authorJson: string; mentionsJson: string; packetJson: string | null }
@@ -35,7 +38,7 @@ const claimConflict = () => new ApiError(409, 'file_claim_conflict', 'File is no
 const archived = () => new ApiError(409, 'thread_archived', 'Thread is archived')
 type FileRow = NodeFile & { storageKey: string }
 
-function latestNode(row: ThreadRow): NodeSummary | null {
+function latestNode(row: NodePreviewRow): NodeSummary | null {
   if (row.latestKind === null || row.latestAuthorId === null || row.latestAuthorDisplayName === null || row.latestNodeCreatedAt === null) return null
   const text = row.latestConclusion ?? row.latestBodyText ?? ''
   const preview = Array.from(text.trim().replace(/\s+/gu, ' ')).slice(0, 160).join('')
@@ -47,7 +50,7 @@ function latestNode(row: ThreadRow): NodeSummary | null {
 
 function unread(row: ThreadRow) {
   return {
-    latestSeq: row.latestSeq, lastReadSeq: row.lastReadSeq, unreadCount: row.latestSeq - row.lastReadSeq,
+    latestSeq: row.latestSeq, lastReadSeq: row.lastReadSeq, unreadCount: row.unreadCount,
     hasUnreadMention: row.hasUnreadMention === 1,
   }
 }
@@ -72,8 +75,11 @@ export class RelayStore {
         m.last_read_seq AS lastReadSeq,
         n.kind AS latestKind, n.author_id AS latestAuthorId, u.display_name AS latestAuthorDisplayName, n.body_text AS latestBodyText,
         json_extract(n.packet_json, '$.conclusion') AS latestConclusion, n.created_at AS latestNodeCreatedAt,
+        (SELECT COUNT(*) FROM thread_nodes AS pending WHERE pending.thread_id = t.id
+          AND pending.seq > m.last_read_seq AND pending.author_id <> m.user_id) AS unreadCount,
         EXISTS (SELECT 1 FROM thread_nodes AS pending, json_each(pending.mentions_json) AS mention
-          WHERE pending.thread_id = t.id AND pending.seq > m.last_read_seq AND mention.value = m.user_id) AS hasUnreadMention
+          WHERE pending.thread_id = t.id AND pending.seq > m.last_read_seq
+            AND pending.author_id <> m.user_id AND mention.value = m.user_id) AS hasUnreadMention
       FROM thread_members AS m JOIN threads AS t ON t.id = m.thread_id
       LEFT JOIN thread_nodes AS n ON n.thread_id = t.id AND n.seq = t.latest_seq
       LEFT JOIN users AS u ON u.id = n.author_id
@@ -142,9 +148,10 @@ export class RelayStore {
     return this.db.transaction(() => {
       const current = this.thread(threadId, userId)
       const owner = current.members.some(member => member.userId === userId && member.role === 'owner')
-      if (!owner && (input.status === 'archived' || (current.status === 'archived' && input.status))) {
-        throw new ApiError(403, 'forbidden', 'Only the owner may archive or reopen a thread')
+      if (!owner && input.status !== undefined) {
+        throw new ApiError(403, 'forbidden', 'Only the owner may change the thread status')
       }
+      if (input.status === current.status && input.title === undefined) return current
       if (current.status === 'archived' && (!input.status || input.status === 'archived')) throw archived()
       this.db.prepare('UPDATE threads SET title = COALESCE(?, title), status = COALESCE(?, status), updated_at = ? WHERE id = ?')
         .run(input.title ?? null, input.status ?? null, new Date().toISOString(), threadId)
@@ -294,7 +301,6 @@ export class RelayStore {
       this.db.prepare('UPDATE threads SET live_state_json = ? WHERE id = ?').run(JSON.stringify(liveState), threadId)
     }
     this.db.prepare('UPDATE threads SET latest_seq = ?, updated_at = ? WHERE id = ?').run(seq, at, threadId)
-    this.markRead(threadId, userId, seq)
     return this.nodeDto(this.nodeRows(threadId, seq - 1)[0], files)
   }
 
@@ -446,5 +452,18 @@ export class RelayStore {
       }
     }
     return { totalUnreadThreads, totalUnreadNodes, threads }
+  }
+
+  sessionSyncSummary(userId: string, threadId: string, sinceSeq: number) {
+    const summary = this.syncSummary(userId, new Set([threadId]))
+    const row = summary.threads.length ? this.db.prepare<[string, number, string], NodePreviewRow & { count: number }>(`
+      SELECT COUNT(*) OVER () AS count, n.seq AS latestSeq, n.kind AS latestKind,
+        n.author_id AS latestAuthorId, u.display_name AS latestAuthorDisplayName, n.body_text AS latestBodyText,
+        json_extract(n.packet_json, '$.conclusion') AS latestConclusion, n.created_at AS latestNodeCreatedAt
+      FROM thread_nodes AS n JOIN users AS u ON u.id = n.author_id
+      WHERE n.thread_id = ? AND n.seq > ? AND n.author_id <> ? AND n.kind = 'handoff'
+      ORDER BY n.seq DESC LIMIT 1
+    `).get(threadId, sinceSeq, userId) : undefined
+    return { ...summary, pending: { count: row?.count ?? 0, latestNode: row ? latestNode(row) : null } }
   }
 }

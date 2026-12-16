@@ -5,6 +5,7 @@ const errors = {
   private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
   invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',
   credential_missing: '请在插件配置中绑定个人令牌。', authorization_required: '令牌已失效或没有权限。',
+  forbidden: '只有议题发起人可以更改议题状态。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
   owner_required: '需要本机所有者权限。', session_not_accessible: '请打开可访问的会话。',
   server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
   configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
@@ -19,7 +20,7 @@ const formatBytes = bytes => bytes < 1024 ? bytes + ' B' : bytes < 1048576 ?
   (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(2) + ' MiB'
 const refText = ref => [ref.label, ref.host, ref.path, ref.note].filter(Boolean).join(' · ')
 const trayCount = draft => draft.attachments.length + draft.refs.length
-const statusLabels = { open: '进行中', resolved: '已解决', archived: '已归档' }
+const statusLabels = { open: '进行中', resolved: '已结束', archived: '已归档' }
 const emptySnapshot = Object.freeze({})
 const noop = () => {}
 const message = error => errors[error?.message] ?? '消息中心操作失败（' + (error?.message?.match(/^[a-z_/.-]+$/) ? error.message : '请重试') + '）。'
@@ -107,6 +108,9 @@ const styles = h('style', null, `
   .ar-panel .ar-segments button[aria-pressed=true]{background:var(--ar-fill);border-color:var(--ar-border);color:inherit;font-weight:650}
   .ar-topbar a{white-space:nowrap;font-size:12px;padding:5px 2px;color:var(--ar-muted)}
   .ar-list{display:grid;gap:6px}
+  .ar-thread-filters{display:flex;flex-wrap:wrap;gap:8px;margin-block:8px}
+  .ar-thread-filters label{flex:1 1 135px;margin:0}
+  .ar-thread-list-footer{margin-block:8px}
   .ar-panel button.ar-thread-card{display:grid;gap:4px;width:100%;padding:8px 10px;border-radius:8px;text-align:start}
   .ar-thread-title{flex:1 1 8em;min-width:0;font-size:13px;font-weight:650;line-height:1.4}
   .ar-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
@@ -193,16 +197,20 @@ const styles = h('style', null, `
 `)
 
 
-function useRequest(load, key, revision) {
+function useRequest(load, key, revision, { enabled = true, retain = false } = {}) {
   const [request, set] = React.useState({ key: null })
   React.useEffect(() => {
-    if (key === null) return
+    if (key === null) {
+      set(current => current.key === null ? current : { key: null })
+      return
+    }
+    if (!enabled) return
     const abort = new AbortController()
-    set({ key, loading: true })
+    set(current => ({ key, loading: true, data: retain && current.key === key ? current.data : undefined }))
     load(abort.signal).then(data => { if (!abort.signal.aborted) set({ key, data }) },
       error => { if (!abort.signal.aborted) set({ key, error: message(error) }) })
     return () => abort.abort()
-  }, [key, revision])
+  }, [key, revision, enabled, retain])
   return request.key === key ? request : { loading: key !== null }
 }
 
@@ -246,7 +254,7 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
     }, () => services.refresh())
   }
   return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
-    group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
+    group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条交接' +
       (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
     button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
     button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
@@ -326,6 +334,7 @@ function createClientServices(ctx) {
     for (const [id, draft] of drafts) for (const file of draft.attachments) discard(id, file.stageId)
     drafts.clear()
     saved.clear()
+    navigation.clear()
     for (const listener of draftListeners) listener()
   }
   const emit = () => { version += 1; for (const listener of listeners) listener() }
@@ -415,7 +424,8 @@ function createClientServices(ctx) {
     const abort = new AbortController()
     state.pending = abort
     try {
-      const status = state.status ?? await call('status', { sessionId }, abort.signal)
+      let status = state.status
+      if (!status || (status.configured && !status.user)) status = await call('status', { sessionId }, abort.signal)
       abort.signal.throwIfAborted()
       state.status = status
       const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
@@ -450,18 +460,23 @@ function createClientServices(ctx) {
       }
     }, [sessionId]), get)
   }
-  function refresh(reset = false) {
+  function refreshPolls({ reset = false, restart = reset } = {}) {
     if (lifetime.signal.aborted) return
     for (const [sessionId, state] of polls) {
       clearTimeout(state.timer)
-      if (reset) {
+      if (restart) {
         state.pending?.abort()
         state.pending = null
+      }
+      if (reset) {
         state.status = undefined
         state.value = emptySnapshot
       }
       void poll(sessionId, state)
     }
+  }
+  function refresh(reset = false) {
+    refreshPolls({ reset })
     emit()
   }
   const focus = () => refresh()
@@ -494,7 +509,7 @@ function createClientServices(ctx) {
   return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
     showSaved(id, files) { saved.set(id, files) },
     reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
-    refresh, useActive, useSessions, usePoll, useVersion, navigation,
+    refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation,
     open(sessionId = activeSession(), threadId) {
       if (!sessionId || sessionId !== activeSession()) return
       if (threadId) navigation.set(sessionId, { threadId })

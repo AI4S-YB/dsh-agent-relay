@@ -11,6 +11,7 @@ import { createApp } from '../../server/dist/app.js'
 import { readConfig } from '../../server/dist/config.js'
 import { renderRelayContextEnvelope, threadDetailResponseSchema } from '../../shared/dist/index.js'
 import { sessionKey } from '../src/host/links.js'
+import { compatibleUpdate } from '../src/host/plugin-release.js'
 import { registerBusinessTools } from '../src/host/tools.js'
 import { createRuntime } from '../src/host/runtime.js'
 import { downloadChunkSize, rpc } from '../src/host/contracts.js'
@@ -20,6 +21,13 @@ const require = createRequire(new URL('../../server/package.json', import.meta.u
 const { serve } = await import(pathToFileURL(require.resolve('@hono/node-server')))
 const signal = () => AbortSignal.timeout(15_000)
 const close = server => new Promise(resolve => server.close(resolve))
+
+test('release offers only a newer stable plugin for the running DSH', () => {
+  const release = { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
+  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0-rc.1').version, '0.3.10')
+  assert.equal(compatibleUpdate(release, '0.3.10', '0.3.0-rc.1'), null)
+  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0'), null)
+})
 
 async function seed(origin, username) {
   const login = await fetch(origin + '/auth/local/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -50,24 +58,43 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const userB = await seed(origin, 'b')
       const agents = new Map(['source', 'target'].map(id => [id, { id, session: { id } }]))
       const prompts = []
-      const workspace = join(dir, 'workspace')
-      await mkdir(workspace)
+       const workspace = join(dir, 'workspace')
+       await mkdir(workspace)
+       const installAnchor = join(dir, 'dsh-package.json')
+       await writeFile(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.1' }))
       let accepted = true
-      let reads = 0
+       let reads = 0
+       let rebindOnRead = false
       let token
       let corrupt = false
       let expire = false
-      let remote = false
+       let remote = false
+       let legacy = false
       const creds = { resolve: async () => token && { value: token }, describe: async () => ({ configured: !!token, writable: true }),
         set: async (_ref, value) => { token = value } }
       let raw = { serverUrl: origin, filesRoot: join(dir, 'inbox'), pollIntervalSeconds: 5 }
       const editor = { edit: async (_entry, change) => { raw = change(raw) } }
-      const runtime = createRuntime({ agents, fiber: { entry: {} }, get: name => ({ credentials: creds, configEditor: editor,
-        workingDirectory: { get: () => workspace, host: () => remote ? { id: 'remote' } : undefined } })[name], sessionController: {
+       const runtime = createRuntime({ agents, fiber: { entry: {} }, get: name => ({ credentials: creds, configEditor: editor,
+         profileContext: { installAnchor },
+         workingDirectory: { get: () => workspace, host: () => remote ? { id: 'remote' } : undefined } })[name], sessionController: {
         resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async value => { prompts.push(value); return { accepted } },
         events: async () => ({ records: [] }),
       } }, raw, 'AGENT_RELAY_TOKEN', (path, options) => {
-        if (path.endsWith('/read')) reads++
+         if (path.endsWith('/read')) {
+           assert.equal(options.headers.Authorization, 'Bearer ' + userA.token)
+           reads++
+           if (rebindOnRead) {
+             rebindOnRead = false
+             token = userB.token
+             return Promise.reject(new TypeError('simulated connection reset'))
+           }
+         }
+         if (legacy && (path.includes('/sync/session-summary?') || path.endsWith('/plugin-release'))) {
+           return Response.json({ error: { code: 'not_found' } }, { status: 404 })
+         }
+         if (path.endsWith('/plugin-release')) {
+           return Response.json({ release: { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) } })
+         }
         if (expire && path.endsWith('/nodes') && options.method === 'POST') {
           return Response.json({ error: { code: 'stage_expired' } }, { status: 410 })
         }
@@ -92,8 +119,9 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(probe.identity, 'skipped_unsaved_origin')
       assert.deepEqual(received, [{ path: '/healthz', bearer: false }])
       await assert.rejects(call('status', { sessionId: 'unknown' }), { code: 'session_not_accessible' })
-      const source = { sessionId: 'source' }
-      const target = { sessionId: 'target' }
+       const source = { sessionId: 'source' }
+       const target = { sessionId: 'target' }
+       assert.equal((await call('checkPluginUpdate', source)).update.version, '0.3.10')
       assert.equal((await call('getSessionTurns', source)).turns.length, 0)
       assert.equal((await call('listThreads', source)).users.length, 2)
       const filename = '案例.txt'
@@ -117,7 +145,14 @@ test('real Relay REST integration covers confirmations, file verification, full/
       await assert.rejects(call('commitHandoff', { ...source, confirmationCode: preview.confirmationCode }), { code: 'confirmation_expired' })
       const linksPath = join(raw.filesRoot, 'links', sessionKey('source') + '.json')
       assert.equal((await stat(linksPath)).mode & 0o777, 0o600)
-      assert.equal((await call('pollSync', source)).linked.behindCount, 0)
+       assert.equal((await call('pollSync', source)).linked.behindCount, 0)
+       const setStatus = (accountId, status) => call('setThreadStatus', { ...source, threadId, accountId, status })
+       token = userB.token
+       await assert.rejects(setStatus(userA.user.id, 'resolved'), { code: 'authorization_required' })
+       await assert.rejects(setStatus(userB.user.id, 'resolved'), { code: 'forbidden' })
+       token = userA.token
+       assert.equal((await setStatus(userA.user.id, 'resolved')).thread.status, 'resolved')
+       assert.equal((await setStatus(userA.user.id, 'open')).thread.status, 'open')
       const fullRequest = { ...source, targetSessionId: target.sessionId, threadId, mode: 'full', deliver: 'draft' }
       corrupt = true
       await assert.rejects(call('syncToSession', fullRequest), { code: 'attachment_checksum_mismatch' })
@@ -130,7 +165,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       await assert.rejects(call('ackSyncDelivery', { ...source, ...full.pendingAck }), { code: 'confirmation_expired' })
       await assert.rejects(call('ackSyncDelivery', { ...target, ...full.pendingAck, toSeq: 2 }), { code: 'confirmation_expired' })
       assert.equal((await call('ackSyncDelivery', { ...target, ...full.pendingAck })).syncedSeq, 1)
-      assert.equal(reads, 1)
+       assert.equal(reads, 0)
       assert.equal(full.localDir, join(raw.filesRoot, 'sessions', sessionKey('target'), threadId))
       assert.deepEqual(full.quoteSummary, { label: '议题交接', title: 'Thread <1>', detail: '#1–#1', body: 'Original' })
       assert.equal(full.downloadedFiles[0].sha256, createHash('sha256').update('test').digest('hex'))
@@ -150,7 +185,26 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(append.status, 201)
       assert.equal((await call('pollSync', target)).linked.behindCount, 1)
       assert.equal((await call('postNote', { ...source, threadId, bodyText: 'Ack' })).node.kind, 'note')
-      const delta = await call('syncToSession', { ...fullRequest, mode: 'delta', deliver: 'prompt' })
+       const beforeRead = await call('pollSync', target)
+       assert.deepEqual([beforeRead.totalUnreadNodes, beforeRead.linked.behindCount, beforeRead.linked.latestNode.seq], [1, 1, 2])
+       legacy = true
+       const legacySummary = await call('pollSync', target)
+       assert.deepEqual([legacySummary.totalUnreadNodes, legacySummary.linked], [1, undefined])
+       assert.equal((await call('checkPluginUpdate', target)).update, null)
+       legacy = false
+        const detailRequest = { ...source, threadId, expectedReaderId: userA.user.id }
+        const seen = await call('getThreadDetail', detailRequest)
+       const readRequest = { ...source, threadId, lastReadSeq: seen.thread.latestSeq, readerId: seen.readerId }
+        token = userB.token
+        await assert.rejects(call('getThreadDetail', detailRequest), { code: 'authorization_required' })
+        await assert.rejects(call('markThreadRead', readRequest), { code: 'authorization_required' })
+       token = userA.token
+       rebindOnRead = true
+       assert.equal((await call('markThreadRead', readRequest)).lastReadSeq, 3)
+       token = userA.token
+       const afterRead = await call('pollSync', target)
+       assert.deepEqual([afterRead.totalUnreadNodes, afterRead.linked.behindCount], [0, 1])
+       const delta = await call('syncToSession', { ...fullRequest, mode: 'delta', deliver: 'prompt' })
       assert.deepEqual([delta.fromSeq, delta.toSeq, delta.syncedSeq], [2, 3, 3])
       assert.equal(prompts.length, 1)
       assert.equal(prompts[0].sessionId, 'target')
@@ -169,7 +223,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(JSON.parse(await readFile(join(other.localDir, 'envelope.json'))).mode, 'full')
       accepted = false
       await assert.rejects(call('syncToSession', { ...fullRequest, deliver: 'prompt' }), { code: 'prompt_rejected' })
-      assert.equal(reads, 2)
+       assert.equal(reads, 2)
       assert.equal((await runtime.getLink('target')).syncedSeq, 3)
       const v1 = (await call('getThreadFiles', { ...source, threadId })).items[0]
       await writeFile(path, 'revised')
@@ -236,9 +290,15 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const nextPull = await pull()
       assert.doesNotMatch(nextPull.result.envelopeText, /<node seq=/)
       const inlinePreview = await call('prepareHandoff', { ...source, draft: { kind: 'new', title: 'No attachments', packet } })
-      const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
-      assert.equal(inline.node.seq, 1)
-      assert.equal(inline.node.files.length, 0)
+       const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
+       assert.equal(inline.node.seq, 1)
+       assert.equal(inline.node.files.length, 0)
+       const inlineThread = inline.thread.id
+       await call('postNote', { ...source, threadId: inlineThread, bodyText: 'Human reply' })
+       assert.equal((await runtime.getLink('source')).syncedSeq, 1)
+       const followup = await call('prepareHandoff', { ...source, draft: { kind: 'append', threadId: inlineThread, packet } })
+       assert.equal((await call('commitHandoff', { ...source, confirmationCode: followup.confirmationCode })).node.seq, 3)
+       assert.equal((await runtime.getLink('source')).syncedSeq, 3)
 
       await t.test('local file staging enforces session, order, bounds, commit and discard cleanup', async () => {
         remote = false

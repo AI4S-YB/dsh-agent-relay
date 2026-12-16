@@ -191,8 +191,8 @@ export function ThreadDetail({ detail, userId, error, pendingStatus, statusError
       <div className="detail-title-row">
         <h1>{thread.title}</h1>
         <label className="status-field"><span className="sr-only">议题状态</span>
-          <select value={pendingStatus ?? thread.status} disabled={pendingStatus !== null || (archived && !owner)} onChange={event => onStatus(event.target.value as ThreadStatus)}>
-            {Object.entries(statusLabel).map(([status, label]) => <option key={status} value={status} disabled={!owner && status === 'archived'}>{label}</option>)}
+          <select value={pendingStatus ?? thread.status} disabled={pendingStatus !== null || !owner} onChange={event => onStatus(event.target.value as ThreadStatus)}>
+            {Object.entries(statusLabel).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
           </select>
         </label>
       </div>

@@ -5,8 +5,9 @@ import { conflictDetails, downloadChunkSize, maxAttachmentBytes, threadId } from
 import { browserStaging, listWorkspaceDir, cachedFile, readCachedChunk, saveFiles, inspectTrayFiles, expandPath, inspectAttachments, withStagedAttachments } from './files.js'
 import { readTurns } from './history.js'
 import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
+import { compatibleUpdate, installedVersion, pluginReleaseSchema, runningDshVersion } from './plugin-release.js'
 import { fileResponseSchema, markReadSchema, nodeResponseSchema, renderHandoffMarkdown,
-  renderRelayContextEnvelope, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema,
+  renderRelayContextEnvelope, sessionSyncSummarySchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema,
   threadsResponseSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema } from './protocol.js'
 import { createSettings } from './settings.js'
 
@@ -176,7 +177,8 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       const node = appended?.node ?? result.nodes.find(item => item.seq === created.thread.latestSeq)
       if (!node || node.kind !== 'handoff') throw new RelayError('server_protocol')
       const previous = synced(await getLink(sessionId), id)
-      const through = node.seq === 1 || node.seq === previous + 1 ? node.seq : previous
+      const hasHandoffGap = result.nodes.some(item => item.kind === 'handoff' && item.seq > previous && item.seq < node.seq)
+      const through = hasHandoffGap ? previous : Math.max(previous, node.seq)
       await linkThread(sessionId, result.thread, through, sessionDir(root, sessionId, id))
       if (pending.get(agent)?.thread.id !== id) pending.delete(agent)
       // A cleanup failure must never turn an acknowledged send into a retry.
@@ -186,8 +188,8 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
   }
 
   async function acknowledge(sessionId, delivery, signal) {
-    const { thread, toSeq, localDir, token } = delivery
-    await markRead(thread.id, toSeq, signal, token)
+    const { thread, toSeq, localDir } = delivery
+    signal.throwIfAborted()
     const { syncedSeq } = await linkThread(sessionId, thread, toSeq, localDir)
     pending.delete(delivery.agent)
     return { syncedSeq }
@@ -345,15 +347,58 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       return { threads, users, links: local ? { [sessionId]: local } : {} }
     },
     async getThreadDetail(request, signal) {
-      const result = await detail(request.threadId, signal)
-      return { ...result, syncedSeq: synced(await getLink(request.sessionId), request.threadId) }
+      const token = await settings.resolveToken()
+      if (!token) throw new RelayError('credential_missing')
+      const expected = request.expectedReaderId
+      const account = expected ? await settings.me(signal, token) : undefined
+      if (account && account.id !== expected) throw new RelayError('authorization_required')
+      const result = await detail(request.threadId, signal, token)
+      const readerId = result.thread.unreadCount > 0 ? (account ?? await settings.me(signal, token)).id : undefined
+      return { ...result, readerId, syncedSeq: synced(await getLink(request.sessionId), request.threadId) }
+    },
+    async setThreadStatus({ threadId, accountId, status }, signal) {
+      const token = await settings.resolveToken()
+      if (!token) throw new RelayError('credential_missing')
+      const account = await settings.me(signal, token)
+      if (account.id !== accountId) throw new RelayError('authorization_required')
+      const { thread } = await detail(threadId, signal, token)
+      if (!thread.members.some(member => member.userId === account.id && member.role === 'owner')) throw new RelayError('forbidden')
+      return api.json(pathFor(threadId), threadResponseSchema, { signal, token, method: 'PATCH', json: { status } })
+    },
+    async markThreadRead({ threadId, lastReadSeq, readerId }, signal) {
+      const token = await settings.resolveToken()
+      if (!token) throw new RelayError('credential_missing')
+      if ((await settings.me(signal, token)).id !== readerId) throw new RelayError('authorization_required')
+      return markRead(threadId, lastReadSeq, signal, token)
+    },
+    async checkPluginUpdate(_request, signal) {
+      try {
+        const { release } = await api.json('/api/v1/plugin-release', pluginReleaseSchema, { signal })
+        const running = runningDshVersion(ctx.get('profileContext')?.installAnchor)
+        return { installedVersion, update: compatibleUpdate(release, installedVersion, running) }
+      } catch (error) {
+        if (error.code !== 'not_found') throw error
+        return { installedVersion, update: null }
+      }
     },
     async pollSync({ sessionId }, signal) {
       const link = await getLink(sessionId)
-      const summary = await api.json('/api/v1/sync/summary?' + new URLSearchParams({ threadIds: link?.threadId ?? '' }), syncSummarySchema, { signal })
-      const thread = summary.threads.find(item => item.threadId === link?.threadId)
+      const unread = async () => {
+        const { totalUnreadThreads, totalUnreadNodes } = await api.json('/api/v1/sync/summary?threadIds=', syncSummarySchema, { signal })
+        return { totalUnreadThreads, totalUnreadNodes }
+      }
+      if (!link) return unread()
+      const params = new URLSearchParams({ threadId: link.threadId, sinceSeq: String(link.syncedSeq) })
+      let summary
+      try {
+        summary = await api.json('/api/v1/sync/session-summary?' + params, sessionSyncSummarySchema, { signal })
+      } catch (error) {
+        if (error.code !== 'not_found') throw error
+        return unread()
+      }
+      const thread = summary.threads.find(item => item.threadId === link.threadId)
       const linked = thread && { threadId: thread.threadId, title: thread.title, status: thread.status,
-        latestSeq: thread.latestSeq, syncedSeq: link.syncedSeq, behindCount: Math.max(0, thread.latestSeq - link.syncedSeq), latestNode: thread.latestNode }
+        latestSeq: thread.latestSeq, syncedSeq: link.syncedSeq, behindCount: summary.pending.count, latestNode: summary.pending.latestNode }
       return { totalUnreadThreads: summary.totalUnreadThreads, totalUnreadNodes: summary.totalUnreadNodes, linked }
     },
     async getSessionTurns({ sessionId, limit = 20 }, signal) {

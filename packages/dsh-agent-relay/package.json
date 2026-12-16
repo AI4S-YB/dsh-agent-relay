@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-agent-relay",
-  "version": "0.3.2",
+  "version": "0.3.4",
   "private": true,
   "type": "module",
   "engines": {
@@ -30,6 +30,7 @@
     "build": "node scripts/build-client.mjs && node scripts/check.mjs",
     "test": "node --test test/*.test.js",
     "pack:check": "node scripts/check.mjs --pack",
+    "pack:release": "node scripts/check.mjs --release",
     "smoke:dsh": "node scripts/smoke-dsh.mjs"
   },
   "dsh": {

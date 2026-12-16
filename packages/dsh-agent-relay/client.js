@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
       private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
       invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',
       credential_missing: '请在插件配置中绑定个人令牌。', authorization_required: '令牌已失效或没有权限。',
+      forbidden: '只有议题发起人可以更改议题状态。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
       owner_required: '需要本机所有者权限。', session_not_accessible: '请打开可访问的会话。',
       server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
       configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
@@ -27,7 +28,7 @@ window.__ModuleLoader__.load({
       (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(2) + ' MiB'
     const refText = ref => [ref.label, ref.host, ref.path, ref.note].filter(Boolean).join(' · ')
     const trayCount = draft => draft.attachments.length + draft.refs.length
-    const statusLabels = { open: '进行中', resolved: '已解决', archived: '已归档' }
+    const statusLabels = { open: '进行中', resolved: '已结束', archived: '已归档' }
     const emptySnapshot = Object.freeze({})
     const noop = () => {}
     const message = error => errors[error?.message] ?? '消息中心操作失败（' + (error?.message?.match(/^[a-z_/.-]+$/) ? error.message : '请重试') + '）。'
@@ -115,6 +116,9 @@ window.__ModuleLoader__.load({
       .ar-panel .ar-segments button[aria-pressed=true]{background:var(--ar-fill);border-color:var(--ar-border);color:inherit;font-weight:650}
       .ar-topbar a{white-space:nowrap;font-size:12px;padding:5px 2px;color:var(--ar-muted)}
       .ar-list{display:grid;gap:6px}
+      .ar-thread-filters{display:flex;flex-wrap:wrap;gap:8px;margin-block:8px}
+      .ar-thread-filters label{flex:1 1 135px;margin:0}
+      .ar-thread-list-footer{margin-block:8px}
       .ar-panel button.ar-thread-card{display:grid;gap:4px;width:100%;padding:8px 10px;border-radius:8px;text-align:start}
       .ar-thread-title{flex:1 1 8em;min-width:0;font-size:13px;font-weight:650;line-height:1.4}
       .ar-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
@@ -201,16 +205,20 @@ window.__ModuleLoader__.load({
     `)
 
 
-    function useRequest(load, key, revision) {
+    function useRequest(load, key, revision, { enabled = true, retain = false } = {}) {
       const [request, set] = React.useState({ key: null })
       React.useEffect(() => {
-        if (key === null) return
+        if (key === null) {
+          set(current => current.key === null ? current : { key: null })
+          return
+        }
+        if (!enabled) return
         const abort = new AbortController()
-        set({ key, loading: true })
+        set(current => ({ key, loading: true, data: retain && current.key === key ? current.data : undefined }))
         load(abort.signal).then(data => { if (!abort.signal.aborted) set({ key, data }) },
           error => { if (!abort.signal.aborted) set({ key, error: message(error) }) })
         return () => abort.abort()
-      }, [key, revision])
+      }, [key, revision, enabled, retain])
       return request.key === key ? request : { loading: key !== null }
     }
 
@@ -254,7 +262,7 @@ window.__ModuleLoader__.load({
         }, () => services.refresh())
       }
       return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
-        group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条进展' +
+        group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条交接' +
           (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
         button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
         button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
@@ -334,6 +342,7 @@ window.__ModuleLoader__.load({
         for (const [id, draft] of drafts) for (const file of draft.attachments) discard(id, file.stageId)
         drafts.clear()
         saved.clear()
+        navigation.clear()
         for (const listener of draftListeners) listener()
       }
       const emit = () => { version += 1; for (const listener of listeners) listener() }
@@ -423,7 +432,8 @@ window.__ModuleLoader__.load({
         const abort = new AbortController()
         state.pending = abort
         try {
-          const status = state.status ?? await call('status', { sessionId }, abort.signal)
+          let status = state.status
+          if (!status || (status.configured && !status.user)) status = await call('status', { sessionId }, abort.signal)
           abort.signal.throwIfAborted()
           state.status = status
           const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
@@ -458,18 +468,23 @@ window.__ModuleLoader__.load({
           }
         }, [sessionId]), get)
       }
-      function refresh(reset = false) {
+      function refreshPolls({ reset = false, restart = reset } = {}) {
         if (lifetime.signal.aborted) return
         for (const [sessionId, state] of polls) {
           clearTimeout(state.timer)
-          if (reset) {
+          if (restart) {
             state.pending?.abort()
             state.pending = null
+          }
+          if (reset) {
             state.status = undefined
             state.value = emptySnapshot
           }
           void poll(sessionId, state)
         }
+      }
+      function refresh(reset = false) {
+        refreshPolls({ reset })
         emit()
       }
       const focus = () => refresh()
@@ -502,7 +517,7 @@ window.__ModuleLoader__.load({
       return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
         showSaved(id, files) { saved.set(id, files) },
         reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
-        refresh, useActive, useSessions, usePoll, useVersion, navigation,
+        refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation,
         open(sessionId = activeSession(), threadId) {
           if (!sessionId || sessionId !== activeSession()) return
           if (threadId) navigation.set(sessionId, { threadId })
@@ -1041,19 +1056,43 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, revision, onChanged, onBack, onReplace }) {
-      const result = useRequest(signal => services.call('getThreadDetail', { sessionId, threadId }, signal), threadId, revision)
+    const identityChanged = error => ['authorization_required', 'credential_missing'].includes(error.message)
+
+    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accountId, revision, visible, onRead, onChanged, onBack, onReplace }) {
+      const result = useRequest(async signal => {
+        try { return await services.call('getThreadDetail', { sessionId, threadId, expectedReaderId: accountId }, signal) }
+        catch (error) {
+          if (!signal.aborted && identityChanged(error)) services.refresh(true)
+          throw error
+        }
+      }, threadId, revision, { enabled: visible, retain: true })
       const [note, setNote] = React.useState('')
       const [target, setTarget] = React.useState('')
       const [delivery, setDelivery] = React.useState('')
+      const [readError, setReadError] = React.useState('')
+      const [confirmArchive, setConfirmArchive] = React.useState(false)
       const job = useJob()
       const noteJob = useJob()
-      const busy = job.busy || noteJob.busy
+      const statusJob = useJob()
+      const busy = job.busy || noteJob.busy || statusJob.busy
       const sessionList = services.useSessions()
       const items = (sessionList?.ids ?? []).map(id => sessionList.byId?.[id])
         .filter(item => item && item.id !== sessionId && !item.origin && !item.blank)
       const request = { sessionId, threadId }
       const snapshot = result.data?.thread.latestSeq
+      const readerId = result.data?.readerId
+      React.useEffect(() => {
+        if (!visible || document.hidden || result.loading || !readerId || readerId !== accountId) return
+        const abort = new AbortController()
+        setReadError('')
+        services.call('markThreadRead', { sessionId, threadId, lastReadSeq: snapshot, readerId }, abort.signal)
+          .then(() => { if (!abort.signal.aborted) onRead() }, error => {
+            if (abort.signal.aborted) return
+            if (identityChanged(error)) services.refresh(true)
+            else setReadError('暂时无法标记议题已读。')
+          })
+        return () => abort.abort()
+      }, [services, visible, sessionId, threadId, snapshot, readerId, accountId, result.loading, onRead])
       const files = useRequest(signal => services.files({ ...request, view: 'all', snapshotSeq: snapshot }, signal),
         result.data?.files.length ? threadId : null, snapshot)
       function sync(deliver, targetSessionId) {
@@ -1087,6 +1126,14 @@ window.__ModuleLoader__.load({
       if (!result.data) return h(React.Fragment, null, back, notice(result.error ?? '正在读取议题…', !!result.error))
       const { thread, nodes, syncedSeq } = result.data
       const members = new Map(thread.members.map(member => [member.userId, member.user.displayName]))
+      const owner = thread.members.some(member => member.userId === accountId && member.role === 'owner')
+      const archived = thread.status === 'archived'
+      function setStatus(status) {
+        statusJob.run(signal => services.call('setThreadStatus', { ...request, accountId, status }, signal), () => {
+          setConfirmArchive(false)
+          onChanged()
+        }, error => { if (identityChanged(error)) services.refresh(true) })
+      }
       return h(React.Fragment, null,
         h('header', { className: 'ar-thread-head' },
           h('div', { className: 'ar-toolbar' }, back,
@@ -1094,6 +1141,17 @@ window.__ModuleLoader__.load({
               h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
           h('h2', null, thread.title),
           group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })))),
+        owner ? h('details', { className: 'ar-card' }, h('summary', null, '管理议题'),
+          group(thread.status === 'open' ? button('结束议题', () => setStatus('resolved'), { disabled: busy || result.loading }) :
+            button('重新开启', () => setStatus('open'), { disabled: busy || result.loading }),
+          archived || confirmArchive ? null : button('归档议题', () => setConfirmArchive(true), { disabled: busy || result.loading })),
+          confirmArchive && !archived ? h(React.Fragment, null,
+            h('p', null, '归档后议题只读。成员仍可查看历史，发起人可重新开启。'),
+            group(button('确认归档', () => setStatus('archived'), { disabled: busy || result.loading }),
+              button('取消', () => setConfirmArchive(false), { disabled: statusJob.busy }))) : null,
+          notice(statusJob.error, true)) : null,
+        archived ? notice('议题已归档，当前只读。') : null,
+        readerId && readError ? group(notice(readError, true), button('重试标为已读', onChanged, { disabled: result.loading })) : null,
         h(CurrentState, { state: thread.liveState, files: result.data.files.length ? files : { data: [] }, services, request, onReplace: thread.status !== 'archived' ? onReplace : null }),
         h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
           h('div', { className: 'ar-row ar-sync-bar' },
@@ -1131,16 +1189,57 @@ window.__ModuleLoader__.load({
           pill(statusLabels[thread.status], 'status'), time(thread.updatedAt)))
     }
 
-    function Center({ services, ctx, sessionId, inputActions }) {
+    const threadPageSize = 30
+
+    function ThreadList({ result, status, setStatus, query, setQuery, limit, setLimit, onOpen }) {
+      const search = query.trim().toLocaleLowerCase()
+      const matches = result.data?.threads.filter(thread => (status === 'all' || thread.status === status) &&
+        thread.title.toLocaleLowerCase().includes(search)) ?? []
+      return h(React.Fragment, null,
+        h('div', { className: 'ar-thread-filters' },
+          field('搜索议题标题', h('input', { type: 'search', value: query, onChange: event => setQuery(event.target.value) })),
+          field('议题状态', h('select', { value: status, onChange: event => setStatus(event.target.value) },
+            Object.entries({ ...statusLabels, all: '全部状态' }).map(([value, label]) => h('option', { key: value, value }, label))))),
+        h('div', { className: 'ar-list', 'aria-label': '议题列表' },
+          notice(result.loading && !result.data && '正在读取议题…'),
+          notice(result.data && !matches.length && (search ? '没有匹配的议题。' : '当前状态暂无议题。')),
+          matches.slice(0, limit).map(thread => h(ThreadCard, { key: thread.id, thread, onOpen: () => onOpen(thread.id) }))),
+        matches.length ? h('div', { className: 'ar-toolbar ar-thread-list-footer' },
+          h('span', { className: 'ar-meta', role: 'status' }, '显示 ' + Math.min(limit, matches.length) + ' / ' + matches.length + ' 个议题'),
+          matches.length > limit ? button('显示更多议题', () => setLimit(limit + threadPageSize)) : null) : null)
+    }
+
+    function subscribePageVisibility(listener) {
+      document.addEventListener('visibilitychange', listener)
+      return () => document.removeEventListener('visibilitychange', listener)
+    }
+
+    function Center({ services, sessionId, ...props }) {
+      const summary = services.usePoll(sessionId)
+      return h(CenterAccount, { key: summary.user?.id ?? '', services, sessionId, summary, ...props })
+    }
+
+    function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, summary }) {
       const [view, setView] = React.useState('center')
       const [threadId, setThread] = React.useState(null)
+      const [listStatus, setListStatus] = React.useState('open')
+      const [listQuery, setListQuery] = React.useState('')
+      const [listLimit, setListLimit] = React.useState(threadPageSize)
+      const [readRevision, setReadRevision] = React.useState(0)
+      const [releaseRevision, setReleaseRevision] = React.useState(0)
       const panelRef = React.useRef(null)
       React.useLayoutEffect(() => { panelRef.current.scrollTop = 0 }, [view, threadId])
       const revision = services.useVersion()
-      const summary = services.usePoll(sessionId)
+      const tabVisible = useTabInfo().tab.visible
+      const pageVisible = React.useSyncExternalStore(subscribePageVisibility, () => !document.hidden)
+      const visible = tabVisible && pageVisible
       const draft = services.useDraft(sessionId)
       const count = trayCount(draft)
-      const configured = summary.configured
+      const accountId = summary.user?.id
+      const configured = summary.configured === false ? false : !!accountId || undefined
+      const release = useRequest(signal => services.call('checkPluginUpdate', { sessionId }, signal),
+        configured ? sessionId : null, releaseRevision, { enabled: visible, retain: true })
+      const update = release.data?.update
       function replace(file, saved) {
         const path = saved?.location === 'workspace' ? saved.localPath : undefined
         const attachments = draft.attachments.map(item => ({ ...item, replacesFileId: draft.threadId === threadId ? item.replacesFileId : undefined }))
@@ -1151,23 +1250,35 @@ window.__ModuleLoader__.load({
           nextReplacement: attachments.some(item => item.replacesFileId === file.fileId) ? undefined : file })
         setView('pack')
       }
-      const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null, revision)
+      const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null,
+        revision + readRevision, { retain: true })
+      const onRead = React.useCallback(() => {
+        setReadRevision(value => value + 1)
+        services.refreshPolls({ restart: true })
+      }, [services])
       function viewThread(id) {
         setView('center')
         setThread(id)
       }
       React.useEffect(() => {
+        if (!accountId) return
         const route = services.navigation.get(sessionId)
         if (!route) return
         services.navigation.delete(sessionId)
         viewThread(route.threadId)
-      }, [revision, sessionId])
+      }, [revision, sessionId, accountId])
       const base = summary.serverUrl
       return h('section', { ref: panelRef, className: 'ar-panel', 'aria-label': '消息中心' }, styles,
         h('nav', { className: 'ar-topbar', 'aria-label': '消息中心导航' },
           h('div', { className: 'ar-segments' }, button('消息中心', () => viewThread(null), { 'aria-pressed': view === 'center' }),
             button('打包发出' + (count ? ' (' + count + ')' : ''), () => setView('pack'), { 'aria-pressed': view === 'pack' })),
           base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '打开完整 Web' }, 'Web ↗') : null),
+        update ? h('div', { className: 'ar-row', role: 'status' },
+          h('span', null, '插件有新版 ' + update.version + '（当前 ' + release.data.installedVersion + '）'),
+          h('a', { href: update.releaseUrl, target: '_blank', rel: 'noopener noreferrer' }, '发布说明'),
+          h('a', { href: update.downloadUrl, target: '_blank', rel: 'noopener noreferrer' }, '下载安装包')) : null,
+        release.error ? group(notice('暂时无法检查插件更新。'),
+          button('重试检查更新', () => setReleaseRevision(value => value + 1))) : null,
         h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
         notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
         notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
@@ -1176,10 +1287,11 @@ window.__ModuleLoader__.load({
           services.refresh()
         } }) : null,
         configured && view === 'center' && threadId ? h(ThreadDetail, { key: threadId, services, ctx, sessionId, inputActions, threadId,
-          revision, onReplace: replace, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
-        configured && view === 'center' && !threadId ? h('div', { className: 'ar-list', 'aria-label': '议题列表' },
-          notice(results.loading && '正在读取议题…'), notice(results.data?.threads.length === 0 && '暂无议题。'),
-          results.data?.threads.map(thread => h(ThreadCard, { key: thread.id, thread, onOpen: () => viewThread(thread.id) }))) : null)
+          accountId, revision, visible, onReplace: replace, onRead, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
+        configured && view === 'center' && !threadId ? h(ThreadList, { result: results, status: listStatus, query: listQuery,
+          limit: listLimit, setLimit: setListLimit, onOpen: viewThread,
+          setStatus: value => { setListStatus(value); setListLimit(threadPageSize) },
+          setQuery: value => { setListQuery(value); setListLimit(threadPageSize) } }) : null)
     }
 
     // src/client/entry.js

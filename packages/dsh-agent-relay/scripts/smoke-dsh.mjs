@@ -12,6 +12,18 @@ const repository = new URL('../../../', import.meta.url)
 const fixtureContent = 'isolated relay smoke attachment\n'.repeat(18_000)
 const picked = Buffer.concat([Buffer.from([255, 0, 128]), Buffer.from(fixtureContent)])
 const draftConclusion = 'Colleague update for draft sync'
+function installReleaseFixture(manifest) {
+  const fetch = globalThis.fetch
+  const base = 'https://api.github.com/repos/AI4S-YB/dsh-agent-relay/releases/'
+  globalThis.fetch = async (input, options) => {
+    if (String(input) === base + 'latest') return Response.json({ tag_name: 'v' + manifest.version, draft: false, prerelease: false, assets: [
+      { id: 1, name: 'dsh-agent-relay-update.json', size: 150 },
+      { id: 2, name: 'local-dsh-agent-relay-' + manifest.version + '.tgz', size: 1000, digest: 'sha256:' + manifest.sha256 },
+    ] })
+    if (String(input) === base + 'assets/1') return Response.json(manifest)
+    return fetch(input, options)
+  }
+}
 const exitAbort = new AbortController()
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => exitAbort.abort(new Error(signal)))
 const timeout = () => AbortSignal.any([exitAbort.signal, AbortSignal.timeout(15_000)])
@@ -63,7 +75,7 @@ async function seed(origin, username) {
   return { user: (await login.json()).user, token: (await response.json()).plaintext }
 }
 
-async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited) {
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -117,7 +129,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     return result.result.value
   }
   const panel = 'section.ar-panel[aria-label="消息中心"]'
-  const banner = panel + ' > .ar-topbar + .ar-dock[aria-label="议题新增进展"]'
+  const banner = panel + ' > .ar-dock[aria-label="议题新增进展"]'
   const otherSessions = panel + ' .ar-more-sessions'
   const syncBar = panel + ' .ar-sync-bar'
   const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
@@ -154,13 +166,21 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await until('open the linked blank session in hero mode', () =>
       evaluate(select(conversation + '[data-content-phase="hero"]') + '?.getClientRects().length > 0'))
     await click('open relay footer', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    if (process.env.RELAY_SMOKE_PREVIOUS_TARBALL) {
+      await until('render 0.3.4 update in the previous plugin', () => evaluate(`(() => {
+        const link = ${select(panel + ' a[href$="/download/v0.3.4/local-dsh-agent-relay-0.3.4.tgz"]')}
+        return link?.textContent === '下载安装包' && link.parentElement.textContent.includes('插件有新版 0.3.4（当前 0.3.3）')
+      })()`))
+      console.log('PASS installed 0.3.3 shows the 0.3.4 update and download link')
+      return
+    }
     await until('fit the unread pill before the DSH tab title fade', () => evaluate(`(() => {
       const count = document.querySelector('.ar-tab-title .ar-tab-count')
       const title = count?.closest('[data-dockkit-tab-title]')
       return title && count.getBoundingClientRect().right <= title.getBoundingClientRect().right - 30
     })()`))
     await until('show draft delta banner at the top of the hero sidebar', () => evaluate(`
-      ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条进展（#2 Smoke A：' + draftConclusion + '）')}) &&
+      ${select(banner)}?.textContent.includes(${JSON.stringify('议题「' + thread.title + '」新增 1 条交接（#2 Smoke A：' + draftConclusion + '）')}) &&
         !${select(conversation + ' [data-composer-dock] .ar-dock')}`))
     await click('show pack view before opening linked thread', "button.textContent.trim() === '打包发出'", select(panel))
     await click('view linked thread from the top banner', "button.textContent.trim() === '查看'", select(banner))
@@ -178,6 +198,9 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         panel.querySelector('.ar-node .ar-pill-agent')?.textContent === '外部 Agent 推导 · 未核实' &&
         !${select(otherSessions)}.open
     })()`))
+    assert.equal(await evaluate(`${select(panel)}.innerText.includes('管理议题')`), false)
+    await until('clear unread badge while keeping the pending handoff', () => evaluate(`
+      !${select('.ar-tab-title .ar-tab-count')} && !!${select(banner)}`))
     await click('return to the scannable thread list', "button.textContent.trim() === '← 返回列表'", select(panel))
     await until('render list preview and member names', () => evaluate(`(() => {
       const card = ${select(panel + ' .ar-thread-card')}
@@ -365,6 +388,61 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     })
     const target = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
     await until('navigate to new session', () => evaluate(select(target) + '?.getClientRects().length > 0'))
+    await seedThreadList()
+    await click('open populated Relay list', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    const search = panel + ' input[type="search"]'
+    const filter = panel + ' .ar-thread-filters select'
+    const cards = panel + ' .ar-thread-card'
+    const cardCount = 'document.querySelectorAll(' + JSON.stringify(cards) + ').length'
+    async function searchFor(value) {
+      await until('show thread search', () => evaluate('!!' + select(search)))
+      await evaluate(`(() => {
+        const input = ${select(search)}
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)})
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+    }
+    async function filterBy(value) {
+      await until('show thread status filter', () => evaluate('!!' + select(filter)))
+      await evaluate(`(() => {
+        const select = ${select(filter)}
+        select.value = ${JSON.stringify(value)}
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+    }
+    await searchFor('列表样例')
+    await until('render first 30 of 35 matching threads', () => evaluate(cardCount + ' === 30 && ' +
+      select(panel + ' .ar-thread-list-footer') + '?.innerText.includes("显示 30 / 35")'))
+    await click('show remaining threads', "button.textContent === '显示更多议题'", select(panel))
+    await until('render all 35 matches', () => evaluate(cardCount + ' === 35'))
+    await searchFor('列表样例 35')
+    await until('narrow to one thread', () => evaluate(cardCount + ' === 1'))
+    await click('open owned thread', "button.classList.contains('ar-thread-card') && button.innerText.includes('列表样例 35')", select(panel))
+    const management = panel + ' .ar-thread-head + details'
+    await until('show owner lifecycle controls', () => evaluate(`(() => {
+      const details = ${select(management)}
+      if (!details) return false
+      details.open = true
+      return true
+    })()`))
+    await click('end owned thread', "button.textContent === '结束议题'", select(panel))
+    await until('render ended status', () => evaluate(`${select(panel + ' .ar-thread-head')}?.innerText.includes('已结束')`))
+    await click('return to open threads', "button.textContent === '← 返回列表'", select(panel))
+    await until('hide ended thread from default list', () => evaluate(cardCount + ' === 0 && !!' + select(filter)))
+    await filterBy('resolved')
+    await click('find ended thread in status filter', "button.classList.contains('ar-thread-card') && button.innerText.includes('已结束')", select(panel))
+    await until('open owner management', () => evaluate(`(() => {
+      const details = ${select(management)}
+      if (!details) return false
+      details.open = true
+      return true
+    })()`))
+    await click('start archiving', "button.textContent === '归档议题'", select(panel))
+    await click('confirm archive', "button.textContent === '确认归档'", select(panel))
+    await until('render read-only archive', () => evaluate(`${select(panel + ' .ar-thread-head')}?.innerText.includes('已归档') && !${select(panel + ' .ar-note-form')}`))
+    await click('reopen from archive', "button.textContent === '重新开启'", select(panel))
+    await until('restore the reply composer', () => evaluate(`${select(panel + ' .ar-thread-head')}?.innerText.includes('进行中') && !!${select(panel + ' .ar-note-form')}`))
+    console.log('PASS 35-thread search, visible row batching, and owner end/archive/reopen')
     assert.equal(exceptions.length, 0, 'Uncaught browser exceptions')
     assert.equal(problems.filter(problem => /agent-relay|slots? .*not declared|missing service|skip.*incompatible|incompatible.*skip/i.test(problem)).length, 0,
       'DSH plugin service errors')
@@ -393,7 +471,10 @@ await withScratch('relay-web-smoke-', async temporary => {
   }
   try {
     const tarball = await pack(temporary)
-    const relay = launch(process.execPath, ['packages/server/dist/main.js'], {
+    const { version, sha256, dshVersion } = tarball
+    const previous = process.env.RELAY_SMOKE_PREVIOUS_TARBALL
+    const releaseFixture = 'data:text/javascript,' + encodeURIComponent('(' + installReleaseFixture + ')(' + JSON.stringify({ version, sha256, dshVersion }) + ')')
+    const relay = launch(process.execPath, ['--import', releaseFixture, 'packages/server/dist/main.js'], {
       HOST: '127.0.0.1', PORT: '0', SQLITE_PATH: ':memory:', STORAGE_ROOT: join(temporary, 'storage'),
       AUTH_MODE: 'local', LOCAL_TEAM_PASSCODE: '', LOCAL_ALLOW_SELF_REGISTER: 'true', LOCAL_USERS: 'smoke_a:Smoke A,smoke_b:Smoke B,smoke_c:Smoke C',
       DEV_AUTH_BYPASS: 'false', COOKIE_SECURE: 'false', WEB_DIST_DIR: '',
@@ -403,10 +484,11 @@ await withScratch('relay-web-smoke-', async temporary => {
     const owner = await seed(origin, 'smoke_a')
     const colleague = await seed(origin, 'smoke_b')
     const recipient = await seed(origin, 'smoke_c')
-    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', tarball.path, '--ignore-scripts'])
+    const installPath = previous ? resolve(previous) : tarball.path
+    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', installPath, '--ignore-scripts'])
     const installed = await Promise.race([install.result, delay(180_000, { code: 'timeout' }, { signal: exitAbort.signal, ref: false })])
     assert.equal(installed.code, 0, 'DSH plugin add failed: ' + install.logs.split('\n').slice(-12).map(safe).join('\n'))
-    console.log('PASS isolated tarball install SHA-256 ' + tarball.sha256)
+    console.log('PASS isolated tarball install SHA-256 ' + createHash('sha256').update(await readFile(installPath)).digest('hex'))
     const web = launch('dsh', ['web', '--host', '127.0.0.1', '--port', '0', '--no-open'], { DEEPSEEK_BASE_URL: origin })
     const [, launchUrl] = await wait(web, /dsh web: (http:\/\/127\.0\.0\.1:\d+\/[^\s]*)/)
     const webOrigin = new URL(launchUrl).origin
@@ -454,6 +536,9 @@ await withScratch('relay-web-smoke-', async temporary => {
     }
     const session = await createSession('A')
     assert.equal((await call('status', session)).user.id, owner.user.id)
+    const update = await call('checkPluginUpdate', session)
+    assert.equal(update.installedVersion, previous ? '0.3.3' : version)
+    assert.equal(update.update?.version, previous ? version : undefined)
     assert.equal((await call('listThreads', session)).users.length, 3)
     assert.deepEqual((await call('getSessionTurns', session)).turns, [])
     const catalog = await call('list', session, 'skills')
@@ -519,7 +604,17 @@ await withScratch('relay-web-smoke-', async temporary => {
       assert.equal(files[0].suggestedReplace?.modified, true)
       assert.equal(files[0].suggestedReplace.versionNo, 1)
     }
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited)
+    async function seedThreadList() {
+      for (let index = 1; index <= 35; index++) {
+        const response = await fetch(origin + '/api/v1/threads', { method: 'POST', signal: timeout(),
+          headers: { Authorization: 'Bearer ' + colleague.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+          body: JSON.stringify({ title: '列表样例 ' + String(index).padStart(2, '0') }) })
+        assert.equal(response.status, 201)
+        await response.text()
+      }
+    }
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList)
+    if (previous) return
     const files = await call('getThreadFiles', { ...b, threadId: receipt.thread.id })
     assert.equal(files.items.find(file => file.filename === 'relay fixture.txt').versionNo, 2)
     const detail = await call('getThreadDetail', { ...b, threadId: receipt.thread.id })

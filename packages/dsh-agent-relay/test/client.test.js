@@ -35,8 +35,25 @@ test('client keeps draft trays separate and only acknowledges successful compose
   services.editDraft('a', null)
   assert.equal(services.draftFor('a').attachments.length, 0)
   assert.equal(services.draftFor('b').refs.length, 1)
+  services.navigation.set('b', { threadId: 'old-account-thread' })
   events.get('connection/reset')()
   assert.equal(services.draftFor('b').refs.length, 0)
+  assert.equal(services.navigation.size, 0)
+})
+
+test('message center starts a fresh view when the Relay account changes', async () => {
+  const source = await readFile(new URL('../src/client/center.js', import.meta.url), 'utf8')
+  const Center = runInNewContext(source + '\nCenter', { h: (type, props) => ({ type, props }) })
+  let summary = { configured: true, user: { id: 'account-a' } }
+  const services = { usePoll: () => summary }
+  const render = () => Center({ services, sessionId: 'session' }).props.key
+  assert.equal(render(), 'account-a')
+  summary = { configured: true, user: { id: 'account-a' }, totalUnreadThreads: 2 }
+  assert.equal(render(), 'account-a')
+  summary = {}
+  assert.equal(render(), '')
+  summary = { configured: true, user: { id: 'account-b' } }
+  assert.equal(render(), 'account-b')
 })
 
 test('current files, history and node cards download exact bytes through the host and save the selected version', async () => {

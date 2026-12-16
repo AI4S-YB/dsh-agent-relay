@@ -4,7 +4,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import {
   addMembersSchema, appendNodeSchema, attachmentContentDisposition, createThreadSchema, listNodesQuerySchema,
-  listThreadFilesQuerySchema, listThreadsQuerySchema, markReadSchema, parseFilenameHeader, syncSummaryQuerySchema, updateThreadSchema,
+  listThreadFilesQuerySchema, listThreadsQuerySchema, markReadSchema, parseFilenameHeader, sessionSyncQuerySchema, syncSummaryQuerySchema, updateThreadSchema,
   uploadFileHeadersSchema,
 } from '@local/agent-relay-shared'
 import type { NodeFile } from '@local/agent-relay-shared'
@@ -16,6 +16,7 @@ import { openDatabase } from './database.js'
 import type { RelayDatabase } from './database.js'
 import { ApiError, idempotencyKey, invalid, jsonInput, notFound, parse, unauthorized } from './http.js'
 import { idempotent } from './idempotency.js'
+import { createPluginReleaseCheck } from './plugin-release.js'
 import { fileTooLarge, LocalDiskStorageDriver } from './storage.js'
 import type { StorageDriver } from './storage.js'
 import { RelayStore } from './store.js'
@@ -30,6 +31,7 @@ export function createApp(config: Config, options: {
   const store = new RelayStore(db, config)
   const app = new Hono<RelayEnv>()
   const reportError = options.reportError ?? (error => console.error(error))
+  const pluginRelease = createPluginReleaseCheck(config.pluginReleaseToken, fetch, reportError)
   try {
     const auth = createAuthProvider(db, config)
     auth.mount(app)
@@ -199,6 +201,11 @@ export function createApp(config: Config, options: {
     const filter = threadIds === undefined ? undefined : new Set(threadIds.split(',').map(id => id.trim()).filter(Boolean))
     return c.json(store.syncSummary(c.get('user').id, filter))
   })
+  app.get('/api/v1/sync/session-summary', c => {
+    const { threadId, sinceSeq } = parse(sessionSyncQuerySchema, c.req.query())
+    return c.json(db.transaction(() => store.sessionSyncSummary(c.get('user').id, threadId, sinceSeq))())
+  })
+  app.get('/api/v1/plugin-release', async c => c.json({ release: await pluginRelease() }))
   if (config.webDistDir) {
     app.all('/api/*', () => { throw notFound() })
     app.all('/auth/*', () => { throw notFound() })

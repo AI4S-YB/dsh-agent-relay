@@ -8,6 +8,7 @@ export interface Config {
   sqlitePath: string
   storageRoot: string
   webDistDir?: string
+  pluginReleaseToken?: string
   maxFileBytes: number
   stageTtlMs: number
   gcIntervalMs: number
@@ -51,6 +52,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sqlitePath: env.SQLITE_PATH === ':memory:' ? ':memory:' : resolve(env.SQLITE_PATH ?? 'data/relay.sqlite'),
     storageRoot: resolve(env.STORAGE_ROOT ?? 'data/files'),
     webDistDir: env.WEB_DIST_DIR ? resolve(env.WEB_DIST_DIR) : undefined,
+    pluginReleaseToken: env.RELAY_PLUGIN_RELEASE_TOKEN || undefined,
     maxFileBytes: integer(env.MAX_FILE_BYTES, 100 * 1024 * 1024, 'MAX_FILE_BYTES', 1, Number.MAX_SAFE_INTEGER),
     stageTtlMs: integer(env.STAGE_TTL_MS, 86400000, 'STAGE_TTL_MS', 1, 8640000000000000 - Date.now()),
     gcIntervalMs: integer(env.GC_INTERVAL_MS, 900000, 'GC_INTERVAL_MS', 0, 2147483647),

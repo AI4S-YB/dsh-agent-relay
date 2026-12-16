@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { clientFile, renderClient } from './build-client.mjs'
@@ -26,15 +26,18 @@ export async function withScratch(prefix, run) {
 }
 
 export async function pack(destination) {
-  const result = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', destination], {
-    cwd: directory, encoding: 'utf8', env: { ...process.env, npm_config_cache: join(destination, 'npm') }, timeout: 30_000,
-  }))[0]
+  const result = await withScratch('relay-npm-', cache => JSON.parse(execFileSync('npm',
+    ['pack', '--ignore-scripts', '--json', '--pack-destination', destination], {
+      cwd: directory, encoding: 'utf8', env: { ...process.env, npm_config_cache: cache }, timeout: 30_000,
+    }))[0])
   const path = join(destination, result.filename)
   const content = await readFile(path)
   const sha256 = createHash('sha256').update(content).digest('hex')
   assert.equal(result.integrity, 'sha512-' + createHash('sha512').update(content).digest('base64'))
   const extract = file => execFileSync('tar', ['-xOzf', path, 'package/' + file], { encoding: 'utf8' })
   const manifest = JSON.parse(extract('package.json'))
+  assert.equal(manifest.name, packageId)
+  assert.equal(result.filename, 'local-dsh-agent-relay-' + manifest.version + '.tgz')
   for (const scope of [manifest.dependencies, manifest.peerDependencies, manifest.optionalDependencies]) {
     assert.ok(Object.entries(scope ?? {}).every(([dep, version]) => !dep.startsWith('@local/') && !version.startsWith('workspace:')))
   }
@@ -42,13 +45,13 @@ export async function pack(destination) {
   assert.equal(extract('cordis.patch.yml'), expectedPatch)
   assert.ok(extract('src/host/protocol.js').includes('renderRelayContextEnvelope'))
   for (const skill of skills) assert.match(extract('skills/' + skill + '/SKILL.md'), new RegExp('^---\nname: ' + skill + '\n'))
-  return { path, sha256 }
+  return { path, sha256, version: manifest.version, dshVersion: manifest.engines.dsh }
 }
 
 export async function validate() {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
   assert.equal(manifest.name, packageId)
-  assert.equal(manifest.version, '0.3.2')
+  assert.match(manifest.version, /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/)
   assert.equal(manifest.engines.dsh, '0.3.0-rc.1')
   for (const name of ['dsh-credentials', 'dsh-tools']) {
     assert.equal(manifest.dependencies['@deepseek-ai/' + name], manifest.engines.dsh)
@@ -62,7 +65,7 @@ export async function validate() {
   assert.ok(inject.includes('typert'))
   const tools = []
   const commands = []
-  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 24) },
+  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 27) },
     tools: { guard() {}, register: tool => tools.push(tool.name) }, commands: { register: command => commands.push(command.name) } })
   assert.deepEqual(tools, ['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
   assert.deepEqual(commands, ['relay-status', 'relay-sync'])
@@ -88,4 +91,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const { sha256 } = await pack(directory)
     console.log('PASS self-contained tarball SHA-256 ' + sha256)
   })
+  if (process.argv.includes('--release')) {
+    const output = process.argv[process.argv.indexOf('--release') + 1]
+    assert.ok(output, 'Provide a release output directory')
+    const destination = resolve(output)
+    await mkdir(destination, { recursive: true })
+    const { path, ...manifest } = await pack(destination)
+    const updateFile = join(destination, 'dsh-agent-relay-update.json')
+    await writeFile(updateFile, JSON.stringify(manifest, null, 2) + '\n')
+    console.log(path + '\n' + updateFile)
+  }
 }

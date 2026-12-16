@@ -153,6 +153,15 @@ export const syncThreadSchema = z.strictObject({
 export const syncSummarySchema = z.strictObject({
   totalUnreadThreads: cursor, totalUnreadNodes: cursor, threads: z.array(syncThreadSchema),
 })
+export const sessionSyncQuerySchema = z.strictObject({ threadId: id, sinceSeq: querySeq })
+export const sessionSyncSummarySchema = syncSummarySchema.extend({
+  pending: z.strictObject({ count: cursor, latestNode: nodeSummarySchema.nullable() }),
+})
+export const pluginReleaseSchema = z.strictObject({
+  version: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/),
+  dshVersion: z.string().max(100).regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/),
+  sha256,
+})
 export const errorResponseSchema = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
 })
