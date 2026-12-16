@@ -105,8 +105,6 @@ summary:focus-visible { outline-offset: -2px; }
 .auth-card .error, .auth-card .error + button { margin-top: .75rem; }
 .auth-submit { margin-top: .25rem; justify-content: space-between; }
 .field-hint { margin-top: -.45rem; }
-.quick-users { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: -.3rem; }
-.quick-users .button { font-family: ui-monospace, monospace; font-size: .77rem; }
 
 .workspace { display: grid; grid-template-columns: clamp(280px, 28vw, 390px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100dvh; }
 .topbar { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .45rem 1.25rem; padding: .65rem 1.25rem; border-bottom: 1px solid var(--line); background: var(--paper); }

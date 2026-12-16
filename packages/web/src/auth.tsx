@@ -37,9 +37,6 @@ export function SignIn({ mode, onLogin }: { mode: AuthMode; onLogin: (user: User
         <fieldset className="stack auth-fields" disabled={busy}>
           <label>用户名<input name="username" autoComplete="username" required value={username}
             onChange={event => setUsername(event.target.value)} maxLength={64} pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]{0,63}" /></label>
-          <div className="quick-users" aria-label="试用账号">
-            {['leader_a', 'member_b', 'member_c'].map(name => <button type="button" key={name} className="button" onClick={() => setUsername(name)}>{name}</button>)}
-          </div>
           <label>显示名称（可选）<input name="displayName" autoComplete="nickname" /></label>
           {mode.allowSelfRegister && <p className="muted field-hint">自定义用户名首次登录时会创建账号。</p>}
           {mode.passcodeRequired && <label>团队口令<input name="passcode" type="password" autoComplete="current-password" required /></label>}
