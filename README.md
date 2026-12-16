@@ -4,6 +4,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 
 ## 文档
 
+- 安装与使用指引（v0.3.1）：[GUIDE.md](./GUIDE.md)
 - 设计文档（v0.3）：[DESIGN.md](./DESIGN.md)
 
 ## 本地运行
