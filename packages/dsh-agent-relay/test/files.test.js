@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import test from 'node:test'
 import { withScratch } from '../scripts/check.mjs'
 import { browserStaging, inspectTrayFiles, listWorkspaceDir, saveFiles } from '../src/host/files.js'
@@ -27,10 +27,10 @@ test('workspace sync upgrades untouched files, preserves edits and separates sam
     const path = first.localPath
     assert.equal(first.location, 'workspace')
     assert.equal(basename(path), '报告.xlsx')
-    assert.ok(dirname(path).startsWith(join(cwd, 'relay-files') + '/'))
+    assert.ok(dirname(path).startsWith(join(cwd, 'relay-files') + sep))
     assert.equal(await readFile(join(cwd, '.gitignore'), 'utf8'), 'existing')
     assert.equal(await readFile(join(cwd, 'relay-files', '.gitignore'), 'utf8'), '*\n')
-    assert.equal((await stat(path)).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
     const inspect = async () => (await inspectTrayFiles(root, [path], cwd, thread.id, signal))[0].suggestedReplace
     assert.equal((await inspect()).unchanged, true)
     assert.equal((await save(revision(2))).localPath, path)
@@ -48,7 +48,7 @@ test('workspace sync upgrades untouched files, preserves edits and separates sam
     const long = await save(revision(1, 'long', '汉'.repeat(120) + '.xlsx'))
     assert.match(long.localPath, /\.xlsx$/)
     assert.ok(Buffer.byteLength(basename(long.localPath)) <= 240)
-    assert.equal((await stat(join(root, 'index', thread.id + '.json'))).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') assert.equal((await stat(join(root, 'index', thread.id + '.json'))).mode & 0o777, 0o600)
   }))
 
 test('unsafe workspaces fall back to verified private cache, with no symlink traversal or cache overwrite', () =>
@@ -148,5 +148,29 @@ test('legacy session links migrate separately, retaining each monotone cursor', 
     await Promise.all([links.write('a', { ...link, syncedSeq: 1 }), createLinks(dir).write('../b', { ...link, syncedSeq: 2 })])
     assert.equal((await links.read('a')).syncedSeq, 4)
     assert.equal((await links.read('../b')).syncedSeq, 2)
-    assert.equal((await stat(join(dir, 'links', sessionKey('../b') + '.json'))).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') assert.equal((await stat(join(dir, 'links', sessionKey('../b') + '.json'))).mode & 0o777, 0o600)
+  }))
+
+test('session metadata survives reopening and rejects invalid data, links and unsafe Unix modes', () =>
+  withScratch('private-links-', async dir => {
+    const root = join(dir, '本地资料')
+    const link = { threadId: thread.id, threadTitle: thread.title, syncedSeq: 5, localDir: root }
+    const path = join(root, 'links', sessionKey('session') + '.json')
+    const read = () => createLinks(root).read('session')
+    assert.equal(await read(), undefined)
+    const saved = await createLinks(root).write('session', link)
+    assert.deepEqual(await read(), saved)
+    if (process.platform !== 'win32') {
+      await chmod(path, 0o644)
+      await assert.rejects(read, { code: 'unsafe_session_links' })
+      await chmod(path, 0o600)
+    }
+    for (const text of ['{', '{}']) {
+      await writeFile(path, text)
+      await assert.rejects(read, { code: 'invalid_session_links' })
+      assert.equal(await readFile(path, 'utf8'), text)
+    }
+    const pointer = join(root, 'links', sessionKey('pointer') + '.json')
+    await symlink(root, pointer, process.platform === 'win32' ? 'junction' : 'dir')
+    await assert.rejects(createLinks(root).read('pointer'), { code: 'unsafe_session_links' })
   }))

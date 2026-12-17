@@ -9,6 +9,9 @@ window.__ModuleLoader__.load({
     const packageId = '@local/dsh-agent-relay'
     const panelKind = 'agent-relay'
     const errors = {
+      invalid_session_links: '本地会话关联或附件索引读取失败，请备份后检查文件内容。',
+      unsafe_session_links: '本地会话关联或附件索引的文件类型或权限不安全，请检查链接和访问权限。',
+      session_links_access_denied: '无法访问本地会话关联或附件索引，请检查文件目录权限。',
       stage_expired: 'stage_expired · 暂存附件已过期，请重新预览并上传。', audience_changed: '议题成员已变更，请核对收件人并重新预览。',
       private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
       invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',

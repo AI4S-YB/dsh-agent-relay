@@ -1,0 +1,31 @@
+name: Windows Relay storage
+on:
+  push:
+    paths:
+      - 'packages/dsh-agent-relay/src/host/**'
+      - 'packages/dsh-agent-relay/test/files.test.js'
+      - '.github/workflows/relay-windows.yml'
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install isolated storage test dependency
+        shell: pwsh
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP 'relay-storage'
+          New-Item -ItemType Directory -Path $sandbox
+          Copy-Item -Recurse packages/dsh-agent-relay "$sandbox/plugin"
+          npm install --prefix "$sandbox" --ignore-scripts --no-audit --no-fund zod@4.6.7
+      - name: Verify session migration, private metadata and attachment index
+        shell: pwsh
+        run: |
+          node --test --test-name-pattern="legacy session links|session metadata|workspace sync upgrades" "$env:RUNNER_TEMP/relay-storage/plugin/test/files.test.js"

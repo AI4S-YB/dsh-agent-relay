@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { RelayError } from './api.js'
 
@@ -12,6 +12,7 @@ export const linkSchema = z.strictObject({
 export const sessionKey = id => createHash('sha256').update(id).digest('hex')
 const linksSchema = z.record(z.string(), linkSchema)
 const pendingWrites = new Map()
+const windows = process.platform === 'win32'
 
 export function serialize(key, run) {
   const previous = pendingWrites.get(key) ?? Promise.resolve()
@@ -25,8 +26,9 @@ export function serialize(key, run) {
 export async function privateDirectory(path, { recursive = false } = {}) {
   path = resolve(path)
   if (recursive && dirname(path) !== path) await privateDirectory(dirname(path), { recursive })
-  await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
-  if (!(await lstat(path)).isDirectory() || await realpath(path) !== path) throw new RelayError('unsafe_local_directory')
+  // Creating a drive root on Windows can fail with EPERM even when it exists.
+  if (dirname(path) !== path) await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
+  if (!(await lstat(path)).isDirectory() || relative(path, await realpath(path)) !== '') throw new RelayError('unsafe_local_directory')
   return path
 }
 
@@ -43,12 +45,24 @@ export async function atomicWrite(path, text) {
 export async function readPrivate(path, schema) {
   let handle
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = await handle.stat()
-    if (!info.isFile() || info.mode & 0o077) throw new RelayError('unsafe_session_links')
+    // Windows has no O_NOFOLLOW. Reject links before opening, then verify the
+    // opened file's identity with full-width file IDs before reading any data.
+    const entry = windows ? await lstat(path, { bigint: true }) : undefined
+    if (entry && !entry.isFile()) throw new RelayError('unsafe_session_links')
+    handle = await open(path, windows ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = await handle.stat({ bigint: true })
+    if (!info.isFile()) throw new RelayError('unsafe_session_links')
+    if (entry) {
+      // Windows access is governed by ACLs. Node's synthetic rw bits are not an ACL.
+      if (entry.dev !== info.dev || entry.ino !== info.ino) throw new RelayError('unsafe_session_links')
+    } else if (info.mode & 0o077n) throw new RelayError('unsafe_session_links')
     return schema.parse(JSON.parse(await handle.readFile('utf8')))
   } catch (error) {
-    if (error.code !== 'ENOENT') throw new RelayError('invalid_session_links')
+    if (!handle && error.code === 'ENOENT') return
+    if (error instanceof RelayError) throw error
+    if (error.code === 'ELOOP') throw new RelayError('unsafe_session_links')
+    if (['EACCES', 'EPERM'].includes(error.code)) throw new RelayError('session_links_access_denied')
+    throw new RelayError('invalid_session_links')
   } finally { await handle?.close() }
 }
 
