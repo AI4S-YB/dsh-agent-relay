@@ -447,6 +447,27 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await click('reopen from archive', "button.textContent === '重新开启'", select(panel))
     await until('restore the reply composer', () => evaluate(`${select(panel + ' .ar-thread-head')}?.innerText.includes('进行中') && !!${select(panel + ' .ar-note-form')}`))
     console.log('PASS 35-thread search, visible row batching, and owner end/archive/reopen')
+    const pollNow = () => evaluate("window.dispatchEvent(new Event('focus'))")
+    const composer = target + ' [contenteditable=true]'
+    const unreadBadge = '.ar-tab-title .ar-tab-count'
+    const cursor = (await link(targetSessionId)).syncedSeq
+    await appendHandoff(5, 'Dismiss this handoff')
+    await pollNow()
+    await until('show incoming handoff and unread badge before dismissal', () => evaluate(
+      select(banner) + "?.textContent.includes('#5 Smoke A：') && !!" + select(unreadBadge)))
+    const before = await evaluate('[' + select(composer) + '?.textContent, ' + select(unreadBadge) + '?.textContent]')
+    await click('dismiss the current progress hint', "button.getAttribute('aria-label') === '关闭本次进展提示'", select(banner))
+    await until('hide dismissed progress hint', () => evaluate('!' + select(banner)))
+    assert.deepEqual(await evaluate('[' + select(composer) + '?.textContent, ' + select(unreadBadge) + '?.textContent]'), before)
+    assert.equal((await link(targetSessionId)).syncedSeq, cursor)
+    await pollNow()
+    await click('return to the list after dismissal', "button.textContent.trim() === '← 返回列表'", select(panel))
+    await until('reopen the thread list without the dismissed hint', () => evaluate('!' + select(banner) + ' && !!' + select(search)))
+    await appendHandoff(6, 'Show a new hint for this handoff')
+    await pollNow()
+    await until('show the new handoff after dismissal', () => evaluate(select(banner) + "?.textContent.includes('#6 Smoke A：')"))
+    console.log('PASS closing progress preserves unread badge, composer and cursor, and a later handoff shows a new hint')
+
     assert.equal(exceptions.length, 0, 'Uncaught browser exceptions')
     assert.equal(problems.filter(problem => /agent-relay|slots? .*not declared|missing service|skip.*incompatible|incompatible.*skip/i.test(problem)).length, 0,
       'DSH plugin service errors')

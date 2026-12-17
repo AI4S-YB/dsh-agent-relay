@@ -245,8 +245,11 @@ function useJob() {
 function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock = false }) {
   const job = useJob()
   const { configured, linked } = summary
-  if (!configured || !(linked?.behindCount > 0)) return null
-  const latest = linked.latestNode
+  const latest = linked?.latestNode
+  const key = configured && linked && latest &&
+    JSON.stringify([summary.serverUrl, summary.user?.id, sessionId, linked.threadId])
+  const dismissedThrough = services.useDismissedProgress(key)
+  if (!configured || !(linked?.behindCount > 0) || (latest && dismissedThrough >= latest.seq)) return null
   function sync(deliver) {
     job.run(async signal => {
       const span = deliver === 'draft' ? inputActions?.captureInsertion?.() : undefined
@@ -261,7 +264,10 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
       (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
     button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
     button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
-    button('查看', () => onView(linked.threadId), { className: 'ar-btn-ghost' })),
+    button('查看', () => onView(linked.threadId), { className: 'ar-btn-ghost' }),
+    key ? button('关闭', () => services.dismissProgress(key, latest.seq), {
+      'aria-label': '关闭本次进展提示', className: 'ar-btn-ghost', disabled: job.busy,
+    }) : null),
     notice(job.error, true))
 }
 
@@ -275,6 +281,31 @@ function createClientServices(ctx) {
   const navigation = new Map()
   const drafts = new Map()
   const saved = new Map()
+  const dismissedProgress = new Map()
+  const progressListeners = new Set()
+  const progressStorageKey = key => packageId + '/dismissed-progress/' + key
+  function dismissedThrough(key) {
+    if (!key) return 0
+    if (dismissedProgress.has(key)) return dismissedProgress.get(key)
+    try {
+      const seq = Number(window.sessionStorage.getItem(progressStorageKey(key)))
+      return Number.isSafeInteger(seq) && seq > 0 ? seq : 0
+    } catch { return 0 }
+  }
+  function subscribeProgress(listener) {
+    progressListeners.add(listener)
+    return () => progressListeners.delete(listener)
+  }
+  function useDismissedProgress(key) {
+    return React.useSyncExternalStore(subscribeProgress, () => dismissedThrough(key))
+  }
+  function dismissProgress(key, seq) {
+    if (seq <= dismissedThrough(key)) return
+    dismissedProgress.set(key, seq)
+    try { window.sessionStorage.setItem(progressStorageKey(key), String(seq)) }
+    catch { /* Keep the dismissal in memory if the browser blocks storage. */ }
+    for (const listener of progressListeners) listener()
+  }
   const draftListeners = new Set()
   const initial = { kind: 'new', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
     locked: '', assumptions: '', ruledOut: '', supersedes: '', ask: '', pick: {} }
@@ -514,13 +545,14 @@ function createClientServices(ctx) {
       listeners.clear()
       navigation.clear()
       draftListeners.clear()
+      progressListeners.clear()
       clearDrafts()
     }
   })
   return { call, updatePlugin, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
     showSaved(id, files) { saved.set(id, files) },
     reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
-    refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation,
+    refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation, useDismissedProgress, dismissProgress,
     open(sessionId = activeSession(), threadId) {
       if (!sessionId || sessionId !== activeSession()) return
       if (threadId) navigation.set(sessionId, { threadId })

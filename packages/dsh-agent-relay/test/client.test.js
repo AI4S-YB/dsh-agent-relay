@@ -41,6 +41,37 @@ test('client keeps draft trays separate and only acknowledges successful compose
   assert.equal(services.navigation.size, 0)
 })
 
+test('closing progress hides both banners until a newer pending handoff in the same session', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const stored = new Map()
+  const window = { sessionStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) } }
+  const React = { useRef: current => ({ current }), useState: value => [value, () => {}], useEffect() {},
+    useSyncExternalStore: (_, read) => read() }
+  const h = (tag, props, ...children) => ({ tag, props, children })
+  const { DeltaBanner, createClientServices } = runInNewContext(source + '\n;({ DeltaBanner, createClientServices })',
+    { AbortController, React, h, window })
+  const context = { sidebarRight: { mounted: {} }, sessions: {}, effect() {}, on() {},
+    connection: { rpc: { call() { assert.fail('Closing a banner must not make an RPC') } } } }
+  let services = createClientServices(context)
+  const latestNode = { seq: 2, authorDisplayName: 'A', preview: 'New handoff' }
+  const linked = { threadId: 'thread-a', title: 'Thread', behindCount: 1, latestNode }
+  const summary = { configured: true, serverUrl: 'https://relay.example', user: { id: 'a' }, linked }
+  const render = props => DeltaBanner({ services, sessionId: 'session-a', summary,
+    onView() { assert.fail('Closing a banner must not navigate') }, ...props })
+  const close = render().children[1].children.find(item => item?.props?.['aria-label'] === '关闭本次进展提示')
+  close.props.onClick()
+  assert.equal(render(), null)
+  assert.equal(render({ dock: true }), null)
+  assert.equal(render({ summary: { ...summary, linked: { ...linked, latestSeq: 3 } } }), null)
+  services = createClientServices(context)
+  assert.equal(render(), null, 'A reload in the same tab preserves the dismissal')
+  assert.ok(render({ sessionId: 'session-b' }))
+  assert.ok(render({ summary: { ...summary, user: { id: 'b' } } }))
+  assert.ok(render({ summary: { ...summary, serverUrl: 'https://other.example' } }))
+  assert.ok(render({ summary: { ...summary, linked: { ...linked, threadId: 'thread-b' } } }))
+  assert.ok(render({ summary: { ...summary, linked: { ...linked, latestNode: { ...latestNode, seq: 4 } } } }))
+})
+
 test('native plugin update RPC survives client teardown', async () => {
   const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
   const calls = []

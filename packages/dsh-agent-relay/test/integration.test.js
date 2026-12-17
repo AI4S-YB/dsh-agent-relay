@@ -338,8 +338,9 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.deepEqual(onlyNote.downloadedFiles.map(row => row.fileId), [v2.node.files[0].id])
       assert.doesNotMatch(await readFile(join(onlyNote.localDir, 'envelope.json'), 'utf8'), /private\.txt|private note/)
       const tools = new Map()
-      registerBusinessTools({ agents, on() {}, effect: register => register(), commands: { register() {} },
-        tools: { guard() {}, register: tool => tools.set(tool.name, tool) } }, runtime, tool => tool)
+      const toolHooks = new Map()
+      registerBusinessTools({ agents, on: (name, hook) => toolHooks.set(name, hook), effect: register => register(),
+        commands: { register() {} }, tools: { guard() {}, register: tool => tools.set(tool.name, tool) } }, runtime, tool => tool)
       const pull = () => tools.get('relay_pull_thread').execute({ mode: 'delta' }, { agent: agents.get('source'), signal: signal() })
       const firstPull = await pull()
       assert.match(firstPull.result.envelopeText, /<node seq="5"/)
@@ -458,6 +459,64 @@ test('real Relay REST integration covers confirmations, file verification, full/
         await writeFile(cache, Buffer.alloc(binary.length, 9))
         await assert.rejects(read({ downloadId: changed.downloadId }), { code: 'attachment_changed' })
         await assert.rejects(prepare('binary.bin'), { code: 'attachment_checksum_mismatch' })
+      })
+
+      await t.test('agent sends an encoded draft with eight excerpts and a 52.7 KiB attachment after approval', async () => {
+        const sessionId = 'multi-excerpt-test'
+        const agent = { id: sessionId, session: { id: sessionId } }
+        agents.set(sessionId, agent)
+        const initial = await call('prepareHandoff', { sessionId, draft: { kind: 'new',
+          title: 'Eight-excerpt test', memberIds: [userB.user.id], packet: { schemaVersion: 1, conclusion: 'Test only' } } })
+        const { thread } = await call('commitHandoff', { sessionId, confirmationCode: initial.confirmationCode })
+        const attachment = join(workspace, '需求测试.md')
+        const content = Buffer.from('# Test requirements\n\n'.padEnd(54007, 'x'))
+        await writeFile(attachment, content)
+        const excerpts = [671, 26, 368, 10, 137, 336, 11, 1637].map((length, index) => ({
+          speaker: index % 2 ? 'agent' : 'human', sourceTurnSeq: index + 1, label: '原话 ' + (index + 1),
+          content: ('第' + (index + 1) + '条\n测试 [引用] "原话"\\尾 ').padEnd(length, '例').slice(0, length),
+        }))
+        const draft = { kind: 'append', threadId: thread.id,
+          packet: { schemaVersion: 1, conclusion: '八条摘录一次提交', excerpts },
+          attachments: [{ path: attachment }] }
+        const name = 'relay_send_handoff'
+        const invoke = argumentsDraft => ({
+          name, agent, token: {}, signal: signal(), arguments: { draft: argumentsDraft },
+        })
+        const prepare = exec => toolHooks.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' }))
+        const execute = exec => tools.get(name).execute(exec.arguments, exec)
+        const detail = () => call('getThreadDetail', { sessionId, threadId: thread.id })
+        // Match the Session log transport: decode the arguments once, then leave draft to the tool.
+        const loggedArguments = JSON.stringify({ draft: JSON.stringify(draft) })
+        const encodedDraft = JSON.parse(loggedArguments).draft
+        const invalidAttachments = { ...draft, attachmentPaths: [attachment] }
+        for (const invalid of [
+          '{', 'null', '[]', JSON.stringify(encodedDraft), invalidAttachments, JSON.stringify(invalidAttachments),
+          JSON.stringify({ ...draft, packet: { ...draft.packet, excerpts: [{ ...excerpts[0], speaker: 'invalid' }] } }),
+        ]) {
+          const exec = invoke(invalid)
+          assert.deepEqual(await prepare(exec), { kind: 'deny', reason: '无法准备交接（invalid_input）。' })
+          await assert.rejects(execute(exec), { code: 'confirmation_expired' })
+        }
+        assert.equal((await detail()).thread.latestSeq, 1)
+        const objectCall = invoke(draft)
+        assert.equal((await prepare(objectCall)).kind, 'ask')
+        toolHooks.get('tools/result')(objectCall)
+
+        const exec = invoke(encodedDraft)
+        const approval = await prepare(exec)
+        assert.equal(approval.kind, 'ask')
+        assert.match(approval.reason, /摘录：8 条/)
+        assert.match(approval.reason, /54007 B/)
+        assert.equal((await detail()).thread.latestSeq, 1)
+        const { result } = await execute(exec)
+        assert.deepEqual([result.threadId, result.seq, result.attachments], [thread.id, 2, 1])
+        const { nodes } = await detail()
+        assert.deepEqual(nodes[1].packet.excerpts, excerpts)
+        assert.equal(nodes[1].files[0].filename, '需求测试.md')
+        const response = await fetch(origin + '/api/v1/files/' + nodes[1].files[0].id + '/download',
+          { headers: { Authorization: 'Bearer ' + userB.token }, signal: signal() })
+        assert.equal(response.status, 200)
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), content)
       })
     } finally {
       await Promise.all([close(relay), close(candidate)])

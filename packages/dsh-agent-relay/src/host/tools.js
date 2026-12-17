@@ -11,6 +11,18 @@ const checked = (schema, input) => {
   return result.data
 }
 
+function parseToolDraft(draft) {
+  // Some tool callers encode the nested draft object as a JSON string.
+  if (typeof draft === 'string') {
+    try { draft = JSON.parse(draft) }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      throw new RelayError('invalid_input')
+    }
+  }
+  return checked(handoffDraft, draft)
+}
+
 export function registerBusinessTools(ctx, runtime, defineTool) {
   const approvals = new WeakMap()
   const session = exec => {
@@ -23,7 +35,7 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
     if (!exec.token) return { kind: 'deny', reason: '无法确认当前工具调用。' }
     try {
       session(exec)
-      const plan = await runtime.prepare(exec.agent, checked(handoffDraft, exec.arguments.draft), exec.signal)
+      const plan = await runtime.prepare(exec.agent, parseToolDraft(exec.arguments.draft), exec.signal)
       approvals.set(exec.token, plan)
       const { title, recipients, conclusion, excerptsCount, attachments, refs, privacyNotice } = plan.preview
       return { kind: 'ask', reason: [
@@ -54,7 +66,7 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
         memberIds: members.map(member => member.userId), latestSeq })), users: users.map(({ id, username, displayName }) => ({ id, username, displayName })) }
     }],
     [writeTool, '经用户审批后新建议题或追加交接。提供要分享的结论、摘录及明确允许上传的本机文件。', {
-      draft: description('json', '草稿：kind 为 new（title、memberIds）或 append（threadId、replyToSeq、mentions）。packet 为 HandoffPacketV1。使用 attachments: [{ path, replacesFileId?, note? }] 或旧 attachmentPaths，二选一。packet.refs: [{ path, host?, label?, note? }] 仅引用路径。', true),
+      draft: description('json', '草稿对象：kind 为 new（title、memberIds）或 append（threadId、replyToSeq、mentions）。packet 为 HandoffPacketV1。使用 attachments: [{ path, replacesFileId?, note? }] 或旧 attachmentPaths，二选一。packet.refs: [{ path, host?, label?, note? }] 仅引用路径。', true),
     }, async (_args, exec) => {
       const plan = approvals.get(exec.token)
       approvals.delete(exec.token)

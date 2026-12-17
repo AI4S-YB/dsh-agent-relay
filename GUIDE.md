@@ -1,6 +1,6 @@
-# Agent Relay v0.3.5 使用指引
+# Agent Relay v0.3.7 使用指引
 
-用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.3.5`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
+用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.3.7`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
 
 ## 一、核心概念（30 秒看懂）
 
@@ -24,7 +24,7 @@
    离线安装或 Git 不可用时，下载 Release 的 `.tgz` 并用实际绝对路径安装。
 
    ```sh
-   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.5.tgz --ignore-scripts
+   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.7.tgz --ignore-scripts
    ```
 
    维护者在仓库根目录用 pnpm `12.4.2` 安装依赖、构建和打包。
@@ -32,22 +32,22 @@
    ```sh
    pnpm install --no-frozen-lockfile
    pnpm --filter @local/dsh-agent-relay build
-   pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.5"
+   pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.7"
    ```
 
    在仓库根目录运行下面的命令，即可试用源码打出的包。
 
    ```sh
-   dsh plugin --profile web add "$PWD/.local/release/0.3.5/local-dsh-agent-relay-0.3.5.tgz" --ignore-scripts
+   dsh plugin --profile web add "$PWD/.local/release/0.3.7/local-dsh-agent-relay-0.3.7.tgz" --ignore-scripts
    ```
 
 3. **配置地址并绑定令牌。** 在 DSH 的 Relay 插件配置中填写「服务地址」和「主机文件目录」（`filesRoot`，默认 `~/agent-relay-files`，须在工作区外）。先点「测试连接」确认服务可达，再点「保存配置」。将个人令牌粘贴到 `AGENT_RELAY_TOKEN`，点「验证并绑定令牌」。测试未保存的新地址时只检查 `/healthz`，绑定成功后可确认连接账号。令牌由 DSH 凭据库保存。
 
 从 `0.3.3` 起，打开内嵌消息中心时会检查插件更新。通过 Git 安装 `0.3.5` 或更高版本后，面板顶部出现兼容新版时可点「立即更新」，由 DSH 安装并热重载。若面板提示重启，请重启 DSH。发布说明和 `.tgz` 下载仍可使用。`0.3.4` 及更早版本需先手动升级。
 
-维护者先将同次打包产出的 `.tgz` 和 `dsh-agent-relay-update.json` 上传到 GitHub Release 草稿，再发布为正式版。标签使用 `v` 加插件版本，例如 `v0.3.5`。Relay 服务每小时查询一次最新正式版，核对标签、包名和 GitHub 提供的 SHA-256，并读取标签指向的提交。发布后固定标签和资产。私有仓库在 Relay 服务端设置只读 `RELAY_PLUGIN_RELEASE_TOKEN`，下载者使用自己的 GitHub 仓库权限。更新检查按精确的 DSH 版本匹配。
+维护者先将同次打包产出的 `.tgz` 和 `dsh-agent-relay-update.json` 上传到 GitHub Release 草稿，再发布为正式版。标签使用 `v` 加插件版本，例如 `v0.3.7`。Relay 服务每小时查询一次最新正式版，核对标签、包名和 GitHub 提供的 SHA-256，并读取标签指向的提交。发布后固定标签和资产。私有仓库在 Relay 服务端设置只读 `RELAY_PLUGIN_RELEASE_TOKEN`，下载者使用自己的 GitHub 仓库权限。更新检查按精确的 DSH 版本匹配。
 
-安装前可用 `shasum -a 256 /path/to/local-dsh-agent-relay-0.3.5.tgz` 核对下载文件的摘要，期望值见同一 Release 的版本清单。
+安装前可用 `shasum -a 256 /path/to/local-dsh-agent-relay-0.3.7.tgz` 核对下载文件的摘要，期望值见同一 Release 的版本清单。
 
 <details>
 <summary>管理员的 Docker 部署和数据备份速查</summary>
@@ -105,7 +105,7 @@
 - **只取文件。** 在议题顶部「当前文件」、展开的「历史（N 版）」和节点流附件，都可点「下载」交给浏览器下载到本机。要在 DSH 工作区编辑，点「保存到工作区」（节点附件按钮叫「保存」）。文件落在 `<cwd>/relay-files/` 后，点「在 Files 中打开」。工作区不可写时可复制私有缓存路径。这些文件操作不会把资料发给 Agent。
 - **直接带入并对齐。** 点「带入当前会话并对齐」，将完整交接排入当前会话。Agent 按 `relay-consume` 的指引先做 Delta 对齐，即指出当前会话的冲突、已修订前提和缺口。同步只下载各系列最新可交接版本，历史版可按需保存。
 - **先看输入内容。** 点「放入输入框」，插件在成功插入后推进同步序号。需要 Agent 处理时，再手动发送。
-- **换会话或追进展。** 展开「其他会话（切换 / 新开）」，点「带入并切换到已有会话」或「新开会话带入」。会话已关联议题且有新交接时，提醒横条上的「一键同步增量（立即对齐）」只带入上次同步之后的交接进展。
+- **换会话或追进展。** 展开「其他会话（切换 / 新开）」，点「带入并切换到已有会话」或「新开会话带入」。会话已关联议题且有新交接时，提醒横条上的「一键同步增量（立即对齐）」只带入上次同步之后的交接进展。 点「关闭」可收起本次提示，未读数和同步进度会保留。同一标签页刷新后仍保持收起，收到新的待同步交接时会再次提醒。
 
 ### 4. B 回传 v2，C 同步新版
 
@@ -144,8 +144,8 @@
 
 | 用途 | 命令 |
 | --- | --- |
-| 构建、检查、打包 | `pnpm --filter @local/dsh-agent-relay build`、`pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.5"` |
-| 离线安装 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.5.tgz --ignore-scripts` |
+| 构建、检查、打包 | `pnpm --filter @local/dsh-agent-relay build`、`pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.7"` |
+| 离线安装 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.7.tgz --ignore-scripts` |
 | 查看 DSH 和插件版本 | `dsh --version`、`dsh plugin --profile web list @local/dsh-agent-relay` |
 | 检查服务 | `curl -f 'http://<relay-host>:8090/healthz'` |
 | 本地研发 | `pnpm typecheck`、`pnpm build`、`pnpm test`。构建后可运行 `pnpm --filter @local/dsh-agent-relay smoke:dsh`。 |
