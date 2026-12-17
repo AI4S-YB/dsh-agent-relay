@@ -168,7 +168,19 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await send('Page.navigate', { url: launchUrl })
     await until('open the linked blank session in hero mode', () =>
       evaluate(select(conversation + '[data-content-phase="hero"]') + '?.getClientRects().length > 0'))
-    await click('open relay footer', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    if (!previousVersion) {
+      await until('render both inbox entry badges', () => evaluate(`(() => {
+        const footer = document.querySelector('.ar-inbox-footer')
+        const sidebar = document.querySelector('.ar-inbox-sidebar-wide')
+        return footer?.querySelector('svg')?.getClientRects().length && !footer.querySelector('.ar-inbox-label') &&
+          footer.querySelector('.ar-inbox-count')?.textContent === '1' &&
+          sidebar?.querySelector('.ar-inbox-label')?.textContent === '消息中心' &&
+          sidebar.querySelector('.ar-inbox-count')?.textContent === '1'
+      })()`))
+    }
+    await click('open relay footer', previousVersion
+      ? "button.getAttribute('aria-label')?.startsWith('消息中心')"
+      : "button.classList.contains('ar-inbox-footer')")
     if (previousVersion) {
       const asset = '/download/v' + version + '/local-dsh-agent-relay-' + version + '.tgz'
       await until('render the update in the previous plugin', () => evaluate(`(() => {
@@ -178,6 +190,32 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       console.log('PASS installed ' + previousVersion + ' shows the ' + version + ' update and download link')
       return
     }
+    await until('open the message center from the footer icon', () => evaluate('!!' + select(panel)))
+    const screenshotDirectory = process.env.RELAY_SMOKE_SCREENSHOT_DIR
+    if (screenshotDirectory) {
+      const clip = await evaluate(`(() => {
+        const footer = document.querySelector('.ar-inbox-footer').getBoundingClientRect()
+        const sidebar = document.querySelector('.ar-inbox-sidebar-wide').getBoundingClientRect()
+        return { x: 0, y: 0, width: Math.ceil(sidebar.right + 10), height: Math.ceil(footer.bottom + 28), scale: 1.5 }
+      })()`)
+      const { data } = await send('Page.captureScreenshot', { format: 'png', clip })
+      await mkdir(screenshotDirectory, { recursive: true })
+      await writeFile(join(screenshotDirectory, 'relay-inbox-entries.png'), Buffer.from(data, 'base64'))
+    }
+    const relayTab = select('.ar-tab-title') + '?.closest("[data-dockkit-tab]")'
+    await click('close the tab opened by the footer', "button.hasAttribute('data-dockkit-tab-close')", relayTab)
+    await until('close the message center before trying the sidebar', () => evaluate('!' + select(panel)))
+    await click('collapse the left sidebar', "button.hasAttribute('data-sidebar-toggle')")
+    await until('show the inbox and badge in the collapsed sidebar', () => evaluate(`(() => {
+      const sidebar = document.querySelector('.ar-inbox-sidebar:not(.ar-inbox-sidebar-wide)')
+      return sidebar?.getClientRects().length && !sidebar.querySelector('.ar-inbox-label') &&
+        sidebar.querySelector('.ar-inbox-count')?.textContent === '1'
+    })()`))
+    await click('open Relay from the collapsed left sidebar', "button.classList.contains('ar-inbox-sidebar')")
+    await until('open the same message center tab from the sidebar', () => evaluate('!!' + select(panel)))
+    await click('expand the left sidebar', "button.hasAttribute('data-sidebar-toggle')")
+    await until('restore the expanded message center entry', () => evaluate('!!' + select('.ar-inbox-sidebar-wide')))
+    console.log('PASS footer icon and collapsed sidebar share the unread badge and open the same message center tab')
     await until('fit the unread pill before the DSH tab title fade', () => evaluate(`(() => {
       const count = document.querySelector('.ar-tab-title .ar-tab-count')
       const title = count?.closest('[data-dockkit-tab-title]')
@@ -270,7 +308,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await queue('[data-files-entry=file][data-files-path$="relay fixture.txt"] > div > button', '加入消息中心待发附件')
     await queue('[data-files-entry=directory][data-files-path$="relay-files"] > div > button', '作为路径引用加入消息中心')
     await until('tray title while still in Files', () => evaluate("!!document.querySelector('[data-files-page]') && [...document.querySelectorAll('.ar-tab-title')].some(el => el.textContent.includes('待发 2'))"))
-    await click('return to Relay', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    await click('return to Relay', "button.classList.contains('ar-inbox-footer')")
     await panelClick('打包发出 (2)')
     await until('lazy history stays closed', () => evaluate(select(panel + ' .ar-excerpts') + '?.open === false'))
     async function change(selector, value) {
@@ -393,7 +431,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     const target = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
     await until('navigate to new session', () => evaluate(select(target) + '?.getClientRects().length > 0'))
     await seedThreadList()
-    await click('open populated Relay list', "button.getAttribute('aria-label')?.startsWith('消息中心')")
+    await click('open populated Relay list', "button.classList.contains('ar-inbox-footer')")
     const search = panel + ' input[type="search"]'
     const filter = panel + ' .ar-thread-filters select'
     const cards = panel + ' .ar-thread-card'

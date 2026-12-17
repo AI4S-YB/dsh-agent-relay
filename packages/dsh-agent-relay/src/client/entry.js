@@ -15,14 +15,30 @@ const Client = {
         }] : [],
       }))
     })
-    function Footer({ wide }) {
+    function InboxEntry({ sidebar = false, wide = false }) {
       const sessionId = services.useActive()
-      const { totalUnreadThreads } = services.usePoll(sessionId)
+      const { totalUnreadThreads = 0 } = services.usePoll(sessionId)
       const queued = trayCount(services.useDraft(sessionId))
-      return h('button', { type: 'button', className: 'dsh-button dsh-button--ghost',
-        title: '消息中心', 'aria-label': totalUnreadThreads ? '消息中心 · ' + totalUnreadThreads + ' 个未读议题' : '消息中心',
-        onClick: () => services.open(), disabled: !sessionId }, tabStyles, wide ? '消息中心' : '消息', queued ? ' (' + queued + ')' : null,
-        totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count ar-footer-count', 'aria-hidden': true }, totalUnreadThreads) : null)
+      const unread = totalUnreadThreads > 0
+      const label = ['消息中心', unread && totalUnreadThreads + ' 个未读议题', queued > 0 && '待发 ' + queued + ' 件']
+        .filter(Boolean).join(' · ')
+      const showName = sidebar && wide
+      return h(React.Fragment, null, tabStyles, h('button', {
+        type: 'button', className: 'ar-inbox-entry ' + (sidebar ? 'ar-inbox-sidebar' : 'ar-inbox-footer') +
+          (showName ? ' ar-inbox-sidebar-wide' : ''),
+        title: sessionId ? label : '请先打开会话',
+        'aria-label': label, onClick: () => services.open(sessionId), disabled: !sessionId,
+      },
+      h('svg', { viewBox: '0 0 24 24', width: 19, height: 19, fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: 'false' },
+      h('path', { d: 'M5.5 4.5h13l3 7v6a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-6l3-7Z' }),
+      h('path', { d: 'M2.5 11.5h5l2 3h5l2-3h5' })),
+      showName ? h('span', { className: 'ar-inbox-label' }, '消息中心') : null,
+      unread ? h('span', { className: 'ar-inbox-count', 'aria-hidden': true },
+        totalUnreadThreads > 99 ? '99+' : totalUnreadThreads) : null))
+    }
+    function SidebarEntry({ wide, children }) {
+      return h('div', { className: 'ar-sidebar-session-actions' }, children, h(InboxEntry, { sidebar: true, wide }))
     }
     function Title({ sessionId }) {
       const active = services.useActive()
@@ -63,7 +79,8 @@ const Client = {
       ctx.effect(() => ctx.slots.inject(name, () => ctx.slots.register({ name, key, id: packageId + '/' + name + (key ?? '') }, component)))
     }
     ctx.effect(() => ctx.sidebarRightTabs.register({ id: packageId, kind: panelKind, title: () => '消息中心' }))
-    add('sidebar.footer.action', undefined, Footer)
+    add('sidebar.footer.action', undefined, InboxEntry)
+    add('sidebar.session.action', undefined, SidebarEntry)
     add('sidebar.right.pane.tab', packageId, props => props.sessionId ?
       h(Center, { key: props.sessionId, ...props, services, ctx }) : notice('请打开或新建会话。'))
     add('sidebar.right.pane.tab.title', packageId, Title)

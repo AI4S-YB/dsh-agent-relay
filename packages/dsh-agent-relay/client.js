@@ -54,7 +54,31 @@ window.__ModuleLoader__.load({
       [data-dockkit-tab]:has([data-dockkit-tab-close]) .ar-tab-title{margin-inline-end:30px}
       .ar-tab-count,.ar-pill.ar-pill-unread{display:inline-block;box-sizing:border-box;min-width:18px;padding:0 5px;
         border:0;border-radius:999px;font-size:11px;line-height:16px;text-align:center;font-variant-numeric:tabular-nums;color:#fff;background:#1f5c43}
-      .ar-footer-count{margin-inline-start:5px}
+      .ar-inbox-entry{
+        position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;
+        box-sizing:border-box;width:36px;height:36px;padding:0;border:0;
+        border-radius:var(--dsw-radius-md,8px);background:transparent;
+        color:var(--dsw-alias-label-primary,currentColor);font:inherit;cursor:pointer
+      }
+      .ar-inbox-entry:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,currentColor 9%,transparent))}
+      .ar-inbox-entry:focus-visible{
+        outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,currentColor);outline-offset:-2px
+      }
+      .ar-inbox-entry:disabled{opacity:.45;cursor:default}
+      .ar-inbox-entry svg{flex:none}
+      .ar-inbox-count{
+        box-sizing:border-box;min-width:16px;padding:0 4px;border-radius:999px;
+        background:#1f5c43;color:#fff;font-size:10px;font-weight:650;line-height:16px;
+        font-variant-numeric:tabular-nums;white-space:nowrap;text-align:center
+      }
+      .ar-inbox-entry:not(.ar-inbox-sidebar-wide) .ar-inbox-count{
+        position:absolute;inset-block-start:0;inset-inline-end:0;
+        box-shadow:0 0 0 1px var(--dsw-alias-bg-layer-1,Canvas)
+      }
+      .ar-sidebar-session-actions{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px}
+      .ar-inbox-sidebar-wide{justify-content:flex-start;gap:8px;width:100%;height:32px;padding-inline:10px;font-size:13px}
+      .ar-inbox-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .ar-inbox-sidebar-wide .ar-inbox-count{margin-inline-start:auto}
     `)
 
     const styles = h('style', null, `
@@ -1386,14 +1410,30 @@ window.__ModuleLoader__.load({
             }] : [],
           }))
         })
-        function Footer({ wide }) {
+        function InboxEntry({ sidebar = false, wide = false }) {
           const sessionId = services.useActive()
-          const { totalUnreadThreads } = services.usePoll(sessionId)
+          const { totalUnreadThreads = 0 } = services.usePoll(sessionId)
           const queued = trayCount(services.useDraft(sessionId))
-          return h('button', { type: 'button', className: 'dsh-button dsh-button--ghost',
-            title: '消息中心', 'aria-label': totalUnreadThreads ? '消息中心 · ' + totalUnreadThreads + ' 个未读议题' : '消息中心',
-            onClick: () => services.open(), disabled: !sessionId }, tabStyles, wide ? '消息中心' : '消息', queued ? ' (' + queued + ')' : null,
-            totalUnreadThreads > 0 ? h('span', { className: 'ar-tab-count ar-footer-count', 'aria-hidden': true }, totalUnreadThreads) : null)
+          const unread = totalUnreadThreads > 0
+          const label = ['消息中心', unread && totalUnreadThreads + ' 个未读议题', queued > 0 && '待发 ' + queued + ' 件']
+            .filter(Boolean).join(' · ')
+          const showName = sidebar && wide
+          return h(React.Fragment, null, tabStyles, h('button', {
+            type: 'button', className: 'ar-inbox-entry ' + (sidebar ? 'ar-inbox-sidebar' : 'ar-inbox-footer') +
+              (showName ? ' ar-inbox-sidebar-wide' : ''),
+            title: sessionId ? label : '请先打开会话',
+            'aria-label': label, onClick: () => services.open(sessionId), disabled: !sessionId,
+          },
+          h('svg', { viewBox: '0 0 24 24', width: 19, height: 19, fill: 'none', stroke: 'currentColor',
+            strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: 'false' },
+          h('path', { d: 'M5.5 4.5h13l3 7v6a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-6l3-7Z' }),
+          h('path', { d: 'M2.5 11.5h5l2 3h5l2-3h5' })),
+          showName ? h('span', { className: 'ar-inbox-label' }, '消息中心') : null,
+          unread ? h('span', { className: 'ar-inbox-count', 'aria-hidden': true },
+            totalUnreadThreads > 99 ? '99+' : totalUnreadThreads) : null))
+        }
+        function SidebarEntry({ wide, children }) {
+          return h('div', { className: 'ar-sidebar-session-actions' }, children, h(InboxEntry, { sidebar: true, wide }))
         }
         function Title({ sessionId }) {
           const active = services.useActive()
@@ -1434,7 +1474,8 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.slots.inject(name, () => ctx.slots.register({ name, key, id: packageId + '/' + name + (key ?? '') }, component)))
         }
         ctx.effect(() => ctx.sidebarRightTabs.register({ id: packageId, kind: panelKind, title: () => '消息中心' }))
-        add('sidebar.footer.action', undefined, Footer)
+        add('sidebar.footer.action', undefined, InboxEntry)
+        add('sidebar.session.action', undefined, SidebarEntry)
         add('sidebar.right.pane.tab', packageId, props => props.sessionId ?
           h(Center, { key: props.sessionId, ...props, services, ctx }) : notice('请打开或新建会话。'))
         add('sidebar.right.pane.tab.title', packageId, Title)
