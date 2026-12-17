@@ -9,11 +9,13 @@ import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import {
   apiTokenSchema, authModeSchema, errorResponseSchema, fileResponseSchema, membersResponseSchema, nodeResponseSchema,
-  nodesResponseSchema, sessionSyncSummarySchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema, threadsResponseSchema,
+  nodesResponseSchema, pluginGitReleaseSchema, pluginReleaseSchema, sessionSyncSummarySchema, syncSummarySchema,
+  threadDetailResponseSchema, threadResponseSchema, threadsResponseSchema,
   threadFilesResponseSchema, versionConflictTipSchema, tokenResponseSchema, tokensResponseSchema, userResponseSchema, usersResponseSchema,
 } from '@local/agent-relay-shared'
 import type { HandoffPacketV1 } from '@local/agent-relay-shared'
 import Database from 'better-sqlite3'
+import { z } from 'zod'
 import { openDatabase } from '../src/database.js'
 import { createApp } from '../src/app.js'
 import { readConfig } from '../src/config.js'
@@ -32,23 +34,60 @@ const revised: HandoffPacketV1 = {
   openAssumptions: ['Confirm cost'], supersedes: [{ targetSeq: 1, whatChanged: 'New delivery commitment' }],
 }
 
-test('plugin update lookup validates Release assets and shares a cached result', async () => {
-  const manifest = { version: '0.3.4', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
-  const headers: Array<string | null> = []
-  const fetchRelease = (digest: string) => async (url: string | URL | Request, init?: RequestInit) => {
-    headers.push(new Headers(init?.headers).get('Authorization'))
-    if (String(url).endsWith('/latest')) return Response.json({ tag_name: 'v0.3.4', draft: false, prerelease: false, assets: [
-      { id: 1, name: 'dsh-agent-relay-update.json', size: 100 },
-      { id: 2, name: 'local-dsh-agent-relay-0.3.4.tgz', size: 100, digest: `sha256:${digest}` },
-    ] })
-    if (String(url).endsWith('/assets/1')) return Response.redirect('https://release-assets.githubusercontent.com/mock')
-    return Response.json(manifest)
+const releaseManifest = { version: '0.3.4', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
+const releaseCommit = 'c'.repeat(40)
+const annotatedTag = 'b'.repeat(40)
+const assetLocation = 'https://release-assets.githubusercontent.com/mock'
+const githubRepository = 'https://api.github.com/repos/AI4S-YB/dsh-agent-relay'
+
+function releaseFetcher(ref: 'commit' | 'tag' | 'failed' | 'invalid' = 'commit', digest = releaseManifest.sha256) {
+  const requests: Array<{ url: string; auth: string | null; signal?: AbortSignal | null }> = []
+  const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    requests.push({ url, auth: new Headers(init?.headers).get('Authorization'), signal: init?.signal })
+    switch (url) {
+      case githubRepository + '/releases/latest':
+        return Response.json({ tag_name: 'v0.3.4', draft: false, prerelease: false, assets: [
+          { id: 1, name: 'dsh-agent-relay-update.json', size: 100 },
+          { id: 2, name: 'local-dsh-agent-relay-0.3.4.tgz', size: 100, digest: `sha256:${digest}` },
+        ] })
+      case githubRepository + '/releases/assets/1': return Response.redirect(assetLocation)
+      case assetLocation: return Response.json(releaseManifest)
+      case githubRepository + '/git/ref/tags/v0.3.4':
+        if (ref === 'failed') return new Response(null, { status: 502 })
+        if (ref === 'tag') return Response.json({ object: { type: 'tag', sha: annotatedTag } })
+        return Response.json({ object: { type: 'commit', sha: ref === 'invalid' ? 'bad' : releaseCommit } })
+      case githubRepository + '/git/tags/' + annotatedTag:
+        return Response.json({ object: { type: 'commit', sha: releaseCommit } })
+      default: throw new Error('Unexpected GitHub request')
+    }
   }
-  const check = createPluginReleaseCheck('test-token', fetchRelease(manifest.sha256))
-  assert.deepEqual(await Promise.all([check(), check()]), [manifest, manifest])
-  assert.deepEqual(await check(), manifest)
-  assert.deepEqual(headers, ['Bearer test-token', 'Bearer test-token', null])
-  await assert.rejects(createPluginReleaseCheck(undefined, fetchRelease('b'.repeat(64)))(), { code: 'release_unavailable' })
+  return { fetcher, requests }
+}
+
+test('plugin update validates assets, resolves a lightweight tag and caches the result', async () => {
+  const { fetcher, requests } = releaseFetcher()
+  const check = createPluginReleaseCheck('test-token', fetcher)
+  const expected = { ...releaseManifest, commit: releaseCommit }
+  assert.deepEqual(await Promise.all([check(), check()]), [expected, expected])
+  assert.deepEqual(await check(), expected)
+  assert.deepEqual(requests.map(({ auth }) => auth), ['Bearer test-token', 'Bearer test-token', null, 'Bearer test-token'])
+  assert.ok(requests.every(({ signal }) => signal && signal === requests[0].signal))
+  await assert.rejects(createPluginReleaseCheck(undefined, releaseFetcher('commit', 'b'.repeat(64)).fetcher)(),
+    { code: 'release_unavailable' })
+})
+
+test('plugin update dereferences an annotated tag and drops malformed commits', async () => {
+  const { fetcher, requests } = releaseFetcher('tag')
+  assert.deepEqual(await createPluginReleaseCheck('test-token', fetcher)(), { ...releaseManifest, commit: releaseCommit })
+  assert.deepEqual(requests.slice(-2).map(({ url, auth }) => [url, auth]), [
+    [githubRepository + '/git/ref/tags/v0.3.4', 'Bearer test-token'],
+    [githubRepository + '/git/tags/' + annotatedTag, 'Bearer test-token'],
+  ])
+  const diagnostics: Error[] = []
+  assert.deepEqual(await createPluginReleaseCheck(undefined, releaseFetcher('invalid').fetcher, error => diagnostics.push(error))(),
+    releaseManifest)
+  assert.equal(diagnostics.length, 1)
 })
 
 test('release lookup distinguishes an empty repository from inaccessible metadata', async () => {
@@ -107,6 +146,38 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, web = false)
   }
   return { ...result, request, json, upload, create, config, storageRoot, errors }
 }
+
+test('plugin release endpoint negotiates Git metadata and preserves strict legacy clients', async t => {
+  const { fetcher, requests } = releaseFetcher()
+  t.mock.method(globalThis, 'fetch', fetcher)
+  const f = await fixture(t)
+  const route = api + '/plugin-release'
+  const legacy = z.strictObject({ release: pluginReleaseSchema.nullable() })
+  const git = z.strictObject({ release: pluginGitReleaseSchema.nullable() })
+  const request = (query = '') => f.request(route + query, { headers: dev() })
+  const plain = await request()
+  assert.equal(plain.status, 200)
+  assert.deepEqual(legacy.parse(await plain.json()), { release: releaseManifest })
+  const extended = await request('?capabilities=git')
+  assert.equal(extended.status, 200)
+  assert.deepEqual(git.parse(await extended.json()), { release: { ...releaseManifest, commit: releaseCommit } })
+  assert.equal((await request('?capabilities=other')).status, 400)
+  assert.equal((await request('?unexpected=git')).status, 400)
+  assert.equal(requests.length, 4)
+})
+
+test('plugin release endpoint still serves the tarball when the Git ref lookup fails', async t => {
+  const { fetcher, requests } = releaseFetcher('failed')
+  t.mock.method(globalThis, 'fetch', fetcher)
+  const f = await fixture(t)
+  for (const query of ['?capabilities=git', '']) {
+    const response = await f.request(api + '/plugin-release' + query, { headers: dev() })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { release: releaseManifest })
+  }
+  assert.equal(requests.length, 4)
+  assert.deepEqual(f.errors.map(error => error.message), ['GitHub release request returned HTTP 502'])
+})
 
 function session(response: Response): string {
   const cookie = response.headers.get('Set-Cookie')

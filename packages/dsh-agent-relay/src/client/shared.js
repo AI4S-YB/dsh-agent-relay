@@ -367,6 +367,14 @@ function createClientServices(ctx) {
     if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
     return reply.value
   }
+  async function updatePlugin(version, spec) {
+    // DSH unloads this client during HMR. Keep the update RPC alive through removal and installation.
+    const reply = await ctx.connection.rpc.call('/api', 'pluginManager/updateBundle', {
+      args: { name: packageId, version, options: { spec, requestId: randomKey() } },
+    })
+    if (!reply?.ok) throw new Error(reply?.error?.code ?? 'transport_unavailable')
+    return reply.value
+  }
   async function downloadFile(sessionId, threadId, fileId, onProgress, signal) {
     const { downloadId, filename, sizeBytes, chunkSize } = await call('prepareFileDownload', { sessionId, threadId, fileId }, signal)
     const parts = []
@@ -506,7 +514,7 @@ function createClientServices(ctx) {
       clearDrafts()
     }
   })
-  return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+  return { call, updatePlugin, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
     showSaved(id, files) { saved.set(id, files) },
     reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
     refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation,

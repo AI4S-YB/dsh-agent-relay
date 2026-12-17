@@ -375,6 +375,14 @@ window.__ModuleLoader__.load({
         if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
         return reply.value
       }
+      async function updatePlugin(version, spec) {
+        // DSH unloads this client during HMR. Keep the update RPC alive through removal and installation.
+        const reply = await ctx.connection.rpc.call('/api', 'pluginManager/updateBundle', {
+          args: { name: packageId, version, options: { spec, requestId: randomKey() } },
+        })
+        if (!reply?.ok) throw new Error(reply?.error?.code ?? 'transport_unavailable')
+        return reply.value
+      }
       async function downloadFile(sessionId, threadId, fileId, onProgress, signal) {
         const { downloadId, filename, sizeBytes, chunkSize } = await call('prepareFileDownload', { sessionId, threadId, fileId }, signal)
         const parts = []
@@ -514,7 +522,7 @@ window.__ModuleLoader__.load({
           clearDrafts()
         }
       })
-      return { call, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
+      return { call, updatePlugin, files, downloadFile, importFiles, discard, insertDraft, enqueue, draftFor, useDraft, editDraft, saved,
         showSaved(id, files) { saved.set(id, files) },
         reveal(path) { ctx.sidebarRight.openTab('files', { params: { path } }) },
         refresh, refreshPolls, useActive, useSessions, usePoll, useVersion, navigation,
@@ -1219,6 +1227,40 @@ window.__ModuleLoader__.load({
       return h(CenterAccount, { key: summary.user?.id ?? '', services, sessionId, summary, ...props })
     }
 
+    function PluginUpdateBanner({ services, update, installedVersion }) {
+      const job = useJob()
+      const [feedback, setFeedback] = React.useState(null)
+      function start() {
+        setFeedback(null)
+        return job.run(() => services.updatePlugin(update.version, update.gitSpec), ({ result, restore }) => {
+          if (result.application === 'applied') {
+            setFeedback({ success: true, text: '已更新到 ' + update.version + '，正在重载…' })
+            return
+          }
+          if (result.application === 'restart-required') {
+            setFeedback({ success: true, text: '已安装 ' + update.version + '，请重启 DSH 生效。' })
+            return
+          }
+          const code = result.error?.code
+          const failure = result.application === 'cancelled' ? '更新已取消' : '更新失败' + (code ? '（' + code + '）' : '')
+          const rollback = { applied: '已自动回滚到原版本。', 'restart-required': '已重新安装原版本，请重启 DSH 生效。',
+            failed: '自动回滚失败。', cancelled: '自动回滚已取消。' }
+          setFeedback({ text: failure + '。' + (rollback[restore?.application] ?? '') })
+        }, () => setFeedback({ text: 'DSH 更新请求失败，请重试。' }))
+      }
+      return h('div', null,
+        group(update.gitSpec ? button(job.busy ? '更新中…' : '立即更新', start, {
+          className: 'ar-btn-primary', disabled: job.busy || feedback?.success,
+        }) : null,
+        h('span', null, '插件有新版 ' + update.version + '（当前 ' + installedVersion + '）'),
+        h('a', { href: update.releaseUrl, target: '_blank', rel: 'noopener noreferrer' }, '发布说明'),
+        h('a', { href: update.downloadUrl, target: '_blank', rel: 'noopener noreferrer' }, '下载安装包')),
+        !update.gitSpec && update.installSpec ? h('details', null, h('summary', null, '切换为 Git 安装以启用一键更新'),
+          h('pre', null, "dsh plugin --profile web remove " + packageId + " && dsh plugin --profile web add '" +
+            update.installSpec + "' --ignore-scripts")) : null,
+        notice(feedback?.text, !feedback?.success))
+    }
+
     function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, summary }) {
       const [view, setView] = React.useState('center')
       const [threadId, setThread] = React.useState(null)
@@ -1273,10 +1315,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ar-segments' }, button('消息中心', () => viewThread(null), { 'aria-pressed': view === 'center' }),
             button('打包发出' + (count ? ' (' + count + ')' : ''), () => setView('pack'), { 'aria-pressed': view === 'pack' })),
           base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '打开完整 Web' }, 'Web ↗') : null),
-        update ? h('div', { className: 'ar-row', role: 'status' },
-          h('span', null, '插件有新版 ' + update.version + '（当前 ' + release.data.installedVersion + '）'),
-          h('a', { href: update.releaseUrl, target: '_blank', rel: 'noopener noreferrer' }, '发布说明'),
-          h('a', { href: update.downloadUrl, target: '_blank', rel: 'noopener noreferrer' }, '下载安装包')) : null,
+        update ? h(PluginUpdateBanner, { key: update.version, services, update, installedVersion: release.data.installedVersion }) : null,
         release.error ? group(notice('暂时无法检查插件更新。'),
           button('重试检查更新', () => setReleaseRevision(value => value + 1))) : null,
         h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),

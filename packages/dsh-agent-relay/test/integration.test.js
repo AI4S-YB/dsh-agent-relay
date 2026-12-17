@@ -29,6 +29,43 @@ test('release offers only a newer stable plugin for the running DSH', () => {
   assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0'), null)
 })
 
+test('Git release updates preserve each pinned Relay transport and keep a tarball fallback', () => {
+  const release = { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64), commit: 'b'.repeat(40) }
+  const prior = 'c'.repeat(40)
+  const path = 'packages/dsh-agent-relay'
+  const next = '#' + release.commit + '&path:' + path
+  const repository = 'AI4S-YB/dsh-agent-relay'
+  const expected = 'github:' + repository + next
+  for (const prefix of ['github:' + repository, 'https://github.com/' + repository + '.git',
+    'git+https://GitHub.COM/' + repository + '.git/', 'git+ssh://git@github.com/' + repository + '.git',
+    'git@github.com:' + repository + '.git']) {
+    const update = compatibleUpdate(release, '0.3.4', release.dshVersion, prefix + '#path:/' + path + '/&' + prior.toUpperCase())
+    assert.equal(update.gitSpec, prefix + next)
+    assert.equal(update.installSpec, expected)
+  }
+  for (const source of [
+    'https://user@github.com/' + repository + '#' + prior + '&path:' + path,
+    'git+ssh://other@github.com/' + repository + '#' + prior + '&path:' + path,
+    'git+file://github.com/' + repository + '#' + prior + '&path:' + path,
+    'http://github.com/' + repository + '#' + prior + '&path:' + path,
+    'github:somewhere/else#' + prior + '&path:' + path,
+    'https://github.com.example.test/' + repository + '#' + prior + '&path:' + path,
+    'github:' + repository + '#main&path:' + path,
+    'github:' + repository + '#1234&path:' + path,
+    'github:' + repository + '#' + prior,
+    'github:' + repository + '#' + prior + '&path:.',
+    'github:' + repository + '#' + prior + '&path:' + path + '&path:' + path,
+    'github:' + repository + '#' + prior + '&path:' + path + '&main',
+    '/fixtures/local-dsh-agent-relay-0.3.4.tgz',
+    '/fixtures/plugin', undefined,
+  ]) {
+    const update = compatibleUpdate(release, '0.3.4', release.dshVersion, source)
+    assert.equal(update.gitSpec, undefined, source)
+    assert.equal(update.installSpec, expected)
+    assert.match(update.downloadUrl, /\/local-dsh-agent-relay-0\.3\.10\.tgz$/)
+  }
+})
+
 async function seed(origin, username) {
   const login = await fetch(origin + '/auth/local/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username }) })
@@ -70,12 +107,14 @@ test('real Relay REST integration covers confirmations, file verification, full/
       let expire = false
        let remote = false
        let legacy = false
+      let releaseCommit
+      let pluginManager
       const creds = { resolve: async () => token && { value: token }, describe: async () => ({ configured: !!token, writable: true }),
         set: async (_ref, value) => { token = value } }
       let raw = { serverUrl: origin, filesRoot: join(dir, 'inbox'), pollIntervalSeconds: 5 }
       const editor = { edit: async (_entry, change) => { raw = change(raw) } }
        const runtime = createRuntime({ agents, fiber: { entry: {} }, get: name => ({ credentials: creds, configEditor: editor,
-         profileContext: { installAnchor },
+         profileContext: { installAnchor }, pluginManager,
          workingDirectory: { get: () => workspace, host: () => remote ? { id: 'remote' } : undefined } })[name], sessionController: {
         resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async value => { prompts.push(value); return { accepted } },
         events: async () => ({ records: [] }),
@@ -89,11 +128,12 @@ test('real Relay REST integration covers confirmations, file verification, full/
              return Promise.reject(new TypeError('simulated connection reset'))
            }
          }
-         if (legacy && (path.includes('/sync/session-summary?') || path.endsWith('/plugin-release'))) {
+         if (legacy && (path.includes('/sync/session-summary?') || path.endsWith('/plugin-release?capabilities=git'))) {
            return Response.json({ error: { code: 'not_found' } }, { status: 404 })
          }
-         if (path.endsWith('/plugin-release')) {
-           return Response.json({ release: { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) } })
+         if (path.endsWith('/plugin-release?capabilities=git')) {
+           return Response.json({ release: { version: '0.3.10', dshVersion: '0.3.0-rc.1',
+             sha256: 'a'.repeat(64), commit: releaseCommit } })
          }
         if (expire && path.endsWith('/nodes') && options.method === 'POST') {
           return Response.json({ error: { code: 'stage_expired' } }, { status: 410 })
@@ -121,7 +161,24 @@ test('real Relay REST integration covers confirmations, file verification, full/
       await assert.rejects(call('status', { sessionId: 'unknown' }), { code: 'session_not_accessible' })
        const source = { sessionId: 'source' }
        const target = { sessionId: 'target' }
-       assert.equal((await call('checkPluginUpdate', source)).update.version, '0.3.10')
+      const priorRelease = (await call('checkPluginUpdate', source)).update
+      assert.equal(priorRelease.version, '0.3.10')
+      assert.equal(priorRelease.installSpec, undefined)
+      releaseCommit = 'c'.repeat(40)
+      const name = '@local/dsh-agent-relay'
+      const prefix = 'git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git'
+      const pin = '&path:packages/dsh-agent-relay'
+      const list = [{ name, source: prefix + '#' + 'a'.repeat(40) + pin }]
+      for (const result of [list, Promise.resolve(list)]) {
+        pluginManager = { listBundles(options) { assert.deepEqual(options, { names: [name] }); return result } }
+        assert.equal((await call('checkPluginUpdate', source)).update.gitSpec, prefix + '#' + releaseCommit + pin)
+      }
+      for (const manager of [undefined, { listBundles: async () => { throw new Error('manager unavailable') } }]) {
+        pluginManager = manager
+        const { update } = await call('checkPluginUpdate', source)
+        assert.equal(update.gitSpec, undefined)
+        assert.equal(update.installSpec, 'github:AI4S-YB/dsh-agent-relay#' + releaseCommit + pin)
+      }
       assert.equal((await call('getSessionTurns', source)).turns.length, 0)
       assert.equal((await call('listThreads', source)).users.length, 2)
       const filename = '案例.txt'

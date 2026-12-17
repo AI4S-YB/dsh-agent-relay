@@ -4,7 +4,8 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import {
   addMembersSchema, appendNodeSchema, attachmentContentDisposition, createThreadSchema, listNodesQuerySchema,
-  listThreadFilesQuerySchema, listThreadsQuerySchema, markReadSchema, parseFilenameHeader, sessionSyncQuerySchema, syncSummaryQuerySchema, updateThreadSchema,
+  listThreadFilesQuerySchema, listThreadsQuerySchema, markReadSchema, parseFilenameHeader, pluginReleaseQuerySchema,
+  sessionSyncQuerySchema, syncSummaryQuerySchema, updateThreadSchema,
   uploadFileHeadersSchema,
 } from '@local/agent-relay-shared'
 import type { NodeFile } from '@local/agent-relay-shared'
@@ -205,7 +206,13 @@ export function createApp(config: Config, options: {
     const { threadId, sinceSeq } = parse(sessionSyncQuerySchema, c.req.query())
     return c.json(db.transaction(() => store.sessionSyncSummary(c.get('user').id, threadId, sinceSeq))())
   })
-  app.get('/api/v1/plugin-release', async c => c.json({ release: await pluginRelease() }))
+  app.get('/api/v1/plugin-release', async c => {
+    const { capabilities } = parse(pluginReleaseQuerySchema, c.req.query())
+    const release = await pluginRelease()
+    if (capabilities === 'git' || !release) return c.json({ release })
+    const { version, dshVersion, sha256 } = release
+    return c.json({ release: { version, dshVersion, sha256 } })
+  })
   if (config.webDistDir) {
     app.all('/api/*', () => { throw notFound() })
     app.all('/auth/*', () => { throw notFound() })

@@ -3,7 +3,7 @@ name: agent-relay
 services:
   agent-relay:
     container_name: agent-relay
-    image: agent-relay:0.3.4
+    image: agent-relay:0.3.5
     restart: unless-stopped
     user: "1000:1000"
     ports:

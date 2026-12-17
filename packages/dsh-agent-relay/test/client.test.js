@@ -41,6 +41,42 @@ test('client keeps draft trays separate and only acknowledges successful compose
   assert.equal(services.navigation.size, 0)
 })
 
+test('native plugin update RPC survives client teardown', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const calls = []
+  const active = { subscribe: () => () => {} }
+  let unload
+  let complete
+  const pending = new Promise(resolve => { complete = resolve })
+  const page = { addEventListener() {}, removeEventListener() {} }
+  const create = runInNewContext(source + '\ncreateClientServices', {
+    AbortController, AbortSignal, crypto, h() {}, document: page, window: page,
+  })
+  const services = create({
+    sidebarRight: { mounted: active }, sessions: {},
+    effect(callback) { unload = callback() },
+    on() {},
+    connection: { rpc: { call(...args) { calls.push(args); return pending } } },
+  })
+  const version = '0.3.5'
+  const spec = 'github:AI4S-YB/dsh-agent-relay#' + 'a'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const update = services.updatePlugin(version, spec)
+  assert.equal(calls.length, 1)
+  const [base, method, payload] = calls[0]
+  assert.equal(base, '/api')
+  assert.equal(method, 'pluginManager/updateBundle')
+  assert.equal(calls[0].length, 3)
+  const { requestId } = payload.args.options
+  assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {
+    args: { name: '@local/dsh-agent-relay', version, options: { spec, requestId } },
+  })
+  unload()
+  const value = { result: { application: 'applied' } }
+  complete({ ok: true, value })
+  assert.equal(await update, value)
+})
+
 test('message center starts a fresh view when the Relay account changes', async () => {
   const source = await readFile(new URL('../src/client/center.js', import.meta.url), 'utf8')
   const Center = runInNewContext(source + '\nCenter', { h: (type, props) => ({ type, props }) })

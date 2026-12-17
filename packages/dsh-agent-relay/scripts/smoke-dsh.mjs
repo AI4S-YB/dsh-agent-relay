@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID, createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
@@ -21,6 +21,9 @@ function installReleaseFixture(manifest) {
       { id: 2, name: 'local-dsh-agent-relay-' + manifest.version + '.tgz', size: 1000, digest: 'sha256:' + manifest.sha256 },
     ] })
     if (String(input) === base + 'assets/1') return Response.json(manifest)
+    if (String(input) === base.replace(/releases\/$/, 'git/ref/tags/v') + manifest.version) {
+      return Response.json({ object: { type: 'commit', sha: 'c'.repeat(40) } })
+    }
     return fetch(input, options)
   }
 }
@@ -75,7 +78,7 @@ async function seed(origin, username) {
   return { user: (await login.json()).user, token: (await response.json()).plaintext }
 }
 
-async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList) {
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -166,12 +169,13 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await until('open the linked blank session in hero mode', () =>
       evaluate(select(conversation + '[data-content-phase="hero"]') + '?.getClientRects().length > 0'))
     await click('open relay footer', "button.getAttribute('aria-label')?.startsWith('消息中心')")
-    if (process.env.RELAY_SMOKE_PREVIOUS_TARBALL) {
-      await until('render 0.3.4 update in the previous plugin', () => evaluate(`(() => {
-        const link = ${select(panel + ' a[href$="/download/v0.3.4/local-dsh-agent-relay-0.3.4.tgz"]')}
-        return link?.textContent === '下载安装包' && link.parentElement.textContent.includes('插件有新版 0.3.4（当前 0.3.3）')
+    if (previousVersion) {
+      const asset = '/download/v' + version + '/local-dsh-agent-relay-' + version + '.tgz'
+      await until('render the update in the previous plugin', () => evaluate(`(() => {
+        const link = ${select(panel + ' a[href$="' + asset + '"]')}
+        return link?.textContent === '下载安装包' && link.parentElement.textContent.includes(${JSON.stringify('插件有新版 ' + version + '（当前 ' + previousVersion + '）')})
       })()`))
-      console.log('PASS installed 0.3.3 shows the 0.3.4 update and download link')
+      console.log('PASS installed ' + previousVersion + ' shows the ' + version + ' update and download link')
       return
     }
     await until('fit the unread pill before the DSH tab title fade', () => evaluate(`(() => {
@@ -485,6 +489,8 @@ await withScratch('relay-web-smoke-', async temporary => {
     const colleague = await seed(origin, 'smoke_b')
     const recipient = await seed(origin, 'smoke_c')
     const installPath = previous ? resolve(previous) : tarball.path
+    const previousVersion = previous ? JSON.parse(execFileSync('tar', ['-xOzf', installPath, 'package/package.json'],
+      { encoding: 'utf8' })).version : undefined
     const install = launch('dsh', ['plugin', '--profile', 'web', 'add', installPath, '--ignore-scripts'])
     const installed = await Promise.race([install.result, delay(180_000, { code: 'timeout' }, { signal: exitAbort.signal, ref: false })])
     assert.equal(installed.code, 0, 'DSH plugin add failed: ' + install.logs.split('\n').slice(-12).map(safe).join('\n'))
@@ -537,7 +543,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     const session = await createSession('A')
     assert.equal((await call('status', session)).user.id, owner.user.id)
     const update = await call('checkPluginUpdate', session)
-    assert.equal(update.installedVersion, previous ? '0.3.3' : version)
+    assert.equal(update.installedVersion, previousVersion ?? version)
     assert.equal(update.update?.version, previous ? version : undefined)
     assert.equal((await call('listThreads', session)).users.length, 3)
     assert.deepEqual((await call('getSessionTurns', session)).turns, [])
@@ -613,7 +619,7 @@ await withScratch('relay-web-smoke-', async temporary => {
         await response.text()
       }
     }
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList)
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion)
     if (previous) return
     const files = await call('getThreadFiles', { ...b, threadId: receipt.thread.id })
     assert.equal(files.items.find(file => file.filename === 'relay fixture.txt').versionNo, 2)

@@ -1,4 +1,5 @@
-import { pluginReleaseSchema } from '@local/agent-relay-shared'
+import { pluginCommitSchema, pluginReleaseSchema } from '@local/agent-relay-shared'
+import type { PluginGitRelease } from '@local/agent-relay-shared'
 import { z } from 'zod'
 import { ApiError } from './http.js'
 
@@ -6,6 +7,7 @@ const repository = 'https://api.github.com/repos/AI4S-YB/dsh-agent-relay'
 const assetSchema = z.object({ id: z.number().int().positive(), name: z.string(), size: z.number().int().nonnegative(),
   digest: z.string().nullable().optional() })
 const releaseSchema = z.object({ tag_name: z.string(), draft: z.literal(false), prerelease: z.literal(false), assets: z.array(assetSchema) })
+const gitObjectSchema = z.object({ object: z.object({ type: z.enum(['commit', 'tag']), sha: pluginCommitSchema }) })
 const unavailable = (message = 'Plugin release check is temporarily unavailable') => new ApiError(503, 'release_unavailable', message)
 
 async function readJson(response: Response, maxBytes: number): Promise<unknown> {
@@ -31,7 +33,7 @@ async function readJson(response: Response, maxBytes: number): Promise<unknown> 
 export function createPluginReleaseCheck(token?: string, fetcher = fetch, reportError?: (error: Error) => void) {
   const headers = { 'User-Agent': 'agent-relay', 'X-GitHub-Api-Version': '2022-11-28',
     ...(token ? { Authorization: `Bearer ${token}` } : {}) }
-  async function load() {
+  async function load(): Promise<PluginGitRelease | null> {
     const signal = AbortSignal.timeout(8000)
     const metadata = {
       headers: { ...headers, Accept: 'application/vnd.github+json' }, redirect: 'error', signal,
@@ -65,7 +67,18 @@ export function createPluginReleaseCheck(token?: string, fetcher = fetch, report
     if (release.tag_name !== `v${update.version}` || !tarball || tarball.digest !== `sha256:${update.sha256}`) {
       throw unavailable('GitHub release tag, tarball name or SHA-256 did not match its manifest')
     }
-    return update
+    try {
+      const ref = await fetcher(`${repository}/git/ref/tags/${encodeURIComponent(release.tag_name)}`, metadata)
+      const { object } = gitObjectSchema.parse(await readJson(ref, 64 * 1024))
+      if (object.type === 'commit') return { ...update, commit: object.sha }
+      const tag = await fetcher(`${repository}/git/tags/${object.sha}`, metadata)
+      const target = gitObjectSchema.parse(await readJson(tag, 64 * 1024)).object
+      if (target.type !== 'commit') throw unavailable('GitHub release tag did not point to a commit')
+      return { ...update, commit: target.sha }
+    } catch (error) {
+      reportError?.(error instanceof ApiError ? error : new Error('GitHub release commit lookup failed'))
+      return update
+    }
   }
 
   let expiry = 0

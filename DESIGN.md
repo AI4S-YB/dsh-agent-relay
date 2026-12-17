@@ -58,7 +58,7 @@ DSH 插件在本地配置目录维护极简映射 `local_session_links.json`：
   "<dsh_session_id>": {
     "threadId": "thr_xxx",
     "syncedSeq": 1,
-    "localDir": "/Users/<user>/agent-relay-files/thr_xxx",
+    "localDir": "/path/to/agent-relay-files/thr_xxx",
     "updatedAt": "2026-12-11T06:00:00.000Z"
   }
 }

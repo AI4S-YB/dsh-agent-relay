@@ -373,9 +373,18 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     },
     async checkPluginUpdate(_request, signal) {
       try {
-        const { release } = await api.json('/api/v1/plugin-release', pluginReleaseSchema, { signal })
+        const { release } = await api.json('/api/v1/plugin-release?capabilities=git', pluginReleaseSchema, { signal })
         const running = runningDshVersion(ctx.get('profileContext')?.installAnchor)
-        return { installedVersion, update: compatibleUpdate(release, installedVersion, running) }
+        let source
+        if (release?.commit) {
+          try {
+            const name = '@local/dsh-agent-relay'
+            const bundles = await ctx.get('pluginManager')?.listBundles?.({ names: [name] })
+            source = bundles?.find(bundle => bundle.name === name)?.source
+          } catch { /* A manager lookup failure still allows tarball updates. */ }
+          signal.throwIfAborted()
+        }
+        return { installedVersion, update: compatibleUpdate(release, installedVersion, running, source) }
       } catch (error) {
         if (error.code !== 'not_found') throw error
         return { installedVersion, update: null }

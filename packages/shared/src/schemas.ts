@@ -162,6 +162,10 @@ export const pluginReleaseSchema = z.strictObject({
   dshVersion: z.string().max(100).regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/),
   sha256,
 })
+export const pluginCommitSchema = z.string().regex(/^[0-9a-f]{40}$/)
+export const pluginGitReleaseSchema = pluginReleaseSchema.extend({ commit: pluginCommitSchema.optional() })
+export type PluginGitRelease = z.infer<typeof pluginGitReleaseSchema>
+export const pluginReleaseQuerySchema = z.strictObject({ capabilities: z.literal('git').optional() })
 export const errorResponseSchema = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
 })
