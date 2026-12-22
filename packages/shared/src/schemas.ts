@@ -52,7 +52,7 @@ export const userSchema = z.strictObject({
 export const userResponseSchema = z.strictObject({ user: userSchema })
 export const usersResponseSchema = z.strictObject({ users: z.array(userSchema) })
 export const authModeSchema = z.strictObject({
-  authMode: z.enum(['local', 'oidc']), allowSelfRegister: z.boolean(),
+  authMode: z.enum(['local', 'password', 'oidc']), allowSelfRegister: z.boolean(),
   passcodeRequired: z.boolean(), devHeaderEnabled: z.boolean(),
 })
 export const localLoginSchema = z.strictObject({ username: usernameSchema, displayName: text.optional(), passcode: z.string().optional() })
@@ -119,7 +119,7 @@ export const threadsResponseSchema = z.strictObject({ threads: z.array(threadSch
 export const threadDetailResponseSchema = threadResponseSchema.extend({
   nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
 })
-export const createThreadSchema = z.strictObject({ title: text, memberIds: z.array(id).optional(), initialNode: appendNodeSchema.optional() })
+export const createThreadSchema = z.strictObject({ title: text, taskId: id.optional(), memberIds: z.array(id).optional(), initialNode: appendNodeSchema.optional() })
 export const updateThreadSchema = z.strictObject({ title: text.optional(), status: threadStatusSchema.optional() })
   .refine(input => input.title !== undefined || input.status !== undefined, 'Provide title or status')
 export const addMembersSchema = z.strictObject({ memberIds: z.array(id).min(1) })

@@ -1,4 +1,5 @@
 export * from './schemas.js'
+export * from './v2-schemas.js'
 export * from './live-state.js'
 export * from './render.js'
 export * from './filenames.js'
