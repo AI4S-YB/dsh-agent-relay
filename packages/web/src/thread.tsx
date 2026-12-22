@@ -5,6 +5,7 @@ import { ArrowDownToLine, ArrowLeft, GitCommitHorizontal, MessageSquare, ShieldC
 import type { V2TaskSummary, V2ThreadDetailResponse, VaultFile, ThreadLiveState, ThreadNode, ThreadStatus, V2Thread } from '@local/agent-relay-shared'
 import { api, downloadPath, fetchThreadFiles, json, message, requestKey, threadPath } from './api.js'
 import { AddMembers, Composer } from './compose.js'
+import { AuditSection } from './audit.js'
 import { CopyButton, Feedback, Time, formatSize, speakerLabel, statusLabel } from './ui.js'
 
 function MountControls({ thread, tasks, onChanged }: { thread: V2Thread; tasks: V2TaskSummary[]; onChanged: () => void }) {
@@ -18,13 +19,17 @@ function MountControls({ thread, tasks, onChanged }: { thread: V2Thread; tasks: 
   const mounted = new Set(thread.tasks.map(task => task.taskId))
   const addTargets = adminTasks.filter(task => !mounted.has(task.id))
   const moveTargets = adminTasks.filter(task => task.id !== fromTaskId && !mounted.has(task.id))
+  const addTarget = addTargets.find(task => task.id === addTaskId)
+  const moveTarget = moveTargets.find(task => task.id === toTaskId)
   async function run(path: string, options: RequestInit, reset?: () => void) {
     setBusy(true); setError('')
     try { await api(path, options); onChanged(); reset?.() } catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   return <section className="mount-controls"><h3>任务挂载</h3><p className="muted">新增挂载后，目标任务及其所有上级成员都将可见此议题。</p>
     <div className="mount-row"><label>添加到任务<select value={addTaskId} onChange={event => setAddTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{addTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || !addTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId: addTaskId }, requestKey()), () => setAddTaskId(''))}>添加挂载</button></div>
+    {addTarget && <p className="mount-warning" role="status">将挂载到「{addTarget.title}」，该任务及其所有上级成员都将可见此议题。</p>}
     <div className="mount-row"><label>移动来源<select value={fromTaskId} onChange={event => setFromTaskId(event.target.value)} disabled={busy || thread.tasks.length <= 1}>{thread.tasks.map(task => <option key={task.taskId} value={task.taskId}>{task.path.map(item => item.title).join(' / ')}</option>)}</select></label><label>移动到<select value={toTaskId} onChange={event => setToTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{moveTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || !fromTaskId || !toTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId, toTaskId }, requestKey()), () => setToTaskId(''))}>移动挂载</button></div>
+    {moveTarget && <p className="mount-warning" role="status">将挂载到「{moveTarget.title}」，该任务及其所有上级成员都将可见此议题。</p>}
     {thread.tasks.map(mount => <div className="mount-row" key={mount.taskId}><span>{mount.path.map(item => item.title).join(' / ')}</span><button className="button danger" type="button" disabled={busy || thread.tasks.length <= 1} title={thread.tasks.length <= 1 ? '至少保留一个挂载' : undefined} onClick={() => run(`${threadPath(thread.id)}/tasks/${encodeURIComponent(mount.taskId)}`, { method: 'DELETE' })}>移除</button></div>)}<Feedback error={error} />
   </section>
 }
@@ -224,13 +229,26 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
     setMemberError('')
     try { await api(`${threadPath(thread.id)}/owner`, json('POST', { newOwnerUserId: userId })); onRefresh() } catch (error) { setMemberError(message(error)) }
   }
-  const names = new Map(thread.members.map(member => [member.userId, member.user.displayName]))
+  async function changeMode() {
+    const nextMode = thread.discussionMode === 'open' ? 'private' : 'open'
+    const explanation = nextMode === 'open'
+      ? '切换为开放讨论后，所有任务可见成员都可回复，首次回复会自动加入议题成员。'
+      : '切换为私密讨论后，已加入议题的成员仍保留发言权，需手动移除。'
+    if (!window.confirm(`${explanation}\n\n确认切换？`)) return
+    setMemberError('')
+    try { await api(threadPath(thread.id), json('PATCH', { discussionMode: nextMode })); onRefresh() } catch (error) { setMemberError(message(error)) }
+  }
+  const isDirectMember = thread.members.some(member => member.userId === userId)
+  const viewers = thread.viewers ?? []
+  const names = new Map([...thread.members.map(member => [member.userId, member.user.displayName] as const), ...viewers.map(viewer => [viewer.id, viewer.displayName] as const)])
   return <>
     <header className="detail-head">
       <button className="button mobile-back" type="button" onClick={onBack}><ArrowLeft size={17} />议题列表</button>
       <div className="detail-title-row">
         {editingTitle ? <div className="form-actions"><input aria-label="议题标题" value={title} onChange={event => setTitle(event.target.value)} /><button className="button primary" type="button" disabled={!title.trim()} onClick={saveTitle}>保存</button><button className="button" type="button" onClick={() => { setTitle(thread.title); setEditingTitle(false) }}>取消</button></div> : <h1>{thread.title}</h1>}
         {thread.capabilities.canEditTitle && !editingTitle && <button className="button" type="button" onClick={() => setEditingTitle(true)}>编辑标题</button>}
+        <span className={`mode-badge ${thread.discussionMode}`}>{thread.discussionMode === 'open' ? '开放讨论' : '私密讨论'}</span>
+        {thread.capabilities.canChangeMode && <button className="button" type="button" onClick={changeMode}>{thread.discussionMode === 'open' ? '切换为私密讨论' : '切换为开放讨论'}</button>}
         <label className="status-field"><span className="sr-only">议题状态</span>
           <select value={pendingStatus ?? thread.status} disabled={pendingStatus !== null || !thread.capabilities.canChangeStatus} onChange={event => onStatus(event.target.value as ThreadStatus)}>
             {Object.entries(statusLabel).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
@@ -240,6 +258,7 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
       <div className="detail-tools">
         <ul className="member-chips" aria-label="议题成员">
           {thread.members.map(member => <li key={member.userId}><span title={member.user.username}>{member.user.displayName}</span>{thread.capabilities.canManageMembers && member.userId !== userId && <button className="member-action" type="button" onClick={() => removeMember(member.userId)}>移除</button>}{thread.capabilities.canTransferOwner && member.userId !== userId && <button className="member-action" type="button" onClick={() => transferOwner(member.userId)}>转让 Owner</button>}</li>)}
+          {viewers.length > 0 && <li className="viewer-group"><span>任务只读可见（{viewers.length}）</span><span className="viewer-list">{viewers.map(viewer => <span className="viewer-chip" key={viewer.id}>{viewer.displayName}</span>)}</span></li>}
         </ul>
         {thread.tasks.map(task => <span className="tag" key={task.taskId}>{task.path.map(item => item.title).join(' / ')}</span>)}
         {thread.hasHiddenTasks && <span className="tag">含受保护任务路径</span>}
@@ -264,7 +283,10 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
           : <p className="muted">暂无节点。可以先发一条轻回复或交接节点。</p>}
       </section>
       {!archived && !thread.capabilities.canReply && <div className="notice read-only-callout"><p>你当前通过任务权限只读查看此议题，暂不可直接回复。</p>{thread.tasks[0] && onNewInTask && <button className="button primary" type="button" onClick={() => onNewInTask(thread.tasks[0].taskId)}>在当前任务新建议题</button>}</div>}
+      {!archived && thread.capabilities.canReply && !isDirectMember && <p className="notice open-reply-callout">当前为开放讨论，你发送首条回复或交接后将自动加入议题成员。</p>}
+
       {!archived && thread.capabilities.canReply && <Composer ref={replace} targets={files ?? []} thread={thread} nodes={nodes} userId={userId} onSent={onRefresh} />}
+      <AuditSection title="变更审计" endpoint={`${threadPath(thread.id)}/audit`} />
     </div>
   </>
 }

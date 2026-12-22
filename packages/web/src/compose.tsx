@@ -3,7 +3,7 @@ import type { FormEvent, Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { versionConflictTipSchema } from '@local/agent-relay-shared'
 import { Plus, Send } from 'lucide-react'
-import type { AppendNodeRequest, CreateThreadV2, ThreadNode, User, V2MeUser, V2TaskSummary, V2Thread, V2ThreadResponse, V2UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
+import type { AppendNodeV2, CreateThreadV2, ThreadNode, User, V2MeUser, V2TaskSummary, V2Thread, V2ThreadResponse, V2UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
 import { ApiError, api, json, message, mutationKey, requestKey, sendNode, threadPath } from './api.js'
 import type { Attachment, Delivery } from './api.js'
 import { DraftError, PacketFields, choices, field, packetFrom } from './packet.js'
@@ -89,7 +89,7 @@ function useTray() {
   return { files, update, packet: { conclusion, onConclusion } }
 }
 
-type NewAttempt = { body: CreateThreadV2; node?: AppendNodeRequest; files: Attachment[] }
+type NewAttempt = { body: CreateThreadV2; node?: AppendNodeV2; files: Attachment[] }
 
 export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCreateTask }: {
   user: V2MeUser; tasks: V2TaskSummary[]; defaultTaskId?: string; onClose: () => void; onCreated: (thread: V2Thread) => void; onCreateTask: () => void
@@ -98,6 +98,7 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
   const [selected, setSelected] = useState<string[]>([])
   const [initial, setInitial] = useState(false)
   const [taskId, setTaskId] = useState(defaultTaskId ?? tasks[0]?.id ?? '')
+  const [discussionMode, setDiscussionMode] = useState<'private' | 'open'>('private')
   const tray = useTray()
   const [created, setCreated] = useState<V2Thread>()
   const [progress, setProgress] = useState('')
@@ -120,7 +121,7 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
         const node = initial ? { kind: 'handoff' as const, packet: packetFrom(data) } : undefined
         const attachments = node ? tray.files : []
         attempt = {
-          body: { taskId, title, memberIds: selected, initialNode: attachments.length ? undefined : node },
+          body: { taskId, title, memberIds: selected, discussionMode, initialNode: attachments.length ? undefined : node },
           node: attachments.length || created ? node : undefined, files: attachments,
         }
       } catch (error) {
@@ -137,8 +138,12 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
         thread = result.thread
         setCreated(thread)
       }
-      if (attempt.node) await sendNode(thread.id, { ...attempt.node, expectedMemberIds: thread.members.map(m => m.userId) },
-        attempt.files, delivery.current, setProgress)
+      if (attempt.node) await sendNode(thread.id, {
+        ...attempt.node,
+        expectedRecipientIds: [...new Set([...thread.members.map(m => m.userId), ...(thread.viewers ?? []).map(viewer => viewer.id)])].sort(),
+        expectedMembershipRevision: thread.membershipRevision,
+        expectedMountRevision: thread.mountRevision,
+      }, attempt.files, delivery.current, setProgress)
       onCreated(thread)
     } catch (error) {
       const uncertain = mayBeCommitted(error) && (!thread || !!delivery.current.mutation)
@@ -159,6 +164,7 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
         {!created && <>
           {tasks.length ? <label>所属任务<select value={taskId} onChange={event => setTaskId(event.target.value)} required>{tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
             : <p className="notice">暂无可见任务。请先创建任务。 <button className="button" type="button" onClick={onCreateTask}>新建任务</button></p>}
+          <label>讨论模式<select name="discussionMode" value={discussionMode} onChange={event => setDiscussionMode(event.target.value as 'private' | 'open')}><option value="private">私密讨论（仅直属成员可回复，默认）</option><option value="open">开放讨论（任务可见成员均可回复，首次回复自动加入）</option></select></label>
           <label>议题标题<input name="title" required autoFocus /></label>
           <fieldset onChange={event => {
             const form = event.currentTarget.closest('form')
@@ -196,14 +202,23 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
   const [conflict, setConflict] = useState<{ file: File; tip: VersionConflictTip }>()
   const form = useRef<HTMLFormElement>(null)
   const explicitNote = useRef(false)
-  const audience = useRef<string[] | undefined>(undefined)
+  const audience = useRef<{ recipientIds: string[]; membershipRevision: number; mountRevision: number } | undefined>(undefined)
   const [error, setError] = useState('')
   const [progress, setProgress] = useState('')
   const [retry, setRetry] = useState(false)
   const [version, setVersion] = useState(0)
-  const pending = useRef<{ node: AppendNodeRequest; files: Attachment[] }>(null)
+  const pending = useRef<{ node: AppendNodeV2; files: Attachment[] }>(null)
   const delivery = useRef<Delivery>({ uploads: new WeakMap() })
   const members = thread.members.map(member => member.user)
+  const recipients = [...new Map([...members, ...(thread.viewers ?? [])].map(member => [member.id, member])).values()]
+  function snapshotAudience() {
+    audience.current ??= {
+      recipientIds: recipients.map(member => member.id).sort(),
+      membershipRevision: thread.membershipRevision,
+      mountRevision: thread.mountRevision,
+    }
+    return audience.current
+  }
 
   useImperativeHandle(ref, () => file => {
     if (progress || retry) return
@@ -220,7 +235,7 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
         next[files.length].replacesFileId = target.fileId
       }
       setTarget(undefined)
-      audience.current ??= members.map(member => member.id)
+      audience.current ??= snapshotAudience()
     }
     if (!next.length) {
       explicitNote.current = false
@@ -248,10 +263,10 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
       try {
         const bodyText = field(data, 'note') || fileSummary(files)
         if (mode === 'note' && !bodyText.trim()) throw new DraftError('请填写回复内容。')
-        const node: AppendNodeRequest = mode === 'note'
-          ? { kind: 'note', bodyText, mentions: choices(data, 'mentions') }
-          : { kind: 'handoff', packet: packetFrom(data) }
-        node.expectedMemberIds = audience.current ?? members.map(member => member.id)
+        const snapshot = snapshotAudience()
+        const node: AppendNodeV2 = mode === 'note'
+          ? { kind: 'note', bodyText, mentions: choices(data, 'mentions'), expectedRecipientIds: snapshot.recipientIds, expectedMembershipRevision: snapshot.membershipRevision, expectedMountRevision: snapshot.mountRevision }
+          : { kind: 'handoff', packet: packetFrom(data), expectedRecipientIds: snapshot.recipientIds, expectedMembershipRevision: snapshot.membershipRevision, expectedMountRevision: snapshot.mountRevision }
         attempt = { node, files }
       } catch (error) {
         setError(error instanceof DraftError ? error.message : message(error))
@@ -289,7 +304,10 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
         audience.current = undefined
         onSent()
         setRetry(false)
-        setError('议题成员已变更。请核对成员列表后重新发送。')
+        const reason = (error.details as { reason?: string } | undefined)?.reason
+        setError(reason === 'mounts' ? '议题任务挂载已变更，请核对可见范围后重新发送。'
+          : reason === 'recipients' ? '议题任务可见成员已变更，请核对可见范围后重新发送。'
+            : '议题成员已变更，请核对成员列表后重新发送。')
         return
       }
       const uncertain = mayBeCommitted(error) && !!delivery.current.mutation
@@ -321,9 +339,9 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
       <fieldset className="stack" disabled={mode !== 'note'} hidden={mode !== 'note'}>
         <label className="sr-only" htmlFor="note-box">回复内容</label>
         <textarea id="note-box" name="note" rows={3} required={!files.length} placeholder="回复同事。轻回复不进入 Agent 上下文。" />
-        <details className="field-section"><summary>@ 成员</summary><MemberPicker users={members.filter(member => member.id !== userId)} name="mentions" mention empty="议题暂无其他成员。" /></details>
+        <details className="field-section"><summary>@ 成员</summary><MemberPicker users={recipients.filter(member => member.id !== userId)} name="mentions" mention empty="议题暂无其他成员。" /></details>
       </fieldset>
-      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={members} nodes={nodes} {...tray.packet} /></fieldset>
+      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={recipients} nodes={nodes} {...tray.packet} /></fieldset>
     </fieldset>
     {conflict && <div role="alert" className="notice human stack">
       <p>{conflict.tip.authorDisplayName} 已发布 {conflict.tip.filename} v{conflict.tip.versionNo} (#{conflict.tip.nodeSeq})。请选择如何发送 {conflict.file.name}。</p>

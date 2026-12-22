@@ -4,6 +4,7 @@ import type { AdminUser, AdminUsersResponse, V2MeUser } from '@local/agent-relay
 import { api, json, message, requestKey } from './api.js'
 import { field } from './packet.js'
 import { Dialog, Feedback } from './ui.js'
+import { AuditSection } from './audit.js'
 
 export function AdminDialog({ user, onClose }: { user: V2MeUser; onClose: () => void }) {
   const [users, setUsers] = useState<AdminUser[]>()
@@ -54,5 +55,6 @@ export function AdminDialog({ user, onClose }: { user: V2MeUser; onClose: () => 
     {creating && form('新建用户', submitCreate, <><label>用户名<input name="username" required /></label><label>显示名称<input name="displayName" required /></label><label>邮箱<input name="email" type="email" required /></label><label>电话（可选）<input name="phone" /></label><label>密码<input name="password" type="password" minLength={8} required /></label><label>角色<select name="systemRole" defaultValue="user"><option value="user">用户</option><option value="system_admin">系统管理员</option></select></label><button className="button" type="button" onClick={() => setCreating(false)}>取消</button><button className="button primary">创建</button></>)}
     {editing && form('编辑用户', submitEdit, <><label>显示名称<input name="displayName" defaultValue={editing.displayName} required /></label><label>邮箱<input name="email" type="email" defaultValue={editing.email ?? ''} required /></label><label>电话（可选）<input name="phone" defaultValue={editing.phone ?? ''} /></label><label>角色<select name="systemRole" defaultValue={editing.systemRole} disabled={editing.id === user.id}><option value="user">用户</option><option value="system_admin">系统管理员</option></select></label><label className="choice"><input name="disabled" type="checkbox" defaultChecked={!!editing.disabledAt} disabled={editing.id === user.id} />停用</label><button className="button" type="button" onClick={() => setEditing(undefined)}>取消</button><button className="button primary">保存</button></>)}
     {resetting && form('重置密码', resetPassword, <><p className="muted">用户：{resetting.displayName}</p><label>新密码<input name="password" type="password" minLength={8} required /></label><button className="button" type="button" onClick={() => setResetting(undefined)}>取消</button><button className="button primary">重置</button></>)}
+    <AuditSection title="账号审计记录" endpoint="/api/v2/admin/audit" />
   </Dialog>
 }
