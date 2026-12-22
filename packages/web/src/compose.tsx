@@ -211,6 +211,7 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
   const delivery = useRef<Delivery>({ uploads: new WeakMap() })
   const members = thread.members.map(member => member.user)
   const recipients = [...new Map([...members, ...(thread.viewers ?? [])].map(member => [member.id, member])).values()]
+  const mentionable = thread.discussionMode === 'open' ? recipients : members
   function snapshotAudience() {
     audience.current ??= {
       recipientIds: recipients.map(member => member.id).sort(),
@@ -339,9 +340,9 @@ export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
       <fieldset className="stack" disabled={mode !== 'note'} hidden={mode !== 'note'}>
         <label className="sr-only" htmlFor="note-box">回复内容</label>
         <textarea id="note-box" name="note" rows={3} required={!files.length} placeholder="回复同事。轻回复不进入 Agent 上下文。" />
-        <details className="field-section"><summary>@ 成员</summary><MemberPicker users={recipients.filter(member => member.id !== userId)} name="mentions" mention empty="议题暂无其他成员。" /></details>
+        <details className="field-section"><summary>@ 成员</summary><MemberPicker users={mentionable.filter(member => member.id !== userId)} name="mentions" mention empty="议题暂无其他成员。" /></details>
       </fieldset>
-      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={recipients} nodes={nodes} {...tray.packet} /></fieldset>
+      <fieldset disabled={mode !== 'handoff'} hidden={mode !== 'handoff'}><PacketFields users={mentionable} nodes={nodes} {...tray.packet} /></fieldset>
     </fieldset>
     {conflict && <div role="alert" className="notice human stack">
       <p>{conflict.tip.authorDisplayName} 已发布 {conflict.tip.filename} v{conflict.tip.versionNo} (#{conflict.tip.nodeSeq})。请选择如何发送 {conflict.file.name}。</p>

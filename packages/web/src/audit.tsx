@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { AuditActionV2, V2AuditEvent, V2AuditEventsResponse } from '@local/agent-relay-shared'
 import { api, message } from './api.js'
 import { Feedback, Time } from './ui.js'
@@ -52,6 +52,12 @@ export function AuditSection({ title, endpoint }: { title: string; endpoint: str
   const [cursor, setCursor] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    setLoaded(false)
+    setItems(undefined)
+    setCursor(null)
+    setError('')
+  }, [endpoint])
   async function load(nextCursor?: string) {
     setBusy(true)
     setError('')

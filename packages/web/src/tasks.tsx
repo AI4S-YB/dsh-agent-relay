@@ -34,22 +34,17 @@ export function TaskPanel({ tasks, selected, onSelect, onManage, onCreate }: {
     return result
   }, [byId, tasks])
   const parentIds = useMemo(() => new Set([...children].filter(([, group]) => group.length).map(([id]) => id).filter((id): id is string => id !== null)), [children])
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  useEffect(() => setExpanded(current => {
-    const next = new Set([...current].filter(id => parentIds.has(id)))
-    for (const id of parentIds) if (!current.size || current.has(id)) next.add(id)
-    return next
-  }), [parentIds])
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const render = (parentId: string | null, path: Set<string>, depth: number): ReactNode => (children.get(parentId) ?? []).flatMap(task => {
     if (path.has(task.id)) return []
     const hasChildren = parentIds.has(task.id)
     const nextPath = new Set(path).add(task.id)
     return [<div className="task-tree-node" key={task.id}>
       <div className="task-tree-row" style={{ paddingLeft: `${.3 + depth * 1.1}rem` }}>
-        {hasChildren ? <button className="task-chevron" type="button" aria-label={expanded.has(task.id) ? `折叠 ${task.title}` : `展开 ${task.title}`} aria-expanded={expanded.has(task.id)} onClick={() => setExpanded(current => { const next = new Set(current); if (next.has(task.id)) next.delete(task.id); else next.add(task.id); return next })}><ChevronRight size={16} /></button> : <span className="task-chevron-spacer" />}
+        {hasChildren ? <button className="task-chevron" type="button" aria-label={collapsed.has(task.id) ? `展开 ${task.title}` : `折叠 ${task.title}`} aria-expanded={!collapsed.has(task.id)} onClick={() => setCollapsed(current => { const next = new Set(current); if (next.has(task.id)) next.delete(task.id); else next.add(task.id); return next })}><ChevronRight size={16} /></button> : <span className="task-chevron-spacer" />}
         <button className={`task-choice${selected === task.id ? ' selected' : ''}`} type="button" onClick={() => onSelect(task.id)} title={task.description ?? undefined}><span>{task.title}</span><span className="task-row-meta"><small>{task.threadCount} 议题</small><span className="tag">{task.effectiveRole === 'admin' ? '管理员' : '成员'}</span></span></button>
       </div>
-      {hasChildren && expanded.has(task.id) && <div className="task-tree-children">{render(task.id, nextPath, depth + 1)}</div>}
+      {hasChildren && !collapsed.has(task.id) && <div className="task-tree-children">{render(task.id, nextPath, depth + 1)}</div>}
     </div>]
   })
   return <section className="task-panel" aria-labelledby="task-panel-title"><div className="task-panel-head"><h3 id="task-panel-title">任务</h3><div className="form-actions"><button className="button" type="button" onClick={onCreate}>新建任务</button>{selected && <button className="button" type="button" onClick={() => { const task = byId.get(selected); if (task) onManage(task) }}>管理任务</button>}</div></div>
@@ -122,7 +117,7 @@ export function TaskDialog({ task, user, onClose, onChanged, onOpenTask }: { tas
           {detail.capabilities.canManageMembers && <form className="stack" onSubmit={member}><label>成员<select name="userId" required defaultValue=""><option value="" disabled>选择用户</option>{directory.map(person => <option key={person.id} value={person.id}>{person.displayName} (@{person.username})</option>)}</select></label><label>角色<select name="role" defaultValue="member"><option value="member">成员</option><option value="admin">管理员</option></select></label><button className="button">添加或更新成员</button></form>}</section>
         {detail.capabilities.canCreateChild && <button className="button" type="button" onClick={() => setCreating(true)}>新建子任务</button>}
         {!!detail.children.length && <section className="task-children"><h3>子任务</h3>{detail.children.map(child => <button className="task-child-link" type="button" key={child.id} onClick={() => onOpenTask?.(child)}>{child.title}<span className="tag">{child.effectiveRole === 'admin' ? '管理员' : '成员'}</span></button>)}</section>}
-        {detail.capabilities.canManageMembers && <AuditSection title="任务审计记录" endpoint={`/api/v2/tasks/${encodeURIComponent(detail.task.id)}/audit`} />}
+        {detail.capabilities.canManageMembers && <AuditSection key={detail.task.id} title="任务审计记录" endpoint={`/api/v2/tasks/${encodeURIComponent(detail.task.id)}/audit`} />}
       </div>}
   </Dialog>
 }

@@ -271,6 +271,40 @@ test('AC-14 viewers, revision guards, task audience changes, branch isolation, a
   await expectError(await f.json(`/api/v1/threads/${legacyThread.id}`, { discussionMode: 'open' }, { ...dev(), 'Idempotency-Key': 'ac14-v1-mode' }, 'PATCH'), 400, 'invalid_request')
 })
 
+test('AC-14 disabled direct members stay in recipient snapshots while task viewers refresh', async t => {
+  const f = await fixture(t, { LOCAL_USERS: 'leader_a:Leader A,member_b:Member B,member_c:Member C' })
+  const allUsers = await users(f)
+  const direct = allUsers.find(user => user.username === 'member_b')!
+  const viewer = allUsers.find(user => user.username === 'member_c')!
+  const task = await createTask(f, 'Disabled audience task', 'ac14-disabled-task')
+  await f.json(`/api/v2/tasks/${task.id}/members`, { userId: viewer.id, role: 'member' }, { ...dev(), 'Idempotency-Key': 'ac14-disabled-viewer' })
+  const thread = await createThread(f, task.id, 'Disabled audience thread', 'ac14-disabled-thread', 'leader_a', 'private', [direct.id])
+  const beforeDisable = await detail(f, thread.id)
+  const expectedRecipientIds = [...new Set([...beforeDisable.members.map(member => member.userId), ...(beforeDisable.viewers ?? []).map(user => user.id)])].sort()
+
+  f.db.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').run(new Date().toISOString(), direct.id)
+  const afterDirectDisable = await detail(f, thread.id)
+  const directSnapshot = {
+    expectedRecipientIds,
+    expectedMembershipRevision: afterDirectDisable.membershipRevision,
+    expectedMountRevision: afterDirectDisable.mountRevision,
+  }
+  const directPost = await append(f, thread.id, 'leader_a', 'ac14-disabled-direct-post', note('owner can still post', directSnapshot))
+  assert.equal(directPost.response.status, 201)
+
+  f.db.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').run(new Date().toISOString(), viewer.id)
+  const staleViewerPost = await append(f, thread.id, 'leader_a', 'ac14-disabled-viewer-stale', note('viewer changed', directSnapshot))
+  assert.equal(staleViewerPost.response.status, 409)
+  assert.equal((errorResponseSchema.parse(staleViewerPost.body).error.details as { reason: string }).reason, 'recipients')
+  const refreshed = await detail(f, thread.id)
+  assert.equal(refreshed.viewers?.some(user => user.id === viewer.id), false)
+  const refreshedPost = await append(f, thread.id, 'leader_a', 'ac14-disabled-viewer-fresh', note('viewer refreshed', {
+    expectedRecipientIds: [...new Set([...refreshed.members.map(member => member.userId), ...(refreshed.viewers ?? []).map(user => user.id)])].sort(),
+    expectedMembershipRevision: refreshed.membershipRevision,
+    expectedMountRevision: refreshed.mountRevision,
+  }))
+  assert.equal(refreshedPost.response.status, 201)
+})
 test('AC-15 audit endpoints paginate, enforce roles, redact hidden tasks, and require admin cookies', async t => {
   const f = await fixture(t, { LOCAL_USERS: 'leader_a:Leader A,member_b:Member B,member_c:Member C,outsider:Outsider' })
   const allUsers = await users(f)

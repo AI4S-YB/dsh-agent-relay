@@ -503,7 +503,8 @@ export class RelayStore {
       FROM threads WHERE id = ?`).get(threadId)
     if (!thread) throw notFound()
     const currentMemberIds = this.members(threadId).map(member => member.userId).sort()
-    const currentRecipientIds = [...activeAudienceUserIds(this.db, threadId)].sort()
+    const activeAudience = activeAudienceUserIds(this.db, threadId)
+    const currentRecipientIds = [...new Set([...currentMemberIds, ...activeAudience])].sort()
     const audienceConflict = (reason: 'membership' | 'mounts' | 'recipients' | 'members', message: string): never => {
       throw new ApiError(409, 'audience_changed', message, {
         reason, currentMembershipRevision: thread.membershipRevision, currentMountRevision: thread.mountRevision,
@@ -537,7 +538,7 @@ export class RelayStore {
     if (packet && !packet.refs?.length) delete packet.refs
     const askRecipients = packet?.ask?.flatMap(ask => ask.toUserIds ?? []) ?? []
     const mentions = [...new Set([...(input.mentions ?? []), ...askRecipients])]
-    const audience = thread.discussionMode === 'open' ? new Set(currentRecipientIds) : new Set(currentMemberIds)
+    const audience = thread.discussionMode === 'open' ? activeAudience : new Set(currentMemberIds)
     if (mentions.some(id => !audience.has(id))) {
       throw invalid(thread.discussionMode === 'open'
         ? 'mentions and ask recipients must reference active thread audience'

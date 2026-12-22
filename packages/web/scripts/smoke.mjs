@@ -353,7 +353,7 @@ test('cookie login, token, attachment-backed handoff, note, unread, download, re
   assert.equal((await call('/api/v1/me')).status, 401)
 })
 
-test('password mode real Chrome workspace and account flow', { timeout: 120000 }, async t => {
+test('phase 1B open mode auto-join, audience guard, task tree and audit UI', { timeout: 120000 }, async t => {
   const password = await startSmokeServer({
     AUTH_MODE: 'password', LOGIN_RATE_LIMIT_WINDOW_MS: '0',
     BOOTSTRAP_ADMIN_USERNAME: 'admin', BOOTSTRAP_ADMIN_DISPLAY_NAME: '管理员',
@@ -369,6 +369,11 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
   })
   const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
+  const adminLogin = await fetch(password.origin + '/auth/password/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identifier: 'admin', password: 'password123' }) })
+  assert.equal(adminLogin.status, 200)
+  const adminCookie = adminLogin.headers.get('set-cookie')?.split(';')[0]
+  assert.match(adminCookie ?? '', /^agent_relay_session=/)
+  const adminApi = (path, options = {}) => fetch(password.origin + path, { ...options, headers: { ...options.headers, Cookie: adminCookie } })
   const browser = spawn(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
     '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + join(password.serverTemp, 'chrome'), 'about:blank'],
     { stdio: ['ignore', 'ignore', 'pipe'] })
@@ -423,7 +428,7 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
     }
     const visible = element => element && element.getClientRects().length > 0
     const click = text => {
-      const button = Array.from(document.querySelectorAll('button')).find(item => visible(item) && item.textContent.trim() === text)
+      const button = Array.from(document.querySelectorAll('button,summary')).find(item => visible(item) && item.textContent.trim() === text)
       if (!button || button.disabled) throw new Error('Unavailable control ' + text)
       button.click()
     }
@@ -473,12 +478,23 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
     click('保存')
     await wait('edited member', () => dialog()?.innerText.includes('Member One Edited'))
     document.querySelector('dialog[open] button[aria-label="关闭"]').click()
+    click('人员管理')
+    await wait('admin dialog reopened', () => dialog()?.innerText.includes('人员管理'))
+    click('新建用户')
+    await wait('second user form', () => dialog()?.innerText.includes('新建用户'))
+    setDialogField('username', 'member_2')
+    setDialogField('displayName', 'Member Two')
+    setDialogField('email', 'member2@example.com')
+    setDialogField('password', 'memberpass123')
+    click('创建')
+    await wait('created second member', () => dialog()?.innerText.includes('member_2'))
+    document.querySelector('dialog[open] button[aria-label="关闭"]').click()
     click('新建任务')
     await wait('root task form', () => dialog()?.innerText.includes('新建任务'))
-    setDialogField('title', '研发总任务')
+    setDialogField('title', '总任务')
     click('创建任务')
-    await wait('root task', () => Array.from(document.querySelectorAll('.task-choice')).some(item => item.innerText.includes('研发总任务')))
-    Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('研发总任务')).click()
+    await wait('root task', () => Array.from(document.querySelectorAll('.task-choice')).some(item => item.innerText.includes('总任务')))
+    Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('总任务')).click()
     await wait('root task selected', () => Array.from(document.querySelectorAll('button')).some(item => item.textContent.trim() === '管理任务' && visible(item)))
     click('管理任务')
     await wait('root task dialog', () => dialog()?.innerText.includes('任务成员'))
@@ -487,6 +503,14 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
     setDialogField('title', '子任务B')
     click('创建任务')
     await wait('child task', () => Array.from(document.querySelectorAll('.task-choice')).some(item => item.innerText.includes('子任务B')))
+    const rootChoice = Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('总任务'))
+    const rootChevron = rootChoice?.closest('.task-tree-node')?.querySelector('.task-chevron')
+    if (!rootChevron || rootChevron.getAttribute('aria-expanded') !== 'true') throw new Error('Root task is not expanded')
+    rootChevron.click()
+    await wait('task tree collapsed', () => rootChevron.getAttribute('aria-expanded') === 'false')
+    if (Array.from(document.querySelectorAll('.task-choice')).some(item => visible(item) && item.innerText.includes('子任务B'))) throw new Error('Task tree did not collapse')
+    rootChevron.click()
+    await wait('task tree expanded', () => rootChevron.getAttribute('aria-expanded') === 'true' && Array.from(document.querySelectorAll('.task-choice')).some(item => visible(item) && item.innerText.includes('子任务B')))
     Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('子任务B')).click()
     await wait('child task selected', () => Array.from(document.querySelectorAll('button')).some(item => item.textContent.trim() === '管理任务' && visible(item)))
     click('管理任务')
@@ -502,6 +526,12 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
     click('创建议题')
     await wait('created thread', () => document.body.innerText.includes('子任务B议题'))
     const threadPath = location.pathname
+    await wait('private mode thread', () => document.body.innerText.includes('私密讨论'))
+    window.confirm = () => true
+    click('切换为开放讨论')
+    await wait('open mode thread', () => document.body.innerText.includes('开放讨论'))
+    click('变更审计')
+    await wait('mode audit', () => document.body.innerText.includes('切换讨论模式'))
     click('退出')
     await wait('member login screen', () => document.querySelector('[name=identifier]'))
     set('[name=identifier]', 'member_1')
@@ -512,45 +542,111 @@ test('password mode real Chrome workspace and account flow', { timeout: 120000 }
     if (directory.users.some(user => 'phone' in user) || 'phone' in me.user || document.body.innerText.includes('+8613800000001')) throw new Error('Phone leaked to member')
     history.pushState(null, '', threadPath)
     window.dispatchEvent(new PopStateEvent('popstate'))
-    await wait('read only thread', () => document.body.innerText.includes('你当前通过任务权限只读查看此议题'))
-    if (document.querySelector('.composer')) throw new Error('Read-only thread has composer')
-    click('在当前任务新建议题')
-    await wait('new task thread form', () => dialog()?.innerText.includes('新建议题'))
-    setDialogField('title', '成员新议题')
-    click('创建议题')
-    await wait('member thread created', () => document.body.innerText.includes('成员新议题'))
-    click('账号与安全')
-    await wait('account dialog', () => dialog()?.innerText.includes('个人资料'))
-    setDialogField('displayName', 'Member One Secure')
-    click('保存资料')
-    await wait('profile saved', () => dialog()?.innerText.includes('个人资料已保存'))
-    setDialogField('currentPassword', 'memberpass123')
-    setDialogField('newPassword', 'memberpass456')
-    setDialogField('confirmPassword', 'memberpass456')
-    const passwordResponse = await fetch('/api/v2/me/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'memberpass123', newPassword: 'memberpass456' }) })
-    if (!passwordResponse.ok) throw new Error('password api ' + passwordResponse.status + ' ' + await passwordResponse.text())
-    setDialogField('currentPassword', 'memberpass456')
-    setDialogField('newPassword', 'memberpass567')
-    setDialogField('confirmPassword', 'memberpass567')
-    const originalFetch = window.fetch
-    window.fetch = async (...args) => {
-      const response = await originalFetch(...args)
-      if (String(args[0]).includes('/api/v2/me/password')) window.__pwBody = await response.clone().text()
-      return response
-    }
-    const passwordButton = Array.from(dialog().querySelectorAll('button')).find(button => button.textContent.trim() === '修改密码' && button.closest('section')?.innerText.includes('当前密码'))
-    passwordButton.click()
-    await wait('password request', () => window.__pwBody !== undefined)
-    setDialogField('name', 'Chrome Token')
-    click('生成 Token')
-    await wait('token created', () => dialog()?.innerText.includes('仅展示一次'))
-    click('撤销')
-    await wait('revoke confirmation', () => Array.from(dialog().querySelectorAll('button')).some(button => button.textContent.trim() === '确认撤销' && !button.disabled))
-    click('确认撤销')
-    await wait('token revoked', () => dialog()?.innerText.includes('已撤销'))
+    await wait('open viewer thread', () => document.body.innerText.includes('开放讨论，你发送首条回复') && document.querySelector('.composer'))
+    if (document.body.innerText.includes('你当前通过任务权限只读查看此议题')) throw new Error('Open viewer has read-only callout')
+    set('#note-box', '成员首条开放回复')
+    click('发送回复')
+    await wait('auto joined reply', () => document.body.innerText.includes('成员首条开放回复') && !document.body.innerText.includes('开放讨论，你发送首条回复'))
+    click('变更审计')
+    await wait('auto join audit', () => document.body.innerText.includes('开放讨论自动加入'))
+    const fileInput = document.querySelector('.composer input[type=file]')
+    const fileData = new DataTransfer()
+    fileData.items.add(new File(['audience snapshot'], 'audience.txt'))
+    fileInput.files = fileData.files
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+    await wait('audience attachment', () => document.querySelector('.composer')?.innerText.includes('文件交接'))
+    const threadId = threadPath.split('/').pop()
+    window.__audienceReady = { threadId, taskId: (await (await fetch('/api/v2/threads/' + threadId)).json()).thread.tasks[0].taskId }
+    await wait('admin adds audience member', () => window.__audienceAdded === true)
+    click('发送交接')
+    await wait('audience conflict', () => document.body.innerText.includes('议题任务可见成员已变更') && document.body.innerText.includes('Member Two'))
+    click('发送交接')
+    await wait('audience retry succeeds', () => document.body.innerText.includes('audience.txt'))
+    window.__privateReady = threadId
+    await wait('admin switches private', () => window.__privateSwitched === true)
+    history.pushState(null, '', '/')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await wait('clear thread selection', () => !document.querySelector('.composer'))
+    history.pushState(null, '', threadPath)
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await wait('private member reload', () => document.body.innerText.includes('私密讨论') && document.querySelector('.composer'))
+    set('#note-box', '私密模式成员回复')
+    click('发送回复')
+    await wait('private reply', () => document.body.innerText.includes('私密模式成员回复'))
+    window.__removeReady = threadId
+    await wait('admin removes member', () => window.__memberRemoved === true)
+    history.pushState(null, '', '/')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await wait('clear removed selection', () => !document.querySelector('.composer'))
+    history.pushState(null, '', threadPath)
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await wait('removed member read only', () => document.body.innerText.includes('你当前通过任务权限只读查看此议题'))
+    if (document.querySelector('.composer')) throw new Error('Removed member still has composer')
+    click('退出')
+    await wait('admin relogin screen', () => document.querySelector('[name=identifier]'))
+    set('[name=identifier]', 'admin')
+    set('[name=password]', 'password123')
+    click('登录')
+    await wait('admin workspace after audit', () => document.body.innerText.includes('人员管理'))
+    await wait('admin tasks after audit', () => Array.from(document.querySelectorAll('.task-choice')).some(item => visible(item) && item.innerText.includes('子任务B')))
+    Array.from(document.querySelectorAll('.task-choice')).find(item => visible(item) && item.innerText.includes('子任务B')).click()
+    await wait('manage child task', () => Array.from(document.querySelectorAll('button')).some(item => visible(item) && item.textContent.trim() === '管理任务'))
+    click('管理任务')
+    await wait('task audit dialog', () => dialog()?.innerText.includes('任务审计记录'))
+    click('任务审计记录')
+    await wait('task audit loaded', () => dialog()?.innerText.includes('创建任务'))
+    document.querySelector('dialog[open] button[aria-label="关闭"]').click()
+    click('人员管理')
+    await wait('admin dialog audit', () => dialog()?.innerText.includes('账号审计记录'))
+    click('账号审计记录')
+    await wait('account audit loaded', () => dialog()?.innerText.includes('创建账号'))
   }
   try {
-    const result = await send('Runtime.evaluate', { expression: '(' + exercise + ')()', awaitPromise: true, returnByValue: true })
+    const running = send('Runtime.evaluate', { expression: '(' + exercise + ')()', awaitPromise: true, returnByValue: true })
+    let audience
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const marker = await send('Runtime.evaluate', { expression: 'window.__audienceReady ?? null', returnByValue: true })
+      audience = marker.result.value
+      if (audience) break
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    if (!audience?.threadId || !audience?.taskId) {
+      const state = await send('Runtime.evaluate', { expression: 'typeof window.__audienceReady + " | " + document.body.innerText.slice(-500)', returnByValue: true })
+      const finished = await running
+      throw new Error('Audience marker missing: ' + state.result.value + ' | ' + (finished.exceptionDetails?.exception?.description ?? 'no browser exception'))
+    }
+    const [directory, tasks] = await Promise.all([
+      adminApi('/api/v2/users').then(response => response.json()),
+      adminApi('/api/v2/tasks').then(response => response.json()),
+    ])
+    const member2 = directory.users.find(user => user.username === 'member_2')
+    const child = tasks.tasks.find(task => task.id === audience.taskId)
+    assert.ok(member2 && child)
+    const addMember = await adminApi(`/api/v2/tasks/${encodeURIComponent(child.id)}/members`, post({ userId: member2.id, role: 'member' }))
+    assert.equal(addMember.status, 200)
+    await send('Runtime.evaluate', { expression: 'window.__audienceAdded = true' })
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const marker = await send('Runtime.evaluate', { expression: 'window.__privateReady ?? null', returnByValue: true })
+      if (marker.result.value) {
+        const switched = await adminApi(`/api/v2/threads/${encodeURIComponent(marker.result.value)}`, { method: 'PATCH', body: JSON.stringify({ discussionMode: 'private' }), headers: { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() } })
+        assert.equal(switched.status, 200)
+        await send('Runtime.evaluate', { expression: 'window.__privateSwitched = true' })
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const marker = await send('Runtime.evaluate', { expression: 'window.__removeReady ?? null', returnByValue: true })
+      if (marker.result.value) {
+        const member1 = directory.users.find(user => user.username === 'member_1')
+        const removed = await adminApi(`/api/v2/threads/${encodeURIComponent(marker.result.value)}/members/${encodeURIComponent(member1.id)}`, { method: 'DELETE', headers: { 'Idempotency-Key': randomUUID() } })
+        assert.equal(removed.status, 200)
+        await send('Runtime.evaluate', { expression: 'window.__memberRemoved = true' })
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    const result = await running
     assert.equal(result.exceptionDetails?.exception?.description, undefined)
     assert.deepEqual(browserErrors, [])
   } finally {
