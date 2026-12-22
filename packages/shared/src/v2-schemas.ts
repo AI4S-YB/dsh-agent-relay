@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import {
   appendNodeSchema,
+  handoffPacketV1Schema,
+  nodeAttachmentInputSchema,
   nodeFileSchema,
   nodeSummarySchema,
   threadLiveStateSchema,
@@ -225,6 +227,7 @@ export const v2ThreadSchema = z.strictObject({
   hasUnreadMention: z.boolean(),
   latestNodeSummary: nodeSummarySchema.nullable(),
   members: z.array(threadMemberSchema),
+  viewers: z.array(v2DirectoryUserSchema).optional(),
   tasks: z.array(v2ThreadTaskMountSchema),
   hasHiddenTasks: z.boolean(),
   capabilities: v2ThreadCapabilitiesSchema,
@@ -264,9 +267,119 @@ export const createThreadV2Schema = z.strictObject({
   taskId: id,
   title: text,
   memberIds: z.array(id).optional(),
+  discussionMode: discussionModeSchema.optional(),
   initialNode: appendNodeSchema.optional(),
 })
 export type CreateThreadV2 = z.infer<typeof createThreadV2Schema>
+
+export const updateThreadV2Schema = z.strictObject({
+  title: text.optional(),
+  status: threadStatusSchema.optional(),
+  discussionMode: discussionModeSchema.optional(),
+}).refine(
+  value => value.title !== undefined || value.status !== undefined || value.discussionMode !== undefined,
+  'Provide title, status, or discussionMode',
+)
+export type UpdateThreadV2 = z.infer<typeof updateThreadV2Schema>
+
+const v2AppendNodeFields = {
+  attachments: z.array(nodeAttachmentInputSchema).optional(),
+  expectedMemberIds: z.array(id).optional(),
+  expectedRecipientIds: z.array(id).optional(),
+  expectedMembershipRevision: seq.optional(),
+  expectedMountRevision: seq.optional(),
+  replyToSeq: seq.optional(),
+  mentions: z.array(id).optional(),
+  fileIds: z.array(id).optional(),
+}
+
+export const appendNodeV2Schema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...v2AppendNodeFields,
+    kind: z.literal('handoff'),
+    bodyText: z.string().optional(),
+    packet: handoffPacketV1Schema,
+  }),
+  z.strictObject({
+    ...v2AppendNodeFields,
+    kind: z.literal('note'),
+    bodyText: z.string().refine(value => value.trim().length > 0, 'Must contain text'),
+  }),
+]).refine(input => !input.fileIds || !input.attachments, {
+  path: ['attachments'],
+  message: 'Use fileIds or attachments, not both',
+}).refine(input => {
+  const ids = input.fileIds ?? input.attachments?.map(item => item.fileId) ?? []
+  return new Set(ids).size === ids.length
+}, {
+  path: ['attachments'],
+  message: 'Duplicate attachment',
+})
+export type AppendNodeV2 = z.infer<typeof appendNodeV2Schema>
+
+export const v2NodeResponseSchema = z.strictObject({
+  node: threadNodeSchema,
+  autoJoined: z.boolean().optional(),
+})
+export type V2NodeResponse = z.infer<typeof v2NodeResponseSchema>
+
+export const auditActionSchema = z.enum([
+  'user.created',
+  'user.updated',
+  'user.disabled',
+  'user.enabled',
+  'user.role_changed',
+  'user.password_changed',
+  'user.password_reset',
+  'task.created',
+  'task.updated',
+  'task.member_upserted',
+  'task.member_removed',
+  'thread.created',
+  'thread.updated',
+  'thread.mode_changed',
+  'thread.member_added',
+  'thread.member_auto_joined',
+  'thread.member_removed',
+  'thread.owner_transferred',
+  'thread.task_attached',
+  'thread.task_detached',
+  'thread.task_moved',
+])
+export type AuditActionV2 = z.infer<typeof auditActionSchema>
+
+export const v2AuditActorSchema = z.strictObject({
+  id,
+  username: usernameSchema,
+  displayName: text,
+})
+export type V2AuditActor = z.infer<typeof v2AuditActorSchema>
+
+export const v2AuditEventSchema = z.strictObject({
+  id,
+  actorId: id,
+  actor: v2AuditActorSchema,
+  action: auditActionSchema,
+  objectType: z.enum(['user', 'task', 'thread']),
+  objectId: id,
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: timestamp,
+})
+export type V2AuditEvent = z.infer<typeof v2AuditEventSchema>
+
+export const v2AuditEventsResponseSchema = z.strictObject({
+  items: z.array(v2AuditEventSchema),
+  nextCursor: z.string().nullable(),
+})
+export type V2AuditEventsResponse = z.infer<typeof v2AuditEventsResponseSchema>
+
+export const listAuditQuerySchema = z.strictObject({
+  limit: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(1).max(200)).default(50),
+  cursor: text.optional(),
+  action: auditActionSchema.optional(),
+  objectId: id.optional(),
+})
+export type ListAuditQuery = z.infer<typeof listAuditQuerySchema>
 
 export const listThreadsV2QuerySchema = z.strictObject({
   status: threadStatusSchema.optional(),
