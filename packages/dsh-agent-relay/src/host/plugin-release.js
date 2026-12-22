@@ -52,5 +52,11 @@ export function compatibleUpdate(release, installed, running, installedSource) {
   if (!commit || !fullCommit.test(commit)) return update
   const pin = '#' + commit + '&path:' + pluginPath
   const prefix = pinnedRelayPrefix(installedSource)
-  return { ...update, installSpec: 'github:' + releaseRepository + pin, ...(prefix ? { gitSpec: prefix + pin } : {}) }
+  const git = prefix ? {
+    gitSpec: prefix + pin,
+    ...(/^(?:github:|https?:\/\/)/i.test(prefix) ? {
+      gitFallbackSpec: 'git+ssh://git@github.com/' + releaseRepository + '.git' + pin,
+    } : {}),
+  } : {}
+  return { ...update, installSpec: 'github:' + releaseRepository + pin, ...git }
 }

@@ -91,7 +91,7 @@ export const rpc = {
   markThreadRead: contract(thread.extend({ lastReadSeq: cursor, readerId: id }), { lastReadSeq: cursor }),
   checkPluginUpdate: contract(session, { installedVersion: z.string(), update: z.strictObject({
     version: z.string(), releaseUrl: z.url(), downloadUrl: z.url(),
-    gitSpec: z.string().optional(), installSpec: z.string().optional(),
+    gitSpec: z.string().optional(), gitFallbackSpec: z.string().optional(), installSpec: z.string().optional(),
   }).nullable() }),
   getThreadFiles: contract(thread.extend({ view: z.enum(['latest', 'all']).optional(), artifactId: threadId.optional(),
     snapshotSeq: cursor.optional(), limit: seq.max(200).optional(), cursor: z.string().min(1).max(4096).optional() }),

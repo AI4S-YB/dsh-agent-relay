@@ -425,13 +425,19 @@ function createClientServices(ctx) {
     if (method === 'saveCredential' || method === 'saveConfig') clearDrafts()
     return reply.value
   }
-  async function updatePlugin(version, spec) {
+  async function updatePlugin(version, spec, fallbackSpec) {
     // DSH unloads this client during HMR. Keep the update RPC alive through removal and installation.
-    const reply = await ctx.connection.rpc.call('/api', 'pluginManager/updateBundle', {
-      args: { name: packageId, version, options: { spec, requestId: randomKey() } },
+    const run = target => ctx.connection.rpc.call('/api', 'pluginManager/updateBundle', {
+      args: { name: packageId, version, options: { spec: target, requestId: randomKey() } },
     })
-    if (!reply?.ok) throw new Error(reply?.error?.code ?? 'transport_unavailable')
-    return reply.value
+    const first = await run(spec)
+    if (!first?.ok) throw new Error(first?.error?.code ?? 'transport_unavailable')
+    if (fallbackSpec && first.value?.step === 'check' && first.value?.result?.changed === false &&
+      first.value?.result?.application === 'failed' && first.value?.result?.failedAt === 'spec-host') {
+      const second = await run(fallbackSpec)
+      if (second?.ok && (second.value?.step !== 'check' || second.value?.result?.application !== 'failed')) return second.value
+    }
+    return first.value
   }
   async function downloadFile(sessionId, threadId, fileId, onProgress, signal) {
     const { downloadId, filename, sizeBytes, chunkSize } = await call('prepareFileDownload', { sessionId, threadId, fileId }, signal)

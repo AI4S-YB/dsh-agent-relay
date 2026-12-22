@@ -108,6 +108,115 @@ test('native plugin update RPC survives client teardown', async () => {
   assert.equal(await update, value)
 })
 
+test('native plugin update retries a GitHub check failure over SSH', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const calls = []
+  const responses = [
+    { ok: true, value: { step: 'check', result: { changed: false, application: 'failed', failedAt: 'spec-host' } } },
+    { ok: true, value: { step: 'install', result: { application: 'applied' } } },
+  ]
+  const create = runInNewContext(source + '\ncreateClientServices', {
+    AbortController, AbortSignal, crypto, h() {}, document: {}, window: {},
+  })
+  const services = create({
+    sidebarRight: { mounted: { getSnapshot: () => undefined } }, sessions: {}, effect() {}, on() {},
+    connection: { rpc: { call: async (_base, method, { args }) => {
+      calls.push([method, args.options.spec])
+      return responses.shift()
+    } } },
+  })
+  const version = '0.3.5'
+  const spec = 'github:AI4S-YB/dsh-agent-relay#' + 'a'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const fallback = 'git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git#' + 'a'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const result = await services.updatePlugin(version, spec, fallback)
+  assert.deepEqual(result, { step: 'install', result: { application: 'applied' } })
+  assert.deepEqual(calls, [['pluginManager/updateBundle', spec], ['pluginManager/updateBundle', fallback]])
+})
+
+test('native plugin update does not retry other failures or completed checks', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const create = runInNewContext(source + '\ncreateClientServices', {
+    AbortController, AbortSignal, crypto, h() {}, document: {}, window: {},
+  })
+  const spec = 'github:AI4S-YB/dsh-agent-relay#' + 'a'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const fallback = 'git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git#' + 'a'.repeat(40) + '&path:packages/dsh-agent-relay'
+  for (const value of [
+    { step: 'install', result: { application: 'failed', failedAt: 'install' } },
+    { step: 'check', result: { changed: true, application: 'applied' } },
+  ]) {
+    const calls = []
+    const services = create({
+      sidebarRight: { mounted: { getSnapshot: () => undefined } }, sessions: {}, effect() {}, on() {},
+      connection: { rpc: { call: async (_base, method, { args }) => {
+        calls.push([method, args.options.spec])
+        return { ok: true, value }
+      } } },
+    })
+    assert.deepEqual(await services.updatePlugin('0.3.5', spec, fallback), value)
+    assert.deepEqual(calls, [['pluginManager/updateBundle', spec]])
+  }
+})
+
+test('plugin update notice stays in the page after the message center unmounts', async () => {
+  const source = await readFile(new URL('../src/client/center.js', import.meta.url), 'utf8')
+  const page = []
+  const document = {
+    createElement: () => ({
+      children: [], style: {}, setAttribute() {},
+      append(...children) { this.children.push(...children) },
+      addEventListener(type, listener) { this[type] = listener },
+      remove() { page.splice(page.indexOf(this), 1) },
+    }),
+    getElementById: id => page.find(item => item.id === id),
+    body: { append: element => page.push(element) },
+  }
+  let finish
+  let unmount
+  const pending = new Promise(resolve => { finish = resolve })
+  const PluginUpdateBanner = runInNewContext(source + '\nPluginUpdateBanner', {
+    document, h: (_tag, _props, ...children) => children, group: (...children) => children,
+    button: (_label, click) => click, notice() {},
+    React: { useState: () => [null, value => assert.equal(value, null)] },
+    useJob: () => ({ async run(work, done) {
+      let mounted = true
+      unmount = () => { mounted = false }
+      const result = await work()
+      if (mounted) done(result)
+    } }),
+  })
+  const version = '0.3.9'
+  const gitSpec = 'github:AI4S-YB/dsh-agent-relay#' + 'f'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const gitFallbackSpec = 'git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git#' + 'f'.repeat(40) + '&path:packages/dsh-agent-relay'
+  const services = { updatePlugin(target, spec, fallback) {
+    assert.equal(target, version)
+    assert.equal(spec, gitSpec)
+    assert.equal(fallback, gitFallbackSpec)
+    assert.match(page[0].children[0].textContent, /正在更新.*0\.3\.9/)
+    return pending
+  } }
+  const [[start]] = PluginUpdateBanner({ services, update: { version, gitSpec, gitFallbackSpec }, installedVersion: '0.3.8' })
+  const update = start()
+  unmount()
+  finish({ result: { application: 'applied' } })
+  await update
+  const [message, close] = page[0].children
+  assert.match(message.textContent, /已安装 Agent Relay 0\.3\.9.*设置 → 插件.*批准/)
+  close.click()
+  assert.equal(page.length, 0)
+})
+
+test('plugin update feedback reports fallback install failure and rollback', async () => {
+  const source = await readFile(new URL('../src/client/center.js', import.meta.url), 'utf8')
+  const pluginUpdateFeedback = runInNewContext(source + '\npluginUpdateFeedback', {})
+  const feedback = pluginUpdateFeedback('0.3.9', {
+    result: { application: 'failed', error: { code: 'install_failed' } },
+    restore: { application: 'applied' },
+  })
+  assert.equal(feedback.success, undefined)
+  assert.match(feedback.text, /更新失败（install_failed）/)
+  assert.match(feedback.text, /已自动回滚到原版本。/)
+})
+
 test('message center starts a fresh view when the Relay account changes', async () => {
   const source = await readFile(new URL('../src/client/center.js', import.meta.url), 'utf8')
   const Center = runInNewContext(source + '\nCenter', { h: (type, props) => ({ type, props }) })

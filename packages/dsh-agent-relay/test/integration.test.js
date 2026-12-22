@@ -41,6 +41,9 @@ test('Git release updates preserve each pinned Relay transport and keep a tarbal
     'git@github.com:' + repository + '.git']) {
     const update = compatibleUpdate(release, '0.3.4', release.dshVersion, prefix + '#path:/' + path + '/&' + prior.toUpperCase())
     assert.equal(update.gitSpec, prefix + next)
+    const fallback = /^(?:github:|https?:\/\/)/i.test(prefix)
+      ? 'git+ssh://git@github.com/' + repository + '.git' + next : undefined
+    assert.equal(update.gitFallbackSpec, fallback)
     assert.equal(update.installSpec, expected)
   }
   for (const source of [

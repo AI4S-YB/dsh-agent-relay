@@ -296,26 +296,66 @@ function Center({ services, sessionId, ...props }) {
   return h(CenterAccount, { key: summary.user?.id ?? '', services, sessionId, summary, ...props })
 }
 
+function showPluginUpdateNotice(text) {
+  // The page stays open when DSH unloads Relay and destroys its message center.
+  const toast = document.createElement('div')
+  toast.id = 'agent-relay-update-notice'
+  toast.style.cssText = `
+    position:fixed;inset-block-start:16px;inset-inline-end:16px;z-index:10000;
+    box-sizing:border-box;width:max-content;max-width:min(420px,calc(100vw - 32px));
+    display:flex;align-items:start;gap:12px;padding:12px 14px;border-radius:10px;
+    border:1px solid var(--dsw-alias-border-l2,GrayText);
+    background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-label-primary,CanvasText);
+    box-shadow:0 4px 16px #0003;font:inherit;font-size:14px;line-height:1.5;
+  `
+  const message = document.createElement('span')
+  message.setAttribute('role', 'status')
+  const dismiss = document.createElement('button')
+  dismiss.type = 'button'
+  dismiss.textContent = '关闭'
+  dismiss.style.cssText = 'flex:none;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;padding:0'
+  dismiss.addEventListener('click', () => toast.remove())
+  document.getElementById(toast.id)?.remove()
+  toast.append(message, dismiss)
+  document.body.append(toast)
+  message.textContent = text
+  return value => { message.textContent = value }
+}
+
+function pluginUpdateFeedback(version, { result, restore }) {
+  const approval = '如消息中心未恢复，请到「设置 → 插件」点击 Agent Relay 的「批准」。'
+  if (result.application === 'applied') {
+    return { success: true, text: '已安装 Agent Relay ' + version + '。' + approval }
+  }
+  if (result.application === 'restart-required') {
+    return { success: true, text: '已安装 Agent Relay ' + version + '，请重启 DSH。' + approval }
+  }
+  const code = result.error?.code
+  const failure = result.application === 'cancelled' ? '更新已取消' : '更新失败' + (code ? '（' + code + '）' : '')
+  const rollback = { applied: '已自动回滚到原版本。', 'restart-required': '已重新安装原版本，请重启 DSH 生效。',
+    failed: '自动回滚失败。', cancelled: '自动回滚已取消。' }
+  return { text: failure + '。' + (rollback[restore?.application] ?? '') }
+}
+
+async function updateWithNotice(services, update) {
+  const report = showPluginUpdateNotice('正在更新 Agent Relay 到 ' + update.version +
+    '。安装后如消息中心消失，请到「设置 → 插件」点击「批准」。')
+  let feedback
+  try {
+    feedback = pluginUpdateFeedback(update.version, await services.updatePlugin(update.version, update.gitSpec, update.gitFallbackSpec))
+  } catch {
+    feedback = { text: '未收到 Agent Relay 的更新结果，请到「设置 → 插件」查看安装和批准状态。' }
+  }
+  report(feedback.text)
+  return feedback
+}
+
 function PluginUpdateBanner({ services, update, installedVersion }) {
   const job = useJob()
   const [feedback, setFeedback] = React.useState(null)
   function start() {
     setFeedback(null)
-    return job.run(() => services.updatePlugin(update.version, update.gitSpec), ({ result, restore }) => {
-      if (result.application === 'applied') {
-        setFeedback({ success: true, text: '已更新到 ' + update.version + '，正在重载…' })
-        return
-      }
-      if (result.application === 'restart-required') {
-        setFeedback({ success: true, text: '已安装 ' + update.version + '，请重启 DSH 生效。' })
-        return
-      }
-      const code = result.error?.code
-      const failure = result.application === 'cancelled' ? '更新已取消' : '更新失败' + (code ? '（' + code + '）' : '')
-      const rollback = { applied: '已自动回滚到原版本。', 'restart-required': '已重新安装原版本，请重启 DSH 生效。',
-        failed: '自动回滚失败。', cancelled: '自动回滚已取消。' }
-      setFeedback({ text: failure + '。' + (rollback[restore?.application] ?? '') })
-    }, () => setFeedback({ text: 'DSH 更新请求失败，请重试。' }))
+    return job.run(() => updateWithNotice(services, update), setFeedback)
   }
   return h('div', null,
     group(update.gitSpec ? button(job.busy ? '更新中…' : '立即更新', start, {
