@@ -96,6 +96,12 @@ summary:focus-visible { outline-offset: -2px; }
 .brand { display: flex; align-items: center; gap: .65rem; font-weight: 750; letter-spacing: -.02em; }
 .brand-mark { display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--radius); background: var(--accent); color: white; flex: none; }
 .tag { font-size: .75rem; font-weight: 650; padding: .15rem .4rem; border-radius: 4px; background: var(--surface); color: var(--muted); }
+.mode-badge { font-size: .78rem; font-weight: 700; padding: .2rem .5rem; border-radius: 4px; }
+.mode-badge.private { color: var(--muted); background: var(--surface); }
+.mode-badge.open { color: var(--accent-strong); background: var(--accent-soft); }
+.viewer-group { display: grid; gap: .3rem; flex-basis: 100%; background: var(--ochre-soft) !important; color: var(--ochre) !important; }
+.viewer-list { display: flex; flex-wrap: wrap; gap: .25rem; }
+.viewer-chip { padding: .1rem .35rem; border: 1px solid #dbc994; border-radius: 4px; font-size: .74rem; }
 
 .auth-shell { min-height: 100dvh; padding: clamp(1rem, 8vh, 5rem) 1rem; display: grid; place-items: center; }
 .auth-card { width: min(100%, 440px); padding: clamp(1.2rem, 5vw, 2rem); border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); }
@@ -247,6 +253,28 @@ dialog::backdrop { background: rgb(21 35 27 / 48%); }
 .token-list p { font-size: .8rem; }
 .token-mint { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-top: .8rem; }
 .task-panel { padding: .8rem 1rem .45rem; border-bottom: 1px solid var(--line); background: var(--paper); }
+.task-tree-row { display: flex; align-items: stretch; gap: .15rem; }
+.task-tree-row .task-choice { flex: 1; }
+.task-chevron { display: grid; place-items: center; width: 36px; min-height: 36px; border: 0; border-radius: var(--radius); color: var(--muted); background: transparent; }
+.task-chevron[aria-expanded='true'] svg { transform: rotate(90deg); }
+.task-chevron svg { transition: transform .15s ease; }
+.task-chevron-spacer { width: 36px; flex: none; }
+.task-tree-children { display: grid; }
+.task-row-meta { display: inline-flex; align-items: center; gap: .3rem; }
+.task-choice.all-tasks { margin-bottom: .1rem; }
+.task-children { display: grid; gap: .35rem; padding-top: .7rem; border-top: 1px solid var(--line); }
+.task-child-link { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 44px; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); text-align: left; }
+.audit-section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); }
+.audit-section summary { color: var(--accent-strong); }
+.audit-content { display: grid; gap: .6rem; padding: 0 .75rem .75rem; }
+.audit-list { display: grid; gap: 0; list-style: none; margin: 0; padding: 0; border-left: 2px solid #c5dacb; }
+.audit-row { position: relative; display: grid; gap: .18rem; padding: .6rem .7rem .6rem 1rem; border-bottom: 1px solid var(--line); }
+.audit-row::before { position: absolute; content: ''; width: .48rem; height: .48rem; border-radius: 50%; background: var(--accent); left: -.29rem; top: .85rem; }
+.audit-row-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem; }
+.audit-actor, .audit-meta { color: var(--muted); font-size: .8rem; }
+.mount-warning { color: var(--ochre); background: var(--ochre-soft); border: 1px solid #dbc994; border-radius: var(--radius); padding: .55rem .65rem; font-size: .85rem; }
+.open-reply-callout { border-left: 3px solid var(--accent); }
+
 .task-panel-head { display: flex; align-items: center; justify-content: space-between; gap: .45rem; margin-bottom: .4rem; }
 .task-panel-head .form-actions { justify-content: flex-start; }
 .task-choice { display: flex; align-items: center; justify-content: space-between; gap: .4rem; width: 100%; min-height: 36px; padding: .35rem .55rem; border: 1px solid transparent; border-radius: var(--radius); color: var(--ink); background: transparent; text-align: left; }

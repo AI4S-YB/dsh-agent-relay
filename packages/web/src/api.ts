@@ -1,4 +1,4 @@
-import type { AppendNodeRequest, FileResponse, NodeAttachmentInput, NodeResponse, ThreadFilesResponse } from '@local/agent-relay-shared'
+import type { AppendNodeV2, FileResponse, NodeAttachmentInput, ThreadFilesResponse, V2NodeResponse } from '@local/agent-relay-shared'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly details?: unknown) {
@@ -61,8 +61,8 @@ export function mutationKey(delivery: Delivery, body: unknown): string {
 }
 
 export async function sendNode(
-  id: string, node: AppendNodeRequest, files: Attachment[], delivery: Delivery, onProgress: (progress: string) => void,
-): Promise<NodeResponse> {
+  id: string, node: AppendNodeV2, files: Attachment[], delivery: Delivery, onProgress: (progress: string) => void,
+): Promise<V2NodeResponse> {
   const path = threadPath(id)
   const attachments: NodeAttachmentInput[] = []
   for (const [index, { file, replacesFileId, note }] of files.entries()) {
@@ -87,7 +87,7 @@ export async function sendNode(
   onProgress('正在发送节点')
   const body = { ...node, attachments }
   try {
-    return await api<NodeResponse>(`${path}/nodes`, json('POST', body, mutationKey(delivery, body)))
+    return await api<V2NodeResponse>(`${path}/nodes`, json('POST', body, mutationKey(delivery, body)))
   } catch (error) {
     if (error instanceof ApiError && error.code === 'stage_expired') {
       const expired = (error.details as { fileId?: string } | undefined)?.fileId
