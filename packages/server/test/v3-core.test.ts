@@ -192,7 +192,7 @@ test('authz recursive CTEs are cycle-safe and redact hidden task paths', () => {
   assert.throws(() => checkAntichain(db, []), error => (error as { code?: string }).code === 'last_thread_mount')
   const ownerAuthz = authorizeThread(db, 'owner', 'th')
   assert.equal(ownerAuthz?.capabilities.canManageMounts, true)
-  assert.equal(ownerAuthz?.capabilities.canChangeMode, false)
+  assert.equal(ownerAuthz?.capabilities.canChangeMode, true)
   const viewerAuthz = authorizeThread(db, 'viewer', 'th')
   assert.equal(viewerAuthz?.hasVisibleMount, true)
   assert.equal(viewerAuthz?.capabilities.canReply, false)
@@ -205,7 +205,7 @@ test('authz recursive CTEs are cycle-safe and redact hidden task paths', () => {
 test('audit writer records every action and rejects sensitive metadata recursively', () => {
   const db = openDatabase(':memory:')
   seedUser(db, 'u1', 'user')
-  assert.equal(AUDIT_ACTIONS.length, 19)
+  assert.equal(AUDIT_ACTIONS.length, 21)
   const id = writeAuditEvent(db, {
     actorId: 'u1', action: 'user.updated', objectType: 'user', objectId: 'u1',
     metadata: { passwordUpdated: true, nested: [{ changed: true }] },

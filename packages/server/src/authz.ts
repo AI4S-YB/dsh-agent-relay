@@ -1,3 +1,4 @@
+import type { User } from '@local/agent-relay-shared'
 import type { RelayDatabase } from './database.js'
 import { ApiError, notFound } from './http.js'
 
@@ -125,6 +126,43 @@ export function checkAntichain(db: RelayDatabase, proposedTaskIds: readonly stri
   }
 }
 
+export function activeAudienceUserIds(db: RelayDatabase, threadId: string): Set<string> {
+  const userIds = new Set<string>(db.prepare<[string], { userId: string }>(`
+    SELECT m.user_id AS userId
+    FROM thread_members m JOIN users u ON u.id = m.user_id
+    WHERE m.thread_id = ? AND u.disabled_at IS NULL
+  `).all(threadId).map(row => row.userId))
+  const mountedTaskIds = db.prepare<[string], { taskId: string }>(`
+    SELECT task_id AS taskId FROM thread_tasks WHERE thread_id = ?
+  `).all(threadId).flatMap(row => ancestorsOf(db, row.taskId).map(ancestor => ancestor.id))
+  const ancestorTaskIds = [...new Set(mountedTaskIds)]
+  if (ancestorTaskIds.length > 0) {
+    const placeholders = ancestorTaskIds.map(() => '?').join(', ')
+    const taskViewers = db.prepare<string[], { userId: string }>(`
+      SELECT DISTINCT tm.user_id AS userId
+      FROM task_members tm JOIN users u ON u.id = tm.user_id
+      WHERE tm.task_id IN (${placeholders}) AND u.disabled_at IS NULL
+    `).all(...ancestorTaskIds)
+    for (const row of taskViewers) userIds.add(row.userId)
+  }
+  return userIds
+}
+
+export function threadTaskViewers(db: RelayDatabase, threadId: string): User[] {
+  const directMemberIds = new Set(db.prepare<[string], { userId: string }>(`
+    SELECT user_id AS userId FROM thread_members WHERE thread_id = ?
+  `).all(threadId).map(row => row.userId))
+  const viewerIds = [...activeAudienceUserIds(db, threadId)].filter(userId => !directMemberIds.has(userId))
+  if (viewerIds.length === 0) return []
+  const placeholders = viewerIds.map(() => '?').join(', ')
+  return db.prepare<string[], User>(`
+    SELECT id, username, display_name AS displayName, email, created_at AS createdAt
+    FROM users
+    WHERE disabled_at IS NULL AND id IN (${placeholders})
+    ORDER BY username ASC, id ASC
+  `).all(...viewerIds)
+}
+
 export function authorizeThread(db: RelayDatabase, userId: string, threadId: string): ThreadAuthzContext | null {
   const thread = db.prepare<[string], ThreadRow>(`
     SELECT id AS threadId, status, discussion_mode AS discussionMode
@@ -146,18 +184,19 @@ export function authorizeThread(db: RelayDatabase, userId: string, threadId: str
   if (!canView) return null
   const isAllMountsAdmin = mountTaskIds.length > 0 && mountTaskIds.every(taskId => effectiveTaskRole(db, userId, taskId) === 'admin')
   const isArchived = thread.status === 'archived'
+  const canParticipate = !isArchived && (isDirectMember || (thread.discussionMode === 'open' && canView))
   const capabilities: ThreadCapabilities = {
     canView,
-    canReply: !isArchived && isDirectMember,
-    canAppendHandoff: !isArchived && isDirectMember,
-    canUpload: !isArchived && isDirectMember,
-    canReplaceFile: !isArchived && isDirectMember,
+    canReply: canParticipate,
+    canAppendHandoff: canParticipate,
+    canUpload: canParticipate,
+    canReplaceFile: canParticipate,
     canManageMembers: !isArchived && (isOwner || isAllMountsAdmin),
     canManageMounts: !isArchived && isAllMountsAdmin,
     canEditTitle: !isArchived && (isOwner || isAllMountsAdmin),
     canChangeStatus: isOwner || isAllMountsAdmin,
     canTransferOwner: !isArchived && isOwner,
-    canChangeMode: false,
+    canChangeMode: !isArchived && isOwner,
   }
   return {
     threadId,
