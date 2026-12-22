@@ -120,6 +120,63 @@ test('v1 stays strict and v2 idempotency does not collide with v1', async t => {
   assert.equal(legacyList.threads.length, 1)
 })
 
+
+test('review fixes protect task admins, mounts, legacy members, and v1 member management', async t => {
+  const f = await fixture(t)
+  const users = v2UsersResponseSchema.parse(await (await f.request('/api/v2/users', { headers: dev() })).json()).users
+  const leader = users.find(user => user.username === 'leader_a')!
+  const member = users.find(user => user.username === 'member_b')!
+  const third = users.find(user => user.username === 'member_c')!
+  const root = v2TaskResponseSchema.parse(await (await f.json('/api/v2/tasks', { title: 'Root' }, { ...dev(), 'Idempotency-Key': 'review-root' })).json()).task
+  await error(await f.json(`/api/v2/tasks/${root.id}/members`, { userId: leader.id, role: 'member' }, dev()), 409, 'last_task_admin')
+  const created = await f.json('/api/v2/threads', { taskId: root.id, title: 'Self member', memberIds: [leader.id] }, { ...dev(), 'Idempotency-Key': 'review-thread' })
+  assert.equal(created.status, 201)
+  const threadId = (await created.json()).thread.id as string
+  const target = v2TaskResponseSchema.parse(await (await f.json('/api/v2/tasks', { title: 'Target' }, { ...dev(), 'Idempotency-Key': 'review-target' })).json()).task
+  const attached = await f.json(`/api/v2/threads/${threadId}/tasks`, { taskId: target.id }, dev())
+  assert.equal(attached.status, 200)
+  const firstRevision = (await attached.json()).thread.mountRevision as number
+  const duplicate = await f.json(`/api/v2/threads/${threadId}/tasks`, { taskId: target.id }, dev())
+  assert.equal((await duplicate.json()).thread.mountRevision, firstRevision)
+  assert.equal((await f.json(`/api/v2/threads/${threadId}/read`, { lastReadSeq: 0 }, dev())).status, 200)
+
+  const legacy = await f.json('/api/v1/threads', { title: 'Legacy', memberIds: [member.id] }, { ...dev(), 'Idempotency-Key': 'review-legacy' })
+  assert.equal(legacy.status, 201)
+  const legacyTaskId = `tsk_legacy_user_${leader.id}`
+  await f.json(`/api/v2/tasks/${legacyTaskId}/members`, { userId: member.id, role: 'member' }, dev())
+  assert.equal((await f.json('/api/v1/threads', { title: 'Legacy again' }, { ...dev(), 'Idempotency-Key': 'review-legacy-again' })).status, 201)
+  assert.equal(f.db.prepare('SELECT role FROM task_members WHERE task_id = ? AND user_id = ?').pluck().get(legacyTaskId, member.id), 'member')
+
+  const managed = await f.json('/api/v1/threads', { title: 'Managed', memberIds: [member.id] }, { ...dev(), 'Idempotency-Key': 'review-managed' })
+  const managedId = (await managed.json()).thread.id as string
+  await error(await f.json(`/api/v1/threads/${managedId}/members`, { memberIds: [third.id] }, dev('member_b')), 403, 'forbidden')
+
+  const replayKey = 'review-upload-replay'
+  const now = new Date().toISOString()
+  f.db.prepare(`INSERT INTO idempotency_keys
+    (protocol, key, scope, actor_id, request_hash, status, http_status, response_json, created_at, updated_at)
+    VALUES ('v1', ?, ?, ?, 'hash', 'done', 201, '{"file":{"id":"fil_missing"}}', ?, ?)`).run(replayKey, 'upload:' + managedId, member.id, now, now)
+  await f.json(`/api/v2/threads/${managedId}/members/${member.id}`, {}, dev(), 'DELETE')
+  const upload = await f.request(`/api/v1/threads/${managedId}/files`, {
+    method: 'POST', headers: { ...dev('member_b'), 'Content-Type': 'application/octet-stream', 'X-Filename': 'replay.txt', 'Idempotency-Key': replayKey }, body: 'replay',
+  })
+  assert.equal(upload.status, 403)
+})
+
+test('review fixes reject conflicting admin emails on create and patch', async t => {
+  const f = await fixture(t, {
+    DEV_AUTH_BYPASS: 'false', AUTH_MODE: 'password',
+    BOOTSTRAP_ADMIN_USERNAME: 'admin', BOOTSTRAP_ADMIN_DISPLAY_NAME: 'Admin',
+    BOOTSTRAP_ADMIN_EMAIL: 'admin@example.com', BOOTSTRAP_ADMIN_PASSWORD: 'password123',
+  })
+  const login = await f.json('/auth/password/login', { identifier: 'admin', password: 'password123' })
+  const session = cookie(login)
+  const first = await f.json('/api/v2/admin/users', { username: 'alice', displayName: 'Alice', email: 'alice@example.com', password: 'password456' }, { Cookie: session, 'Idempotency-Key': 'review-alice' })
+  assert.equal(first.status, 201)
+  await error(await f.json('/api/v2/admin/users', { username: 'bob', displayName: 'Bob', email: 'alice@example.com', password: 'password456' }, { Cookie: session, 'Idempotency-Key': 'review-conflict' }), 409, 'conflict')
+  await error(await f.json('/api/v2/admin/users/' + (await first.clone().json()).user.id, { email: 'admin@example.com' }, { Cookie: session }, 'PATCH'), 409, 'conflict')
+})
+
 test('password change keeps current cookie and revokes other sessions', async t => {
   const f = await fixture(t, {
     DEV_AUTH_BYPASS: 'false', AUTH_MODE: 'password',

@@ -142,7 +142,7 @@ export function createApp(config: Config, options: {
       const id = c.req.param('id')!; const actor = c.get('user').id
       store.threadV2(id, actor)
       const { body, raw } = await jsonInput(c, addMembersSchema)
-      const result = idempotentProtocol(db, 'v1', idempotencyKey(c), `members:${id}`, actor, raw, 200, () => ({ members: store.addMembers(id, actor, body.memberIds, undefined, false) }))
+      const result = idempotentProtocol(db, 'v1', idempotencyKey(c), `members:${id}`, actor, raw, 200, () => ({ members: store.addMembers(id, actor, body.memberIds) }))
       return c.json(result.body, result.status)
     })
     app.post('/api/v1/threads/:id/read', async c => {
@@ -210,12 +210,12 @@ export function createApp(config: Config, options: {
     app.post('/api/v2/tasks/:taskId/members', async c => {
       const { body, raw } = await jsonInput(c, upsertTaskMemberSchema)
       const actor = c.get('user').id; const taskId = c.req.param('taskId')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `task-members:${taskId}`, actor, raw, 200, () => ({ members: tasks.upsertMember(db, actor, taskId, body) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `task-members:${taskId}`, actor, raw, 200, () => ({ members: tasks.upsertMember(db, actor, taskId, body) }))
       return c.json(result.body, result.status)
     })
     app.delete('/api/v2/tasks/:taskId/members/:userId', c => {
       const actor = c.get('user').id; const taskId = c.req.param('taskId'); const userId = c.req.param('userId')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `task-members:${taskId}`, actor, { userId }, 200, () => ({ members: tasks.removeMember(db, actor, taskId, userId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `task-members:${taskId}`, actor, { userId }, 200, () => ({ members: tasks.removeMember(db, actor, taskId, userId) }))
       return c.json(result.body, result.status)
     })
 
@@ -241,32 +241,32 @@ export function createApp(config: Config, options: {
     })
     app.post('/api/v2/threads/:id/members', async c => {
       const { body, raw } = await jsonInput(c, addMembersSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `members:${id}`, actor, raw, 200, () => ({ members: store.addMembers(id, actor, body.memberIds) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `members:${id}`, actor, raw, 200, () => ({ members: store.addMembers(id, actor, body.memberIds) }))
       return c.json(result.body, result.status)
     })
     app.delete('/api/v2/threads/:id/members/:userId', c => {
       const actor = c.get('user').id; const id = c.req.param('id'); const userId = c.req.param('userId')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `members:${id}`, actor, { userId }, 200, () => ({ members: store.removeThreadMember(id, actor, userId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `members:${id}`, actor, { userId }, 200, () => ({ members: store.removeThreadMember(id, actor, userId) }))
       return c.json(result.body, result.status)
     })
     app.post('/api/v2/threads/:id/owner', async c => {
       const { body, raw } = await jsonInput(c, transferOwnerSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `owner:${id}`, actor, raw, 200, () => ({ members: store.transferThreadOwner(id, actor, body.newOwnerUserId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `owner:${id}`, actor, raw, 200, () => ({ members: store.transferThreadOwner(id, actor, body.newOwnerUserId) }))
       return c.json(result.body, result.status)
     })
     app.post('/api/v2/threads/:id/tasks', async c => {
       const { body, raw } = await jsonInput(c, attachThreadTaskSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `mounts:${id}`, actor, raw, 200, () => ({ thread: store.attachTask(id, actor, body.taskId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `mounts:${id}`, actor, raw, 200, () => ({ thread: store.attachTask(id, actor, body.taskId) }))
       return c.json(result.body, result.status)
     })
     app.delete('/api/v2/threads/:id/tasks/:taskId', c => {
       const actor = c.get('user').id; const id = c.req.param('id'); const taskId = c.req.param('taskId')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `mounts:${id}`, actor, { taskId }, 200, () => ({ thread: store.detachTask(id, actor, taskId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `mounts:${id}`, actor, { taskId }, 200, () => ({ thread: store.detachTask(id, actor, taskId) }))
       return c.json(result.body, result.status)
     })
     app.post('/api/v2/threads/:id/tasks/move', async c => {
       const { body, raw } = await jsonInput(c, moveThreadTaskSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `mounts:${id}`, actor, raw, 200, () => ({ thread: store.moveTask(id, actor, body.fromTaskId, body.toTaskId) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `mounts:${id}`, actor, raw, 200, () => ({ thread: store.moveTask(id, actor, body.fromTaskId, body.toTaskId) }))
       return c.json(result.body, result.status)
     })
     app.get('/api/v2/threads/:id/nodes', c => {
@@ -275,7 +275,12 @@ export function createApp(config: Config, options: {
       return c.json({ nodes: store.nodes(id, sinceSeq, kind) })
     })
     app.post('/api/v2/threads/:id/nodes', async c => {
-      const { body, raw } = await jsonInput(c, appendNodeSchema); const actor = c.get('user').id; const id = c.req.param('id')
+      const { body, raw } = await jsonInput(c, appendNodeSchema).catch(error => {
+        if (error instanceof ApiError && Array.isArray(error.details) && error.details.some(issue => issue.path[0] === 'attachments' || issue.path[0] === 'fileIds')) {
+          throw new ApiError(400, 'invalid', error.message, error.details)
+        }
+        throw error
+      }); const actor = c.get('user').id; const id = c.req.param('id')
       const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `append:${id}`, actor, raw, 201, () => ({ node: store.appendNode(id, actor, body) }))
       return c.json(result.body, result.status)
     })
@@ -290,7 +295,7 @@ export function createApp(config: Config, options: {
     })
     app.post('/api/v2/threads/:id/read', async c => {
       const { body, raw } = await jsonInput(c, markReadSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `read:${id}`, actor, raw, 200, () => ({ lastReadSeq: store.markRead(id, actor, body.lastReadSeq) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `read:${id}`, actor, raw, 200, () => ({ lastReadSeq: store.markRead(id, actor, body.lastReadSeq) }))
       return c.json(result.body, result.status)
     })
     app.get('/api/v2/sync/summary', c => {

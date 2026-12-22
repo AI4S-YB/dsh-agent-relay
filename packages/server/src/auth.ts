@@ -114,7 +114,7 @@ function seedBootstrap(db: RelayDatabase, config: Config): void {
       const passwordHash = configured.password === undefined ? null : hashPasswordSync(configured.password)
       if (!row) {
         const created = newUser(db, configured.username, configured.displayName ?? configured.username,
-          configured.email ?? null, passwordHash, 'system_admin')
+          null, passwordHash, 'system_admin')
         row = { id: created.id, passwordHash }
       } else {
         db.prepare(`UPDATE users SET system_role = 'system_admin', disabled_at = NULL,
@@ -342,7 +342,6 @@ export function mountIdentityRoutes(app: Hono<RelayEnv>, db: RelayDatabase, conf
       throw unauthorized('Invalid credentials')
     }
     const passwordHash = await hashPassword(body.newPassword, provider.semaphore)
-    const at = new Date().toISOString()
     db.transaction(() => {
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, auth.user.id)
       if (auth.sessionId) db.prepare('DELETE FROM web_sessions WHERE user_id = ? AND id <> ?').run(auth.user.id, auth.sessionId)
@@ -411,8 +410,12 @@ export function mountIdentityRoutes(app: Hono<RelayEnv>, db: RelayDatabase, conf
       const at = new Date().toISOString()
       const username = normalizeUsername(body.username)
       const email = normalizeEmail(body.email)
-      const collision = db.prepare<[string, string], { id: string }>(`SELECT id FROM users WHERE lower(username) = ? OR lower(email) = ? LIMIT 1`).get(username, email)
-      if (collision) throw new ApiError(409, 'conflict', 'Username or email is already in use')
+      if (username === email) throw new ApiError(409, 'conflict', 'Username or email is already in use')
+      const collision = db.prepare<[string, string, string, string], { id: string }>(`SELECT id FROM users
+        WHERE lower(username) IN (?, ?) OR lower(email) IN (?, ?) LIMIT 1`).get(username, email, username, email)
+      const contactCollision = db.prepare<[string, string], { userId: string }>(`SELECT user_id AS userId FROM user_contacts
+        WHERE contact_type = 'email' AND normalized_value IN (?, ?) AND revoked_at IS NULL LIMIT 1`).get(username, email)
+      if (collision || contactCollision) throw new ApiError(409, 'conflict', 'Username or email is already in use')
       const phone = body.phone?.trim() ?? null
       if (phone && db.prepare<[string], { id: string }>(`SELECT user_id AS id FROM user_contacts WHERE contact_type = 'phone' AND normalized_value = ? AND revoked_at IS NULL`).get(phone)) {
         throw new ApiError(409, 'conflict', 'Phone is already in use')
@@ -445,8 +448,10 @@ export function mountIdentityRoutes(app: Hono<RelayEnv>, db: RelayDatabase, conf
       if (body.email !== undefined) {
         const email = normalizeEmail(body.email)
         const collision = db.prepare<[string, string, string], { id: string }>(`SELECT id FROM users
-          WHERE (lower(username) = ? OR lower(email) = ?) AND id <> ?`).get(email, email, targetId)
-        if (collision) throw new ApiError(409, 'conflict', 'Username or email is already in use')
+          WHERE lower(username) = ? OR (lower(email) = ? AND id <> ?) LIMIT 1`).get(email, email, targetId)
+        const contactCollision = db.prepare<[string, string], { userId: string }>(`SELECT user_id AS userId FROM user_contacts
+          WHERE contact_type = 'email' AND normalized_value = ? AND revoked_at IS NULL AND user_id <> ? LIMIT 1`).get(email, targetId)
+        if (collision || contactCollision) throw new ApiError(409, 'conflict', 'Username or email is already in use')
         ensureContact(db, targetId, 'email', email, at)
       }
       if (body.phone !== undefined) {

@@ -100,6 +100,30 @@ async function expectJson(response, status) {
   return response.json()
 }
 
+async function startSmokeServer(environment) {
+  const serverTemp = await mkdtemp(join(modules, '.relay-smoke-server-'))
+  const server = spawn(process.execPath, ['packages/server/dist/main.js'], {
+    cwd: root,
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', WEB_DIST_DIR: 'packages/web/dist',
+      SQLITE_PATH: join(serverTemp, 'relay.sqlite'), STORAGE_ROOT: join(serverTemp, 'files'), ...environment },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stderr = ''
+  server.stderr.setEncoding('utf8').on('data', data => { stderr += data })
+  const exited = once(server, 'close')
+  const lines = createInterface({ input: server.stdout })
+  const serverOrigin = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Server startup timed out: ${stderr}`)), 8000)
+    server.once('error', reject)
+    void exited.then(code => reject(new Error(`Server exited with ${code}: ${stderr}`)))
+    lines.on('line', line => {
+      const port = /Agent Relay listening on 127\.0\.0\.1 port (\d+)/.exec(line)?.[1]
+      if (port) { clearTimeout(timer); resolve(`http://127.0.0.1:${port}`) }
+    })
+  }).finally(() => { lines.close(); server.stdout.resume() })
+  return { server, serverTemp, origin: serverOrigin, exited }
+}
+
 async function login(username) {
   const response = await request('/auth/local/login', post({ username, passcode: 'smoke-passcode' }))
   const cookie = response.headers.get('set-cookie')?.split(';')[0]
@@ -327,4 +351,209 @@ test('cookie login, token, attachment-backed handoff, note, unread, download, re
   assert.equal((await request('/api/v1/me', { headers: { Authorization: `Bearer ${plaintext}` } })).status, 401)
   await expectJson(await call('/auth/logout', { method: 'POST' }), 200)
   assert.equal((await call('/api/v1/me')).status, 401)
+})
+
+test('password mode real Chrome workspace and account flow', { timeout: 120000 }, async t => {
+  const password = await startSmokeServer({
+    AUTH_MODE: 'password', LOGIN_RATE_LIMIT_WINDOW_MS: '0',
+    BOOTSTRAP_ADMIN_USERNAME: 'admin', BOOTSTRAP_ADMIN_DISPLAY_NAME: '管理员',
+    BOOTSTRAP_ADMIN_EMAIL: 'admin@example.com', BOOTSTRAP_ADMIN_PASSWORD: 'password123',
+  })
+  t.after(async () => {
+    if (password.server.exitCode === null && password.server.signalCode === null) {
+      password.server.kill()
+      const timer = setTimeout(() => password.server.kill('SIGKILL'), 3000)
+      try { await password.exited } finally { clearTimeout(timer) }
+    }
+    await rm(password.serverTemp, { recursive: true, force: true })
+  })
+  const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
+  const browser = spawn(chrome, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
+    '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + join(password.serverTemp, 'chrome'), 'about:blank'],
+    { stdio: ['ignore', 'ignore', 'pipe'] })
+  const closed = once(browser, 'close')
+  t.after(async () => { browser.kill(); await closed })
+  const socket = await new Promise((resolve, reject) => {
+    browser.once('error', reject)
+    browser.once('exit', () => reject(new Error('Chrome exited before startup')))
+    browser.stderr.setEncoding('utf8').on('data', chunk => {
+      const url = chunk.match(/DevTools listening on (ws:\/\/\S+)/)?.[1]
+      if (url) resolve(new URL(url))
+    })
+  })
+  const page = await fetch('http://' + socket.host + '/json/new?about:blank', { method: 'PUT' }).then(response => response.json())
+  const ws = new WebSocket(page.webSocketDebuggerUrl)
+  await once(ws, 'open')
+  let id = 0
+  const browserErrors = []
+  ws.addEventListener('message', event => {
+    const data = JSON.parse(event.data)
+    if (data.method === 'Runtime.exceptionThrown') browserErrors.push(data.params.exceptionDetails?.text ?? 'page exception')
+  })
+  function send(method, params) {
+    return new Promise((resolve, reject) => {
+      const requestId = ++id
+      function receive(event) {
+        const data = JSON.parse(event.data)
+        if (data.id !== requestId) return
+        ws.removeEventListener('message', receive)
+        if (data.error) reject(new Error(data.error.message))
+        else resolve(data.result)
+      }
+      ws.addEventListener('message', receive)
+      ws.send(JSON.stringify({ id: requestId, method, params }))
+    })
+  }
+  await send('Runtime.enable')
+  await send('Log.enable')
+  await send('Page.enable')
+  const loaded = new Promise(resolve => ws.addEventListener('message', event => {
+    if (JSON.parse(event.data).method === 'Page.loadEventFired') resolve()
+  }))
+  await send('Page.navigate', { url: password.origin + '/' })
+  await loaded
+  const exercise = async function () {
+    const wait = async (label, check) => {
+      for (let i = 0; i < 250; i++) {
+        if (check()) return
+        await new Promise(resolve => setTimeout(resolve, 30))
+      }
+      throw new Error(label + ': ' + document.body.innerText.slice(-800))
+    }
+    const visible = element => element && element.getClientRects().length > 0
+    const click = text => {
+      const button = Array.from(document.querySelectorAll('button')).find(item => visible(item) && item.textContent.trim() === text)
+      if (!button || button.disabled) throw new Error('Unavailable control ' + text)
+      button.click()
+    }
+    const set = (selector, value) => {
+      const input = document.querySelector(selector)
+      if (!input) throw new Error('Missing field ' + selector)
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set
+      setter.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    const choose = (selector, value) => {
+      const input = document.querySelector(selector)
+      if (!input) throw new Error('Missing select ' + selector)
+      input.value = value
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    const dialog = () => document.querySelector('dialog[open]')
+    const setDialogField = (name, value) => {
+      const input = dialog()?.querySelector(`[name=${name}]`) ?? (name === 'displayName' ? Array.from(dialog()?.querySelectorAll('label') ?? []).find(label => label.innerText.startsWith('显示名称'))?.querySelector('input') : null)
+      if (!input) throw new Error('Missing dialog field ' + name)
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set
+      setter.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    await wait('password login', () => document.querySelector('[name=identifier]') && document.body.innerText.includes('用户名或邮箱') && document.body.innerText.includes('密码'))
+    set('[name=identifier]', 'admin')
+    set('[name=password]', 'password123')
+    click('登录')
+    await wait('workspace', () => document.body.innerText.includes('人员管理'))
+    click('人员管理')
+    await wait('admin dialog', () => dialog()?.innerText.includes('电话'))
+    click('新建用户')
+    await wait('create user form', () => dialog()?.innerText.includes('新建用户'))
+    setDialogField('username', 'member_1')
+    setDialogField('displayName', 'Member One')
+    setDialogField('email', 'member1@example.com')
+    setDialogField('phone', '+8613800000001')
+    setDialogField('password', 'memberpass123')
+    click('创建')
+    await wait('created member', () => dialog()?.innerText.includes('member_1') && dialog()?.innerText.includes('+8613800000001'))
+    const memberRow = () => Array.from(dialog()?.querySelectorAll('tr') ?? []).find(row => row.innerText.includes('member_1'))
+    memberRow()?.querySelector('button')?.click()
+    await wait('edit member', () => dialog()?.innerText.includes('编辑用户'))
+    setDialogField('displayName', 'Member One Edited')
+    click('保存')
+    await wait('edited member', () => dialog()?.innerText.includes('Member One Edited'))
+    document.querySelector('dialog[open] button[aria-label="关闭"]').click()
+    click('新建任务')
+    await wait('root task form', () => dialog()?.innerText.includes('新建任务'))
+    setDialogField('title', '研发总任务')
+    click('创建任务')
+    await wait('root task', () => Array.from(document.querySelectorAll('.task-choice')).some(item => item.innerText.includes('研发总任务')))
+    Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('研发总任务')).click()
+    await wait('root task selected', () => Array.from(document.querySelectorAll('button')).some(item => item.textContent.trim() === '管理任务' && visible(item)))
+    click('管理任务')
+    await wait('root task dialog', () => dialog()?.innerText.includes('任务成员'))
+    click('新建子任务')
+    await wait('child task form', () => dialog()?.innerText.includes('新建子任务'))
+    setDialogField('title', '子任务B')
+    click('创建任务')
+    await wait('child task', () => Array.from(document.querySelectorAll('.task-choice')).some(item => item.innerText.includes('子任务B')))
+    Array.from(document.querySelectorAll('.task-choice')).find(item => item.innerText.includes('子任务B')).click()
+    await wait('child task selected', () => Array.from(document.querySelectorAll('button')).some(item => item.textContent.trim() === '管理任务' && visible(item)))
+    click('管理任务')
+    await wait('child task dialog', () => dialog()?.innerText.includes('任务成员'))
+    const memberId = (await (await fetch('/api/v2/users')).json()).users.find(user => user.username === 'member_1').id
+    choose('[name=userId]', memberId)
+    click('添加或更新成员')
+    await wait('member task grant', () => dialog()?.innerText.includes('Member One Edited'))
+    document.querySelector('dialog[open] button[aria-label="关闭"]').click()
+    click('新建议题')
+    await wait('new thread form', () => dialog()?.innerText.includes('新建议题'))
+    setDialogField('title', '子任务B议题')
+    click('创建议题')
+    await wait('created thread', () => document.body.innerText.includes('子任务B议题'))
+    const threadPath = location.pathname
+    click('退出')
+    await wait('member login screen', () => document.querySelector('[name=identifier]'))
+    set('[name=identifier]', 'member_1')
+    set('[name=password]', 'memberpass123')
+    click('登录')
+    await wait('member workspace', () => document.body.innerText.includes('账号与安全') && !document.body.innerText.includes('人员管理'))
+    const [directory, me] = await Promise.all([fetch('/api/v2/users').then(response => response.json()), fetch('/api/v2/me').then(response => response.json())])
+    if (directory.users.some(user => 'phone' in user) || 'phone' in me.user || document.body.innerText.includes('+8613800000001')) throw new Error('Phone leaked to member')
+    history.pushState(null, '', threadPath)
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await wait('read only thread', () => document.body.innerText.includes('你当前通过任务权限只读查看此议题'))
+    if (document.querySelector('.composer')) throw new Error('Read-only thread has composer')
+    click('在当前任务新建议题')
+    await wait('new task thread form', () => dialog()?.innerText.includes('新建议题'))
+    setDialogField('title', '成员新议题')
+    click('创建议题')
+    await wait('member thread created', () => document.body.innerText.includes('成员新议题'))
+    click('账号与安全')
+    await wait('account dialog', () => dialog()?.innerText.includes('个人资料'))
+    setDialogField('displayName', 'Member One Secure')
+    click('保存资料')
+    await wait('profile saved', () => dialog()?.innerText.includes('个人资料已保存'))
+    setDialogField('currentPassword', 'memberpass123')
+    setDialogField('newPassword', 'memberpass456')
+    setDialogField('confirmPassword', 'memberpass456')
+    const passwordResponse = await fetch('/api/v2/me/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'memberpass123', newPassword: 'memberpass456' }) })
+    if (!passwordResponse.ok) throw new Error('password api ' + passwordResponse.status + ' ' + await passwordResponse.text())
+    setDialogField('currentPassword', 'memberpass456')
+    setDialogField('newPassword', 'memberpass567')
+    setDialogField('confirmPassword', 'memberpass567')
+    const originalFetch = window.fetch
+    window.fetch = async (...args) => {
+      const response = await originalFetch(...args)
+      if (String(args[0]).includes('/api/v2/me/password')) window.__pwBody = await response.clone().text()
+      return response
+    }
+    const passwordButton = Array.from(dialog().querySelectorAll('button')).find(button => button.textContent.trim() === '修改密码' && button.closest('section')?.innerText.includes('当前密码'))
+    passwordButton.click()
+    await wait('password request', () => window.__pwBody !== undefined)
+    setDialogField('name', 'Chrome Token')
+    click('生成 Token')
+    await wait('token created', () => dialog()?.innerText.includes('仅展示一次'))
+    click('撤销')
+    await wait('revoke confirmation', () => Array.from(dialog().querySelectorAll('button')).some(button => button.textContent.trim() === '确认撤销' && !button.disabled))
+    click('确认撤销')
+    await wait('token revoked', () => dialog()?.innerText.includes('已撤销'))
+  }
+  try {
+    const result = await send('Runtime.evaluate', { expression: '(' + exercise + ')()', awaitPromise: true, returnByValue: true })
+    assert.equal(result.exceptionDetails?.exception?.description, undefined)
+    assert.deepEqual(browserErrors, [])
+  } finally {
+    ws.close()
+  }
 })

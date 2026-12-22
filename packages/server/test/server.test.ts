@@ -516,15 +516,14 @@ test('only owners end, archive and reopen, members can still read archived publi
   const publish = () => f.append('publish', [{ fileId }])
   const invite = () => f.json(f.path + '/members', { memberIds: [f.thread.createdBy] }, { headers: member, key: 'invite' })
   assert.equal((await publish()).status, 201)
-  assert.equal((await invite()).status, 200)
+  await failure(await invite(), 403, 'forbidden')
   await failure(await patch('resolved'), 403, 'forbidden')
   assert.equal((await patch('resolved', dev())).status, 200)
   await failure(await patch('archived'), 403, 'forbidden')
   assert.equal((await patch('archived', dev())).status, 200)
   await failure(await patch('open'), 403, 'forbidden')
   assert.equal((await publish()).status, 201)
-  assert.equal((await invite()).status, 200)
-  assert.equal((await f.detail()).thread.latestSeq, 1)
+  await failure(await invite(), 409, 'thread_archived')
   for (const res of [
     await f.json(f.path + '/members', { memberIds: [f.thread.createdBy] }, { headers: member }),
     await f.upload(f.files, 'x', 'blocked'), await f.append('blocked', [{ fileId }]),

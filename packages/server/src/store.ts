@@ -149,7 +149,6 @@ export class RelayStore {
         this.db.prepare(`INSERT INTO tasks (id, parent_task_id, title, created_by, created_at, updated_at)
           VALUES (?, NULL, ?, ?, ?, ?)`).run(taskId, '个人默认任务', userId, at, at)
       }
-      this.db.prepare('DELETE FROM task_members WHERE task_id = ? AND user_id <> ?').run(taskId, userId)
       this.db.prepare(`INSERT INTO task_members (task_id, user_id, role, joined_at) VALUES (?, ?, 'admin', ?)
         ON CONFLICT(task_id, user_id) DO UPDATE SET role = 'admin'`).run(taskId, userId, at)
     }
@@ -254,6 +253,7 @@ export class RelayStore {
       VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, userId, at, at)
     this.db.prepare('INSERT INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(id, input.taskId, userId, at)
     for (const memberId of new Set(input.memberIds ?? [])) {
+      if (memberId === userId) continue
       const target = this.db.prepare<[string], { disabledAt: string | null }>('SELECT disabled_at AS disabledAt FROM users WHERE id = ?').get(memberId)
       if (!target || target.disabledAt !== null) throw invalid('memberIds contains an unknown or disabled user')
       this.db.prepare("INSERT INTO thread_members (thread_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)").run(id, memberId, at)
@@ -380,9 +380,11 @@ export class RelayStore {
       const current = authz.mountTaskIds
       checkAntichain(this.db, [...current, taskId])
       const at = new Date().toISOString()
-      this.db.prepare('INSERT OR IGNORE INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(threadId, taskId, actorId, at)
-      this.db.prepare('UPDATE threads SET mount_revision = mount_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
-      audit(this.db, { actorId, action: 'thread.task_attached', objectType: 'thread', objectId: threadId, metadata: { taskId } })
+      const inserted = this.db.prepare('INSERT OR IGNORE INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(threadId, taskId, actorId, at)
+      if (inserted.changes) {
+        this.db.prepare('UPDATE threads SET mount_revision = mount_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+        audit(this.db, { actorId, action: 'thread.task_attached', objectType: 'thread', objectId: threadId, metadata: { taskId } })
+      }
       return this.threadV2(threadId, actorId)
     }).immediate()
   }
@@ -550,13 +552,13 @@ export class RelayStore {
   }
 
   checkUpload(threadId: string, userId: string, size: number, protocol: 'v1' | 'v2' = 'v1', replayKey?: string) {
-    // A replay must still pass the body hash check, but consumes no additional quota.
-    if (replayKey && this.db.prepare<[string, string, string, string], unknown>(`SELECT 1 FROM idempotency_keys
-      WHERE protocol = ? AND key = ? AND actor_id = ? AND scope = ?`).get(protocol, replayKey, userId, 'upload:' + threadId)) return
     const authz = requireThreadAuthz(this.db, userId, threadId)
     if (authz.status === 'archived') throw archived()
     if (!authz.capabilities.canView) throw notFound()
     if (!authz.capabilities.canUpload) throw forbidden('Thread upload capability required')
+    // A replay must still pass the body hash check, but consumes no additional quota.
+    if (replayKey && this.db.prepare<[string, string, string, string], unknown>(`SELECT 1 FROM idempotency_keys
+      WHERE protocol = ? AND key = ? AND actor_id = ? AND scope = ?`).get(protocol, replayKey, userId, 'upload:' + threadId)) return
     const usage = this.db.prepare<[string], { count: number; bytes: number }>(`
       SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM node_files
       WHERE uploaded_by = ? AND node_id IS NULL

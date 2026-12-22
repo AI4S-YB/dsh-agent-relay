@@ -83,9 +83,9 @@ export function upsertMember(db: RelayDatabase, actorId: string, taskId: string,
   const target = db.prepare<[string], { disabledAt: string | null }>('SELECT disabled_at AS disabledAt FROM users WHERE id = ?').get(input.userId)
   if (!target || target.disabledAt !== null) throw invalid('Target user is unavailable')
   const existing = db.prepare<[string, string], { role: 'admin' | 'member' }>('SELECT role FROM task_members WHERE task_id = ? AND user_id = ?').get(taskId, input.userId)
-  if (existing?.role === 'admin' && input.role === 'member' && !db.prepare<[string], { count: number }>(
-    "SELECT count(*) AS count FROM task_members WHERE task_id = ? AND role = 'admin'",
-  ).get(taskId)!.count) throw new ApiError(409, 'last_task_admin', 'A task must retain one local admin')
+  if (existing?.role === 'admin' && input.role === 'member' && db.prepare<[string, string], { count: number }>(
+    "SELECT count(*) AS count FROM task_members WHERE task_id = ? AND role = 'admin' AND user_id <> ?",
+  ).get(taskId, input.userId)!.count === 0) throw new ApiError(409, 'last_task_admin', 'A task must retain one local admin')
   const at = new Date().toISOString()
   db.prepare(`INSERT INTO task_members (task_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)
     ON CONFLICT(task_id, user_id) DO UPDATE SET role = excluded.role`).run(taskId, input.userId, input.role, at)

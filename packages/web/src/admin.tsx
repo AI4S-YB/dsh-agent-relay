@@ -30,7 +30,7 @@ export function AdminDialog({ user, onClose }: { user: V2MeUser; onClose: () => 
   async function submitEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); if (!editing) return; const data = new FormData(event.currentTarget); setBusy(true); setError('')
     try { await api(`/api/v2/admin/users/${encodeURIComponent(editing.id)}`, json('PATCH', {
-      phone: field(data, 'phone').trim() || null,
+      displayName: field(data, 'displayName').trim(), email: field(data, 'email').trim(), phone: field(data, 'phone').trim() || null,
       ...(editing.id === user.id ? {} : { disabled: data.get('disabled') === 'on', systemRole: field(data, 'systemRole') }),
     })); setEditing(undefined); setReload(value => value + 1)
     } catch (error) { setError(message(error)) } finally { setBusy(false) }
