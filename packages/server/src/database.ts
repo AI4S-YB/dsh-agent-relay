@@ -4,6 +4,8 @@ import Database from 'better-sqlite3'
 
 export type RelayDatabase = Database.Database
 
+export const DEFAULT_LEGACY_TASK_ID = 'tsk_default_legacy'
+
 export function openDatabase(path: string): RelayDatabase {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const db = new Database(path)
@@ -11,20 +13,238 @@ export function openDatabase(path: string): RelayDatabase {
     db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
     db.pragma('foreign_keys = ON')
-    db.transaction(() => {
-      const version = db.pragma('user_version', { simple: true }) as number
-      if (version > 2) throw new Error('Unsupported database version ' + version)
-      if (version < 2) {
+    let version = db.pragma('user_version', { simple: true }) as number
+    if (version > 3) throw new Error('Unsupported database version ' + version)
+    if (version < 2) {
+      db.transaction(() => {
         db.exec(schema)
         db.exec(fileVersions)
         db.pragma('user_version = 2')
-      }
-    }).immediate()
+      }).immediate()
+      version = 2
+    }
+    if (version === 2) {
+      db.transaction(() => migrateV3(db)).immediate()
+    }
     return db
   } catch (error) {
     db.close()
     throw error
   }
+}
+
+function migrationCollisionError(db: RelayDatabase): Error | undefined {
+  const duplicateUsernames = db.prepare(`
+    SELECT lower(username) AS normalized, group_concat(id, ',') AS userIds
+    FROM users
+    GROUP BY lower(username)
+    HAVING count(*) > 1
+  `).all() as Array<{ normalized: string; userIds: string }>
+  const duplicateEmails = db.prepare(`
+    SELECT lower(trim(email)) AS normalized, group_concat(id, ',') AS userIds
+    FROM users
+    WHERE email IS NOT NULL AND trim(email) <> ''
+    GROUP BY lower(trim(email))
+    HAVING count(*) > 1
+  `).all() as Array<{ normalized: string; userIds: string }>
+  const crossNamespace = db.prepare(`
+    SELECT lower(trim(u1.email)) AS normalized, u1.id AS emailUserId, u2.id AS usernameUserId
+    FROM users u1
+    JOIN users u2 ON lower(trim(u1.email)) = lower(u2.username)
+    WHERE u1.email IS NOT NULL AND trim(u1.email) <> ''
+    ORDER BY normalized, emailUserId, usernameUserId
+  `).all() as Array<{ normalized: string; emailUserId: string; usernameUserId: string }>
+  if (duplicateUsernames.length === 0 && duplicateEmails.length === 0 && crossNamespace.length === 0) return undefined
+  const details = [
+    duplicateUsernames.length > 0 ? `Duplicate usernames: ${JSON.stringify(duplicateUsernames)}` : '',
+    duplicateEmails.length > 0 ? `Duplicate emails: ${JSON.stringify(duplicateEmails)}` : '',
+    crossNamespace.length > 0 ? `Username/email collisions: ${JSON.stringify(crossNamespace)}` : '',
+  ].filter(Boolean).join('; ')
+  return new Error('Cannot migrate database to v3: ' + details)
+}
+
+function migrateV3(db: RelayDatabase): void {
+  const collision = migrationCollisionError(db)
+  if (collision) throw collision
+
+  db.exec(`
+    ALTER TABLE users ADD COLUMN password_hash TEXT;
+    ALTER TABLE users ADD COLUMN system_role TEXT NOT NULL DEFAULT 'user'
+      CHECK (system_role IN ('user', 'system_admin'));
+    ALTER TABLE users ADD COLUMN disabled_at TEXT;
+    ALTER TABLE threads ADD COLUMN discussion_mode TEXT NOT NULL DEFAULT 'private'
+      CHECK (discussion_mode IN ('open', 'private'));
+    ALTER TABLE threads ADD COLUMN membership_revision INTEGER NOT NULL DEFAULT 1
+      CHECK (membership_revision >= 1);
+    ALTER TABLE threads ADD COLUMN mount_revision INTEGER NOT NULL DEFAULT 1
+      CHECK (mount_revision >= 1);
+
+    CREATE TABLE idempotency_keys_v3 (
+      protocol TEXT NOT NULL CHECK (protocol IN ('v1', 'v2')),
+      key TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status TEXT NOT NULL,
+      http_status INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (protocol, key)
+    );
+    INSERT INTO idempotency_keys_v3
+      (protocol, key, scope, actor_id, request_hash, status, http_status, response_json, created_at, updated_at)
+    SELECT 'v1', key, scope, actor_id, request_hash, status, http_status, response_json, created_at, updated_at
+    FROM idempotency_keys;
+    DROP TABLE idempotency_keys;
+    ALTER TABLE idempotency_keys_v3 RENAME TO idempotency_keys;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS users_username_nocase ON users(lower(username));
+
+    CREATE TABLE IF NOT EXISTS user_contacts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      contact_type TEXT NOT NULL CHECK (contact_type IN ('email', 'phone')),
+      normalized_value TEXT NOT NULL,
+      raw_value TEXT NOT NULL,
+      verified_at TEXT,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS user_contacts_active_unique
+      ON user_contacts(contact_type, normalized_value) WHERE revoked_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS user_contacts_one_active_per_user
+      ON user_contacts(user_id, contact_type) WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      parent_task_id TEXT REFERENCES tasks(id),
+      title TEXT NOT NULL,
+      description TEXT,
+      created_by TEXT NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (parent_task_id IS NULL OR parent_task_id <> id)
+    );
+    CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent_task_id, created_at, id);
+
+    CREATE TABLE IF NOT EXISTS task_members (
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+      joined_at TEXT NOT NULL,
+      PRIMARY KEY (task_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS task_members_by_user ON task_members(user_id, task_id);
+
+    CREATE TABLE IF NOT EXISTS thread_tasks (
+      thread_id TEXT NOT NULL REFERENCES threads(id),
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      attached_by TEXT NOT NULL REFERENCES users(id),
+      attached_at TEXT NOT NULL,
+      PRIMARY KEY (thread_id, task_id)
+    );
+    CREATE INDEX IF NOT EXISTS thread_tasks_by_task ON thread_tasks(task_id, thread_id);
+
+    CREATE TABLE IF NOT EXISTS thread_read_state (
+      thread_id TEXT NOT NULL REFERENCES threads(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+      source TEXT NOT NULL CHECK (source IN ('thread_member', 'task_viewer', 'migration')),
+      first_seen_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (thread_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS read_state_by_user ON thread_read_state(user_id, thread_id);
+
+    CREATE TABLE IF NOT EXISTS audit_events (
+      id TEXT PRIMARY KEY,
+      actor_id TEXT NOT NULL REFERENCES users(id),
+      action TEXT NOT NULL,
+      object_type TEXT NOT NULL,
+      object_id TEXT NOT NULL,
+      metadata_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS audit_by_object ON audit_events(object_type, object_id, created_at DESC);
+  `)
+
+  db.prepare(`
+    INSERT INTO user_contacts
+      (id, user_id, contact_type, normalized_value, raw_value, verified_at, created_at)
+    SELECT 'uc_' || lower(hex(randomblob(16))), id, 'email', lower(trim(email)), trim(email), created_at, created_at
+    FROM users
+    WHERE email IS NOT NULL AND trim(email) <> ''
+  `).run()
+  db.prepare(`
+    UPDATE users
+    SET email = lower(trim(email))
+    WHERE email IS NOT NULL AND trim(email) <> ''
+  `).run()
+
+  db.exec(`
+    INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
+    SELECT thread_id, user_id, last_read_seq, 'migration', joined_at, joined_at
+    FROM thread_members;
+  `)
+
+  const unmounted = db.prepare(`
+    SELECT 1 FROM threads t
+    WHERE NOT EXISTS (SELECT 1 FROM thread_tasks tt WHERE tt.thread_id = t.id)
+    LIMIT 1
+  `).get()
+  if (unmounted) {
+    const fallback = db.prepare(`
+      SELECT id FROM users
+      ORDER BY (system_role = 'system_admin') DESC, created_at ASC, id ASC
+      LIMIT 1
+    `).pluck().get() as string | undefined
+    if (!fallback) throw new Error('Cannot migrate database to v3: no fallback admin for unmounted threads')
+    if (db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(DEFAULT_LEGACY_TASK_ID)) {
+      throw new Error('Cannot migrate database to v3: reserved legacy task already exists')
+    }
+    const at = new Date().toISOString()
+    db.prepare(`
+      INSERT INTO tasks (id, parent_task_id, title, created_by, created_at, updated_at)
+      VALUES (?, NULL, ?, ?, ?, ?)
+    `).run(DEFAULT_LEGACY_TASK_ID, '未分类 / 默认任务', fallback, at, at)
+    db.prepare(`
+      INSERT INTO task_members (task_id, user_id, role, joined_at)
+      VALUES (?, ?, 'admin', ?)
+    `).run(DEFAULT_LEGACY_TASK_ID, fallback, at)
+    db.prepare(`
+      INSERT INTO thread_tasks (thread_id, task_id, attached_by, attached_at)
+      SELECT t.id, ?, ?, ? FROM threads t
+      WHERE NOT EXISTS (SELECT 1 FROM thread_tasks tt WHERE tt.thread_id = t.id)
+    `).run(DEFAULT_LEGACY_TASK_ID, fallback, at)
+  }
+
+  const foreignKeyErrors = db.prepare('PRAGMA foreign_key_check').all()
+  if (foreignKeyErrors.length > 0) {
+    throw new Error('Cannot migrate database to v3: foreign key check failed')
+  }
+  const unmountedAfter = db.prepare(`
+    SELECT t.id FROM threads t
+    WHERE NOT EXISTS (SELECT 1 FROM thread_tasks tt WHERE tt.thread_id = t.id)
+    LIMIT 1
+  `).get() as { id: string } | undefined
+  if (unmountedAfter) throw new Error('Cannot migrate database to v3: thread has no task mount ' + unmountedAfter.id)
+  const invalidValues = db.prepare(`
+    SELECT
+      (SELECT count(*) FROM users WHERE system_role NOT IN ('user', 'system_admin')) AS invalidRoles,
+      (SELECT count(*) FROM threads WHERE discussion_mode NOT IN ('open', 'private')) AS invalidModes,
+      (SELECT count(*) FROM threads WHERE membership_revision < 1) AS invalidMembershipRevisions,
+      (SELECT count(*) FROM threads WHERE mount_revision < 1) AS invalidMountRevisions
+  `).get() as {
+    invalidRoles: number
+    invalidModes: number
+    invalidMembershipRevisions: number
+    invalidMountRevisions: number
+  }
+  if (invalidValues.invalidRoles || invalidValues.invalidModes || invalidValues.invalidMembershipRevisions || invalidValues.invalidMountRevisions) {
+    throw new Error('Cannot migrate database to v3: column invariant check failed ' + JSON.stringify(invalidValues))
+  }
+  db.pragma('user_version = 3')
 }
 
 const schema = `
