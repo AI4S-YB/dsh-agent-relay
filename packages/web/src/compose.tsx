@@ -3,7 +3,7 @@ import type { FormEvent, Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { versionConflictTipSchema } from '@local/agent-relay-shared'
 import { Plus, Send } from 'lucide-react'
-import type { AppendNodeRequest, CreateThreadV2, Thread, ThreadNode, ThreadResponse, User, V2MeUser, V2TaskSummary, V2Thread, V2UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
+import type { AppendNodeRequest, CreateThreadV2, ThreadNode, User, V2MeUser, V2TaskSummary, V2Thread, V2ThreadResponse, V2UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
 import { ApiError, api, json, message, mutationKey, requestKey, sendNode, threadPath } from './api.js'
 import type { Attachment, Delivery } from './api.js'
 import { DraftError, PacketFields, choices, field, packetFrom } from './packet.js'
@@ -92,14 +92,14 @@ function useTray() {
 type NewAttempt = { body: CreateThreadV2; node?: AppendNodeRequest; files: Attachment[] }
 
 export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCreateTask }: {
-  user: V2MeUser; tasks: V2TaskSummary[]; defaultTaskId?: string; onClose: () => void; onCreated: (thread: Thread) => void; onCreateTask: () => void
+  user: V2MeUser; tasks: V2TaskSummary[]; defaultTaskId?: string; onClose: () => void; onCreated: (thread: V2Thread) => void; onCreateTask: () => void
 }) {
   const directory = useUsers(true)
   const [selected, setSelected] = useState<string[]>([])
   const [initial, setInitial] = useState(false)
   const [taskId, setTaskId] = useState(defaultTaskId ?? tasks[0]?.id ?? '')
   const tray = useTray()
-  const [created, setCreated] = useState<Thread>()
+  const [created, setCreated] = useState<V2Thread>()
   const [progress, setProgress] = useState('')
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(false)
@@ -133,7 +133,7 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
     let thread = created
     try {
       if (!thread) {
-        const result = await api<ThreadResponse>('/api/v2/threads', json('POST', attempt.body, mutationKey(creation.current, attempt.body)))
+        const result = await api<V2ThreadResponse>('/api/v2/threads', json('POST', attempt.body, mutationKey(creation.current, attempt.body)))
         thread = result.thread
         setCreated(thread)
       }
@@ -187,7 +187,7 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
 export type ReplaceFile = (target: VaultFile) => void
 
 export function Composer({ thread, nodes, userId, onSent, targets, ref }: {
-  thread: Thread; nodes: ThreadNode[]; userId: string; onSent: () => void; targets: VaultFile[]; ref: Ref<ReplaceFile>
+  thread: V2Thread; nodes: ThreadNode[]; userId: string; onSent: () => void; targets: VaultFile[]; ref: Ref<ReplaceFile>
 }) {
   const [mode, setMode] = useState<'note' | 'handoff'>('note')
   const tray = useTray()

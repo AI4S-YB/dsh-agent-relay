@@ -126,6 +126,7 @@ export function AccountDialog({ mode, user, onClose, onUpdated }: {
 }) {
   const [displayName, setDisplayName] = useState(user.displayName)
   const [passwordError, setPasswordError] = useState('')
+  const [passwordNotice, setPasswordNotice] = useState('')
   const [profileError, setProfileError] = useState('')
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -138,9 +139,9 @@ export function AccountDialog({ mode, user, onClose, onUpdated }: {
   }
   async function changePassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const form = new FormData(event.currentTarget)
-    const next = field(form, 'newPassword'); if (next !== field(form, 'confirmPassword')) { setPasswordError('两次输入的新密码不一致。'); return }
-    setBusy(true); setPasswordError('')
-    try { await api('/api/v2/me/password', json('POST', { currentPassword: field(form, 'currentPassword'), newPassword: next })); event.currentTarget.reset(); setPasswordError('密码已修改，其他会话已退出。') }
+    const next = field(form, 'newPassword'); if (next !== field(form, 'confirmPassword')) { setPasswordError('两次输入的新密码不一致。'); setPasswordNotice(''); return }
+    setBusy(true); setPasswordError(''); setPasswordNotice('')
+    try { await api('/api/v2/me/password', json('POST', { currentPassword: field(form, 'currentPassword'), newPassword: next })); event.currentTarget.reset(); setPasswordNotice('密码已修改，其他会话已退出。') }
     catch (error) { setPasswordError(message(error)) } finally { setBusy(false) }
   }
   return <Dialog title="账号与安全" onClose={onClose} busy={busy}>
@@ -151,7 +152,7 @@ export function AccountDialog({ mode, user, onClose, onUpdated }: {
     </form></section>
     {mode.authMode === 'password' && <section className="account-section"><h3>修改密码</h3><form className="stack" onSubmit={changePassword}>
       <label>当前密码<input name="currentPassword" type="password" autoComplete="current-password" required /></label><label>新密码<input name="newPassword" type="password" minLength={8} autoComplete="new-password" required /></label><label>确认新密码<input name="confirmPassword" type="password" minLength={8} autoComplete="new-password" required /></label>
-      <Feedback error={passwordError} /><button className="button primary" disabled={busy}>修改密码</button>
+      <Feedback error={passwordError} />{passwordNotice && <p className="notice">{passwordNotice}</p>}<button className="button primary" disabled={busy}>修改密码</button>
     </form></section>}
     <section className="account-section"><TokenList /></section>
   </Dialog>

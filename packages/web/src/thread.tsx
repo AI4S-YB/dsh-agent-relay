@@ -2,21 +2,29 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ReplaceFile } from './compose.js'
 import { ArrowDownToLine, ArrowLeft, GitCommitHorizontal, MessageSquare, ShieldCheck } from 'lucide-react'
-import type { V2ThreadDetailResponse, VaultFile, ThreadLiveState, ThreadNode, ThreadStatus, V2Thread } from '@local/agent-relay-shared'
+import type { V2TaskSummary, V2ThreadDetailResponse, VaultFile, ThreadLiveState, ThreadNode, ThreadStatus, V2Thread } from '@local/agent-relay-shared'
 import { api, downloadPath, fetchThreadFiles, json, message, requestKey, threadPath } from './api.js'
 import { AddMembers, Composer } from './compose.js'
 import { CopyButton, Feedback, Time, formatSize, speakerLabel, statusLabel } from './ui.js'
 
-function MountControls({ thread, onChanged }: { thread: V2Thread; onChanged: () => void }) {
-  const [taskId, setTaskId] = useState('')
+function MountControls({ thread, tasks, onChanged }: { thread: V2Thread; tasks: V2TaskSummary[]; onChanged: () => void }) {
+  const [addTaskId, setAddTaskId] = useState('')
+  const [fromTaskId, setFromTaskId] = useState(thread.tasks[0]?.taskId ?? '')
+  const [toTaskId, setToTaskId] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  async function run(path: string, options: RequestInit) {
+  useEffect(() => setFromTaskId(current => thread.tasks.some(task => task.taskId === current) ? current : (thread.tasks[0]?.taskId ?? '')), [thread.tasks])
+  const adminTasks = tasks.filter(task => task.effectiveRole === 'admin')
+  const mounted = new Set(thread.tasks.map(task => task.taskId))
+  const addTargets = adminTasks.filter(task => !mounted.has(task.id))
+  const moveTargets = adminTasks.filter(task => task.id !== fromTaskId && !mounted.has(task.id))
+  async function run(path: string, options: RequestInit, reset?: () => void) {
     setBusy(true); setError('')
-    try { await api(path, options); onChanged(); setTaskId('') } catch (error) { setError(message(error)) } finally { setBusy(false) }
+    try { await api(path, options); onChanged(); reset?.() } catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   return <section className="mount-controls"><h3>任务挂载</h3><p className="muted">新增挂载后，目标任务及其所有上级成员都将可见此议题。</p>
-    <div className="form-actions"><input aria-label="任务 ID" placeholder="输入任务 ID" value={taskId} onChange={event => setTaskId(event.target.value)} /><button className="button" type="button" disabled={busy || !taskId} onClick={() => run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId }, requestKey()))}>添加挂载</button><button className="button" type="button" disabled={busy || !taskId || !thread.tasks[0]} onClick={() => run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId: thread.tasks[0]?.taskId, toTaskId: taskId }, requestKey()))}>移动首个挂载</button></div>
+    <div className="mount-row"><label>添加到任务<select value={addTaskId} onChange={event => setAddTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{addTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || !addTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId: addTaskId }, requestKey()), () => setAddTaskId(''))}>添加挂载</button></div>
+    <div className="mount-row"><label>移动来源<select value={fromTaskId} onChange={event => setFromTaskId(event.target.value)} disabled={busy || thread.tasks.length <= 1}>{thread.tasks.map(task => <option key={task.taskId} value={task.taskId}>{task.path.map(item => item.title).join(' / ')}</option>)}</select></label><label>移动到<select value={toTaskId} onChange={event => setToTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{moveTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || thread.tasks.length <= 1 || !fromTaskId || !toTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId, toTaskId }, requestKey()), () => setToTaskId(''))}>移动挂载</button></div>
     {thread.tasks.map(mount => <div className="mount-row" key={mount.taskId}><span>{mount.path.map(item => item.title).join(' / ')}</span><button className="button danger" type="button" disabled={busy || thread.tasks.length <= 1} title={thread.tasks.length <= 1 ? '至少保留一个挂载' : undefined} onClick={() => run(`${threadPath(thread.id)}/tasks/${encodeURIComponent(mount.taskId)}`, { method: 'DELETE' })}>移除</button></div>)}<Feedback error={error} />
   </section>
 }
@@ -181,8 +189,8 @@ function NodeCard({ node, names, files }: { node: ThreadNode; names: Map<string,
   </li>
 }
 
-export function ThreadDetail({ detail, userId, error, pendingStatus, statusError, onStatus, onRefresh, onBack, onNewInTask }: {
-  detail: V2ThreadDetailResponse; userId: string; error: string; pendingStatus: ThreadStatus | null; statusError: string;
+export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, statusError, onStatus, onRefresh, onBack, onNewInTask }: {
+  detail: V2ThreadDetailResponse; tasks: V2TaskSummary[]; userId: string; error: string; pendingStatus: ThreadStatus | null; statusError: string;
   onStatus: (status: ThreadStatus) => void; onRefresh: () => void; onBack: () => void; onNewInTask?: (taskId: string) => void
 }) {
   const thread = detail.thread
@@ -236,7 +244,7 @@ export function ThreadDetail({ detail, userId, error, pendingStatus, statusError
         {thread.tasks.map(task => <span className="tag" key={task.taskId}>{task.path.map(item => item.title).join(' / ')}</span>)}
         {thread.hasHiddenTasks && <span className="tag">含受保护任务路径</span>}
         {thread.capabilities.canManageMembers && <AddMembers thread={thread} onSaved={onRefresh} />}
-        {thread.capabilities.canManageMounts && <MountControls thread={thread} onChanged={onRefresh} />}
+        {thread.capabilities.canManageMounts && <MountControls thread={thread} tasks={tasks} onChanged={onRefresh} />}
         <CopyButton label="复制议题 ID" value={thread.id} />
       </div>
       <Feedback error={statusError} />

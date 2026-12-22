@@ -259,6 +259,7 @@ dialog::backdrop { background: rgb(21 35 27 / 48%); }
 .admin-users th, .admin-users td { padding: .45rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; }
 .admin-form { display: grid; gap: .65rem; margin-top: .8rem; padding-top: .8rem; border-top: 1px solid var(--line); }
 .task-members { display: grid; gap: .35rem; padding-top: .7rem; border-top: 1px solid var(--line); }
+.task-member-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .mount-controls { display: grid; gap: .45rem; flex-basis: 100%; padding: .7rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
 .mount-controls .form-actions input { flex: 1 1 12rem; width: auto; }
 .mount-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .35rem 0; border-top: 1px solid var(--line); }

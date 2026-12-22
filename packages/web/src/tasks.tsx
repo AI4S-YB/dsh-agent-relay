@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { V2MeUser, V2TaskDetailResponse, V2TaskSummary, V2TasksListResponse } from '@local/agent-relay-shared'
+import type { V2DirectoryUser, V2MeUser, V2TaskDetailResponse, V2TaskSummary, V2TasksListResponse, V2UsersResponse } from '@local/agent-relay-shared'
 import { api, json, message, requestKey } from './api.js'
 import { field } from './packet.js'
 import { Dialog, Feedback } from './ui.js'
@@ -22,10 +22,40 @@ export function TaskPanel({ tasks, selected, onSelect, onManage, onCreate }: {
   tasks: V2TaskSummary[]; selected: string | null; onSelect: (id: string | null) => void; onManage: (task: V2TaskSummary) => void; onCreate: () => void
 }) {
   const byId = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks])
-  const ordered = [...tasks].sort((a, b) => taskDepth(a, byId) - taskDepth(b, byId) || a.title.localeCompare(b.title, 'zh'))
+  const ordered = useMemo(() => {
+    const children = new Map<string | null, V2TaskSummary[]>()
+    for (const task of tasks) {
+      const parentId = task.parentTaskId && byId.has(task.parentTaskId) ? task.parentTaskId : null
+      const group = children.get(parentId) ?? []
+      group.push(task)
+      children.set(parentId, group)
+    }
+    for (const group of children.values()) group.sort((a, b) => a.title.localeCompare(b.title, 'zh'))
+    const result: V2TaskSummary[] = []
+    const visited = new Set<string>()
+    const visit = (parentId: string | null, path: Set<string>) => {
+      for (const task of children.get(parentId) ?? []) {
+        if (path.has(task.id) || visited.has(task.id)) continue
+        visited.add(task.id)
+        result.push(task)
+        const nextPath = new Set(path)
+        nextPath.add(task.id)
+        visit(task.id, nextPath)
+      }
+    }
+    visit(null, new Set())
+    for (const task of [...tasks].sort((a, b) => a.title.localeCompare(b.title, 'zh'))) {
+      if (visited.has(task.id)) continue
+      visited.add(task.id)
+      result.push(task)
+      visit(task.id, new Set([task.id]))
+    }
+    return result
+  }, [byId, tasks])
+  const depths = useMemo(() => new Map(ordered.map(task => [task.id, taskDepth(task, byId)])), [byId, ordered])
   return <section className="task-panel" aria-labelledby="task-panel-title"><div className="task-panel-head"><h3 id="task-panel-title">任务</h3><div className="form-actions"><button className="button" type="button" onClick={onCreate}>新建任务</button>{selected && <button className="button" type="button" onClick={() => { const task = byId.get(selected); if (task) onManage(task) }}>管理任务</button>}</div></div>
     <button className={`task-choice${selected === null ? ' selected' : ''}`} type="button" onClick={() => onSelect(null)}>全部议题</button>
-    {ordered.map(task => <button key={task.id} className={`task-choice${selected === task.id ? ' selected' : ''}`} style={{ paddingLeft: `${.75 + taskDepth(task, byId) * 1.1}rem` }} type="button" onClick={() => onSelect(task.id)} title={task.description ?? undefined}>{task.title}<small>{task.effectiveRole === 'admin' ? '管理员' : '成员'}</small></button>)}
+    {ordered.map(task => <button key={task.id} className={`task-choice${selected === task.id ? ' selected' : ''}`} style={{ paddingLeft: `${.75 + (depths.get(task.id) ?? 0) * 1.1}rem` }} type="button" onClick={() => onSelect(task.id)} title={task.description ?? undefined}>{task.title}<small>{task.effectiveRole === 'admin' ? '管理员' : '成员'}</small></button>)}
     {!tasks.length && <p className="muted">暂无可见任务。先新建一个任务。</p>}
   </section>
 }
@@ -48,6 +78,7 @@ export function TaskDialog({ task, user, onClose, onChanged }: { task?: V2TaskSu
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [creating, setCreating] = useState(!task)
+  const [directory, setDirectory] = useState<V2DirectoryUser[]>([])
   useEffect(() => {
     if (!task) return
     const controller = new AbortController()
@@ -55,6 +86,13 @@ export function TaskDialog({ task, user, onClose, onChanged }: { task?: V2TaskSu
       .catch(error => { if (!controller.signal.aborted) setError(message(error)) })
     return () => controller.abort()
   }, [task])
+  useEffect(() => {
+    if (!task || !detail?.capabilities.canManageMembers) return
+    const controller = new AbortController()
+    api<V2UsersResponse>('/api/v2/users', { signal: controller.signal }).then(result => { if (!controller.signal.aborted) setDirectory(result.users) })
+      .catch(error => { if (!controller.signal.aborted) setError(message(error)) })
+    return () => controller.abort()
+  }, [detail?.capabilities.canManageMembers, task])
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const data = new FormData(event.currentTarget); setBusy(true); setError('')
     try { await api('/api/v2/tasks', json('POST', { parentTaskId: task?.id ?? null, title: field(data, 'title').trim(), description: field(data, 'description').trim() || undefined }, requestKey())); onChanged(); onClose() }
@@ -66,16 +104,23 @@ export function TaskDialog({ task, user, onClose, onChanged }: { task?: V2TaskSu
     catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   async function member(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); if (!task) return; const data = new FormData(event.currentTarget); setBusy(true); setError('')
-    try { await api(`/api/v2/tasks/${encodeURIComponent(task.id)}/members`, json('POST', { userId: field(data, 'userId').trim(), role: field(data, 'role') })); const next = await api<V2TaskDetailResponse>(`/api/v2/tasks/${encodeURIComponent(task.id)}`); setDetail(next); event.currentTarget.reset() }
+    const form = event.currentTarget
+    event.preventDefault(); if (!task) return; const data = new FormData(form); setBusy(true); setError('')
+    try { await api(`/api/v2/tasks/${encodeURIComponent(task.id)}/members`, json('POST', { userId: field(data, 'userId').trim(), role: field(data, 'role') })); const next = await api<V2TaskDetailResponse>(`/api/v2/tasks/${encodeURIComponent(task.id)}`); setDetail(next); form.reset() }
+    catch (error) { setError(message(error)) } finally { setBusy(false) }
+  }
+  async function removeMember(userId: string) {
+    if (!task || !window.confirm('确认移除该任务成员？')) return
+    setBusy(true); setError('')
+    try { await api(`/api/v2/tasks/${encodeURIComponent(task.id)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }); setDetail(await api<V2TaskDetailResponse>(`/api/v2/tasks/${encodeURIComponent(task.id)}`)); onChanged() }
     catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   return <Dialog title={creating ? (task ? `新建子任务：${task.title}` : '新建任务') : `任务：${task?.title ?? ''}`} onClose={onClose} busy={busy}>
     <Feedback error={error} />
     {creating ? <form className="stack" onSubmit={create}><label>标题<input name="title" required maxLength={120} autoFocus /></label><label>描述<textarea name="description" rows={4} maxLength={2000} /></label><button className="button primary">创建任务</button></form>
       : detail && <div className="stack"><form className="stack" onSubmit={update}><label>标题<input name="title" defaultValue={detail.task.title} required /></label><label>描述<textarea name="description" defaultValue={detail.task.description ?? ''} rows={4} /></label>{detail.capabilities.canEdit && <button className="button primary">保存任务</button>}</form>
-        <section className="task-members"><h3>任务成员</h3>{detail.members.map(member => <p key={member.userId}>{member.user.displayName} <span className="tag">{member.role === 'admin' ? '管理员' : '成员'}</span></p>)}
-          {detail.capabilities.canManageMembers && <form className="stack" onSubmit={member}><label>用户 ID<input name="userId" required placeholder="输入用户 ID" /></label><label>角色<select name="role" defaultValue="member"><option value="member">成员</option><option value="admin">管理员</option></select></label><button className="button">添加或更新成员</button></form>}</section>
+        <section className="task-members"><h3>任务成员</h3>{detail.members.map(member => <p key={member.userId} className="task-member-row"><span>{member.user.displayName} <span className="tag">{member.role === 'admin' ? '管理员' : '成员'}</span></span>{detail.capabilities.canManageMembers && <button className="button danger" type="button" disabled={busy} onClick={() => removeMember(member.userId)}>移除</button>}</p>)}
+          {detail.capabilities.canManageMembers && <form className="stack" onSubmit={member}><label>成员<select name="userId" required defaultValue=""><option value="" disabled>选择用户</option>{directory.map(person => <option key={person.id} value={person.id}>{person.displayName} (@{person.username})</option>)}</select></label><label>角色<select name="role" defaultValue="member"><option value="member">成员</option><option value="admin">管理员</option></select></label><button className="button">添加或更新成员</button></form>}</section>
         {detail.capabilities.canCreateChild && <button className="button" type="button" onClick={() => setCreating(true)}>新建子任务</button>}
       </div>}
   </Dialog>
