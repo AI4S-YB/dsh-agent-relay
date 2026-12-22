@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { emptyThreadLiveState, reduceThreadLiveState } from '@local/agent-relay-shared'
 import type {
   ListThreadFilesQuery, NodeAttachmentInput, ThreadFilesResponse, VaultFile, VersionConflictTip,
-  AppendNodeRequest, CreateThreadRequest, HandoffPacketV1, NodeFile, NodeKind, NodeSummary,
-  SyncSummary, SyncThread, Thread, ThreadLiveState, ThreadMember, ThreadNode, ThreadStatus, UpdateThreadRequest, User,
+  AppendNodeRequest, AppendNodeV2, CreateThreadRequest, CreateThreadV2, HandoffPacketV1, NodeFile, NodeKind, NodeSummary,
+  SyncSummary, SyncThread, Thread, ThreadLiveState, ThreadMember, ThreadNode, ThreadStatus, UpdateThreadRequest, UpdateThreadV2, User,
   V2Thread, V2ThreadTaskMount, V2ThreadCapabilities,
 } from '@local/agent-relay-shared'
 import type { RelayDatabase } from './database.js'
@@ -11,7 +11,7 @@ import type { Config } from './config.js'
 import type { StorageDriver } from './storage.js'
 import { ApiError, forbidden, invalid, notFound } from './http.js'
 import { audit } from './audit.js'
-import { authorizeThread, canViewTask, checkAntichain, effectiveTaskRole, requireThreadAuthz, redactThreadTasks, subtreeTaskIds } from './authz.js'
+import { activeAudienceUserIds, authorizeThread, canViewTask, checkAntichain, effectiveTaskRole, requireThreadAuthz, redactThreadTasks, subtreeTaskIds, threadTaskViewers } from './authz.js'
 
 const fileColumns = `id, thread_id AS threadId, node_id AS nodeId, filename, mime_type AS mimeType,
   sha256, size_bytes AS sizeBytes, uploaded_by AS uploadedBy, created_at AS createdAt`
@@ -213,7 +213,7 @@ export class RelayStore {
       id: row.id, title: row.title, createdBy: row.createdBy, status: row.status,
       discussionMode: row.discussionMode, membershipRevision: row.membershipRevision, mountRevision: row.mountRevision,
       latestSeq: row.latestSeq, lastReadSeq, unreadCount, hasUnreadMention, latestNodeSummary: latest,
-      members: this.members(threadId), tasks: mounts.tasks, hasHiddenTasks: mounts.hasHiddenTasks,
+      members: this.members(threadId), viewers: threadTaskViewers(this.db, threadId), tasks: mounts.tasks, hasHiddenTasks: mounts.hasHiddenTasks,
       capabilities: authz.capabilities as V2ThreadCapabilities, liveState: JSON.parse(row.liveStateJson) as ThreadLiveState,
       createdAt: row.createdAt, updatedAt: row.updatedAt,
     }
@@ -242,12 +242,13 @@ export class RelayStore {
     return { threads: visible.slice(0, limit), truncated: visible.length > limit }
   }
 
-  createThreadV2(userId: string, input: import('@local/agent-relay-shared').CreateThreadV2): V2Thread {
+  createThreadV2(userId: string, input: CreateThreadV2): V2Thread {
     if (!canViewTask(this.db, userId, input.taskId)) throw notFound()
     const id = `thr_${randomUUID()}`
     const at = new Date().toISOString()
+    const discussionMode = input.discussionMode ?? 'private'
     this.db.prepare(`INSERT INTO threads (id, title, created_by, status, discussion_mode, live_state_json, created_at, updated_at)
-      VALUES (?, ?, ?, 'open', 'private', ?, ?, ?)`).run(id, input.title, userId, JSON.stringify(emptyThreadLiveState()), at, at)
+      VALUES (?, ?, ?, 'open', ?, ?, ?, ?)`).run(id, input.title, userId, discussionMode, JSON.stringify(emptyThreadLiveState()), at, at)
     this.db.prepare("INSERT INTO thread_members (thread_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)").run(id, userId, at)
     this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
       VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, userId, at, at)
@@ -260,9 +261,36 @@ export class RelayStore {
       this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
         VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, memberId, at, at)
     }
-    audit(this.db, { actorId: userId, action: 'thread.created', objectType: 'thread', objectId: id, metadata: { taskId: input.taskId } })
+    audit(this.db, { actorId: userId, action: 'thread.created', objectType: 'thread', objectId: id, metadata: { taskId: input.taskId, discussionMode } })
     if (input.initialNode) this.appendNode(id, userId, input.initialNode)
     return this.threadV2(id, userId)
+  }
+
+  updateThreadV2(threadId: string, userId: string, input: UpdateThreadV2): V2Thread {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, userId, threadId)
+      const current = this.v2ThreadRow(threadId)
+      if (input.title !== undefined && !authz.capabilities.canEditTitle) throw forbidden('Thread title edit capability required')
+      if (input.discussionMode !== undefined) {
+        if (current.status === 'archived' && (!input.status || input.status === 'archived')) throw archived()
+        if (!authz.isOwner) throw forbidden('Thread owner role required to change discussion mode')
+      }
+      if (input.status !== undefined && !authz.capabilities.canChangeStatus) throw forbidden('Thread status capability required')
+      if (current.status === 'archived' && (!input.status || input.status === 'archived')) throw archived()
+      const titleChanged = input.title !== undefined && input.title !== current.title
+      const statusChanged = input.status !== undefined && input.status !== current.status
+      const modeChanged = input.discussionMode !== undefined && input.discussionMode !== current.discussionMode
+      if (!titleChanged && !statusChanged && !modeChanged) return this.threadV2(threadId, userId)
+      const at = new Date().toISOString()
+      this.db.prepare(`UPDATE threads SET title = COALESCE(?, title), status = COALESCE(?, status),
+        discussion_mode = COALESCE(?, discussion_mode), updated_at = ? WHERE id = ?`)
+        .run(input.title ?? null, input.status ?? null, input.discussionMode ?? null, at, threadId)
+      if (modeChanged) audit(this.db, { actorId: userId, action: 'thread.mode_changed', objectType: 'thread', objectId: threadId,
+        metadata: { from: current.discussionMode, to: input.discussionMode } })
+      if (titleChanged || statusChanged) audit(this.db, { actorId: userId, action: 'thread.updated', objectType: 'thread', objectId: threadId,
+        metadata: { titleUpdated: titleChanged, statusUpdated: statusChanged } })
+      return this.threadV2(threadId, userId)
+    }).immediate()
   }
 
   updateThread(threadId: string, userId: string, input: UpdateThreadRequest): Thread {
@@ -457,12 +485,48 @@ export class RelayStore {
   }
 
   appendNode(threadId: string, userId: string, input: AppendNodeRequest): ThreadNode {
-    const thread = this.requireWritable(threadId, userId)
-    if (input.expectedMemberIds) {
-      const currentMemberIds = this.members(threadId).map(member => member.userId).sort()
-      const expected = [...new Set(input.expectedMemberIds)].sort()
-      if (expected.length !== currentMemberIds.length || expected.some((id, i) => id !== currentMemberIds[i])) {
-        throw new ApiError(409, 'audience_changed', 'Thread membership changed', { currentMemberIds })
+    return this.appendNodeInternal(threadId, userId, input).node
+  }
+
+  appendNodeV2(threadId: string, userId: string, input: AppendNodeV2): { node: ThreadNode; autoJoined: boolean } {
+    return this.appendNodeInternal(threadId, userId, input)
+  }
+
+  private appendNodeInternal(threadId: string, userId: string, input: AppendNodeRequest | AppendNodeV2): { node: ThreadNode; autoJoined: boolean } {
+    const authz = requireThreadAuthz(this.db, userId, threadId)
+    if (authz.status === 'archived') throw archived()
+    if (!authz.capabilities.canReply) throw forbidden('Thread reply capability required')
+    const thread = this.db.prepare<[string], {
+      latestSeq: number; liveStateJson: string; status: ThreadStatus; discussionMode: 'open' | 'private'; membershipRevision: number; mountRevision: number
+    }>(`SELECT latest_seq AS latestSeq, live_state_json AS liveStateJson, status,
+      discussion_mode AS discussionMode, membership_revision AS membershipRevision, mount_revision AS mountRevision
+      FROM threads WHERE id = ?`).get(threadId)
+    if (!thread) throw notFound()
+    const currentMemberIds = this.members(threadId).map(member => member.userId).sort()
+    const currentRecipientIds = [...activeAudienceUserIds(this.db, threadId)].sort()
+    const audienceConflict = (reason: 'membership' | 'mounts' | 'recipients' | 'members', message: string): never => {
+      throw new ApiError(409, 'audience_changed', message, {
+        reason, currentMembershipRevision: thread.membershipRevision, currentMountRevision: thread.mountRevision,
+        currentMemberIds, currentRecipientIds,
+      })
+    }
+    const v2Input = input as Partial<AppendNodeV2>
+    if (v2Input.expectedMembershipRevision !== undefined && v2Input.expectedMembershipRevision !== thread.membershipRevision) {
+      audienceConflict('membership', 'Thread membership changed')
+    }
+    if (v2Input.expectedMountRevision !== undefined && v2Input.expectedMountRevision !== thread.mountRevision) {
+      audienceConflict('mounts', 'Thread task mounts changed')
+    }
+    if (v2Input.expectedRecipientIds !== undefined) {
+      const expectedRecipientIds = [...new Set(v2Input.expectedRecipientIds)].sort()
+      if (expectedRecipientIds.length !== currentRecipientIds.length || expectedRecipientIds.some((id, index) => id !== currentRecipientIds[index])) {
+        audienceConflict('recipients', 'Thread audience changed')
+      }
+    }
+    if (input.expectedMemberIds !== undefined) {
+      const expectedMemberIds = [...new Set(input.expectedMemberIds)].sort()
+      if (expectedMemberIds.length !== currentMemberIds.length || expectedMemberIds.some((id, index) => id !== currentMemberIds[index])) {
+        audienceConflict('members', 'Thread membership changed')
       }
     }
     const attachments: NodeAttachmentInput[] = input.attachments ?? input.fileIds?.map(fileId => ({ fileId })) ?? []
@@ -473,11 +537,34 @@ export class RelayStore {
     if (packet && !packet.refs?.length) delete packet.refs
     const askRecipients = packet?.ask?.flatMap(ask => ask.toUserIds ?? []) ?? []
     const mentions = [...new Set([...(input.mentions ?? []), ...askRecipients])]
-    const memberExists = this.db.prepare('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?')
-    if (mentions.some(id => !memberExists.get(threadId, id))) throw invalid('mentions and ask recipients must reference thread members')
+    const audience = thread.discussionMode === 'open' ? new Set(currentRecipientIds) : new Set(currentMemberIds)
+    if (mentions.some(id => !audience.has(id))) {
+      throw invalid(thread.discussionMode === 'open'
+        ? 'mentions and ask recipients must reference active thread audience'
+        : 'mentions and ask recipients must reference thread members')
+    }
     const handoffExists = this.db.prepare("SELECT 1 FROM thread_nodes WHERE thread_id = ? AND seq = ? AND kind = 'handoff'")
     if (packet?.supersedes?.some(item => !handoffExists.get(threadId, item.targetSeq))) {
       throw invalid('supersedes must reference an earlier handoff in this thread')
+    }
+
+    let autoJoined = false
+    if (authz.discussionMode === 'open' && !authz.isDirectMember) {
+      const existingRead = this.db.prepare<[string, string], { lastReadSeq: number }>(
+        'SELECT last_read_seq AS lastReadSeq FROM thread_read_state WHERE thread_id = ? AND user_id = ?',
+      ).get(threadId, userId)
+      const lastReadSeq = existingRead?.lastReadSeq ?? 0
+      const at = new Date().toISOString()
+      this.db.prepare(`INSERT INTO thread_members (thread_id, user_id, role, last_read_seq, joined_at)
+        VALUES (?, ?, 'member', ?, ?)`).run(threadId, userId, lastReadSeq, at)
+      this.db.prepare(`INSERT OR IGNORE INTO thread_read_state
+        (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at) VALUES (?, ?, ?, 'thread_member', ?, ?)`)
+        .run(threadId, userId, lastReadSeq, at, at)
+      this.db.prepare('UPDATE threads SET membership_revision = membership_revision + 1 WHERE id = ?').run(threadId)
+      const membershipRevision = this.db.prepare<[string], number>('SELECT membership_revision FROM threads WHERE id = ?').pluck().get(threadId) as number
+      audit(this.db, { actorId: userId, action: 'thread.member_auto_joined', objectType: 'thread', objectId: threadId,
+        metadata: { userId, nodeKind: input.kind, membershipRevision } })
+      autoJoined = true
     }
 
     const id = `nod_${randomUUID()}`
@@ -543,7 +630,7 @@ export class RelayStore {
       this.db.prepare('UPDATE threads SET live_state_json = ? WHERE id = ?').run(JSON.stringify(liveState), threadId)
     }
     this.db.prepare('UPDATE threads SET latest_seq = ?, updated_at = ? WHERE id = ?').run(seq, at, threadId)
-    return this.nodeDto(this.nodeRows(threadId, seq - 1)[0], files)
+    return { node: this.nodeDto(this.nodeRows(threadId, seq - 1)[0], files), autoJoined }
   }
 
   files(threadId: string): NodeFile[] {

@@ -3,15 +3,15 @@ import type { Context, Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import {
   adminCreateUserSchema, adminResetPasswordSchema, adminUpdateUserSchema, adminUserSchema, changePasswordSchema,
-  createTokenSchema, localLoginSchema, passwordLoginSchema, revokeTokenSchema, updateMeV2Schema,
+  createTokenSchema, listAuditQuerySchema, localLoginSchema, passwordLoginSchema, revokeTokenSchema, updateMeV2Schema,
 } from '@local/agent-relay-shared'
 import type {
   ApiToken, AuthMode, TokenResponse, User, V2MeUser,
 } from '@local/agent-relay-shared'
 import type { Config } from './config.js'
 import { DEFAULT_LEGACY_TASK_ID, type RelayDatabase } from './database.js'
-import { audit } from './audit.js'
-import { ApiError, forbidden, idempotencyKey, invalid, jsonInput, notFound, sha256, unauthorized } from './http.js'
+import { audit, queryAuditEvents } from './audit.js'
+import { ApiError, forbidden, idempotencyKey, invalid, jsonInput, notFound, parse, sha256, unauthorized } from './http.js'
 import { idempotent, idempotentProtocol } from './idempotency.js'
 import {
   extractClientIp, hashPassword, hashPasswordSync, LoginRateLimiter, normalizeEmail, normalizeIdentifier,
@@ -400,6 +400,14 @@ export function mountIdentityRoutes(app: Hono<RelayEnv>, db: RelayDatabase, conf
       FROM users u ORDER BY u.username
     `).all().map(user => ({ ...user, emailVerified: Boolean(user.emailVerified) }))
     return c.json({ users })
+  })
+
+  app.get('/api/v2/admin/audit', c => {
+    adminOnly(c)
+    const query = parse(listAuditQuerySchema, c.req.query())
+    return c.json(queryAuditEvents(db, {
+      objectType: 'user', objectId: query.objectId, action: query.action, limit: query.limit, cursor: query.cursor,
+    }))
   })
 
   app.post('/api/v2/admin/users', async c => {

@@ -4,14 +4,16 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import type { Context, MiddlewareHandler } from 'hono'
 import {
-  addMembersSchema, appendNodeSchema, attachmentContentDisposition, attachThreadTaskSchema, createTaskSchema, createThreadSchema, createThreadV2Schema,
-  listNodesQuerySchema, listThreadFilesQuerySchema, listThreadsQuerySchema, listThreadsV2QuerySchema, markReadSchema,
+  addMembersSchema, appendNodeSchema, appendNodeV2Schema, attachmentContentDisposition, attachThreadTaskSchema, createTaskSchema, createThreadSchema, createThreadV2Schema,
+  listAuditQuerySchema, listNodesQuerySchema, listThreadFilesQuerySchema, listThreadsQuerySchema, listThreadsV2QuerySchema, markReadSchema,
   moveThreadTaskSchema, parseFilenameHeader, pluginReleaseQuerySchema, sessionSyncQuerySchema, syncSummaryQuerySchema, transferOwnerSchema,
-  updateTaskSchema, updateThreadSchema, uploadFileHeadersSchema, upsertTaskMemberSchema,
+  updateTaskSchema, updateThreadSchema, updateThreadV2Schema, uploadFileHeadersSchema, upsertTaskMemberSchema,
 } from '@local/agent-relay-shared'
 import type { NodeFile, Thread, User, V2Thread } from '@local/agent-relay-shared'
 import { authenticateRequest, createAuthProvider, mountIdentityRoutes } from './auth.js'
 import type { RelayEnv } from './auth.js'
+import { queryAuditEvents, redactThreadAuditMetadata } from './audit.js'
+import { requireThreadAuthz } from './authz.js'
 import { assertAuthConfig } from './config.js'
 import type { Config } from './config.js'
 import { openDatabase } from './database.js'
@@ -201,6 +203,10 @@ export function createApp(config: Config, options: {
       const actor = c.get('user').id
       return c.json(tasks.taskDetail(db, actor, c.req.param('taskId'), (taskId, limit) => store.threadsForTask(actor, taskId, limit)))
     })
+    app.get('/api/v2/tasks/:taskId/audit', c => {
+      const query = parse(listAuditQuerySchema, c.req.query())
+      return c.json(tasks.taskAudit(db, c.get('user').id, c.req.param('taskId'), query))
+    })
     app.patch('/api/v2/tasks/:taskId', async c => {
       const { body } = await jsonInput(c, updateTaskSchema)
       const actor = c.get('user').id
@@ -235,9 +241,8 @@ export function createApp(config: Config, options: {
       return c.json({ thread, nodes: store.nodes(id, 0), files: store.files(id) })
     })
     app.patch('/api/v2/threads/:id', async c => {
-      const { body } = await jsonInput(c, updateThreadSchema); const actor = c.get('user').id; const id = c.req.param('id')
-      store.updateThread(id, actor, body)
-      return c.json({ thread: store.threadV2(id, actor) })
+      const { body } = await jsonInput(c, updateThreadV2Schema); const actor = c.get('user').id; const id = c.req.param('id')
+      return c.json({ thread: store.updateThreadV2(id, actor, body) })
     })
     app.post('/api/v2/threads/:id/members', async c => {
       const { body, raw } = await jsonInput(c, addMembersSchema); const actor = c.get('user').id; const id = c.req.param('id')
@@ -269,19 +274,29 @@ export function createApp(config: Config, options: {
       const result = idempotentProtocol(db, 'v2', idempotencyKey(c), `mounts:${id}`, actor, raw, 200, () => ({ thread: store.moveTask(id, actor, body.fromTaskId, body.toTaskId) }))
       return c.json(result.body, result.status)
     })
+    app.get('/api/v2/threads/:id/audit', c => {
+      const actor = c.get('user').id
+      const id = c.req.param('id')
+      requireThreadAuthz(db, actor, id)
+      const query = parse(listAuditQuerySchema, c.req.query())
+      return c.json(queryAuditEvents(db, {
+        objectType: 'thread', objectId: id, action: query.action, limit: query.limit, cursor: query.cursor,
+        redactMetadata: metadata => redactThreadAuditMetadata(db, actor, metadata),
+      }))
+    })
     app.get('/api/v2/threads/:id/nodes', c => {
       const actor = c.get('user').id; const id = c.req.param('id'); store.threadV2(id, actor)
       const { sinceSeq = 0, kind } = parse(listNodesQuerySchema, c.req.query())
       return c.json({ nodes: store.nodes(id, sinceSeq, kind) })
     })
     app.post('/api/v2/threads/:id/nodes', async c => {
-      const { body, raw } = await jsonInput(c, appendNodeSchema).catch(error => {
+      const { body, raw } = await jsonInput(c, appendNodeV2Schema).catch(error => {
         if (error instanceof ApiError && Array.isArray(error.details) && error.details.some(issue => issue.path[0] === 'attachments' || issue.path[0] === 'fileIds')) {
           throw new ApiError(400, 'invalid', error.message, error.details)
         }
         throw error
       }); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `append:${id}`, actor, raw, 201, () => ({ node: store.appendNode(id, actor, body) }))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `append:${id}`, actor, raw, 201, () => store.appendNodeV2(id, actor, body))
       return c.json(result.body, result.status)
     })
     app.get('/api/v2/threads/:id/files', c => c.json(store.vaultFiles(c.req.param('id'), c.get('user').id, parse(listThreadFilesQuerySchema, c.req.query()))))

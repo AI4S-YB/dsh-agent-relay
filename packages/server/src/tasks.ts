@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type {
-  CreateTask, UpdateTask, UpsertTaskMember, User, V2TaskCapabilities, V2TaskDetailResponse, V2TaskMember, V2TaskSummary,
+  CreateTask, ListAuditQuery, UpdateTask, UpsertTaskMember, User, V2TaskCapabilities, V2TaskDetailResponse, V2TaskMember, V2TaskSummary,
 } from '@local/agent-relay-shared'
 import { MAX_TASK_DEPTH, MAX_TASK_DETAIL_THREADS, MAX_VISIBLE_TASKS, ancestorsOf, canViewTask, effectiveTaskRole, taskDepth, visibleTaskIds } from './authz.js'
 import type { RelayDatabase } from './database.js'
-import { audit } from './audit.js'
+import { audit, queryAuditEvents } from './audit.js'
 import { ApiError, invalid, notFound, forbidden } from './http.js'
 
 function directoryUser(db: RelayDatabase, id: string): User | undefined {
@@ -104,6 +104,14 @@ export function removeMember(db: RelayDatabase, actorId: string, taskId: string,
   db.prepare('DELETE FROM task_members WHERE task_id = ? AND user_id = ?').run(taskId, targetUserId)
   audit(db, { actorId, action: 'task.member_removed', objectType: 'task', objectId: taskId, metadata: { userId: targetUserId } })
   return members(db, taskId)
+}
+
+export function taskAudit(db: RelayDatabase, actorId: string, taskId: string, query: ListAuditQuery) {
+  if (!canViewTask(db, actorId, taskId)) throw notFound()
+  if (effectiveTaskRole(db, actorId, taskId) !== 'admin') throw forbidden('Task admin role required')
+  return queryAuditEvents(db, {
+    objectType: 'task', objectId: taskId, action: query.action, limit: query.limit, cursor: query.cursor,
+  })
 }
 
 export function taskDetail(db: RelayDatabase, actorId: string, taskId: string, threadList: (taskId: string, limit: number) => { threads: unknown[]; truncated: boolean }): V2TaskDetailResponse {
