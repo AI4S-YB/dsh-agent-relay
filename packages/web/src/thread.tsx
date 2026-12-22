@@ -2,10 +2,32 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ReplaceFile } from './compose.js'
 import { ArrowDownToLine, ArrowLeft, GitCommitHorizontal, MessageSquare, ShieldCheck } from 'lucide-react'
-import type { VaultFile, ThreadDetailResponse, ThreadLiveState, ThreadNode, ThreadStatus } from '@local/agent-relay-shared'
-import { downloadPath, fetchThreadFiles, message } from './api.js'
+import type { V2TaskSummary, V2ThreadDetailResponse, VaultFile, ThreadLiveState, ThreadNode, ThreadStatus, V2Thread } from '@local/agent-relay-shared'
+import { api, downloadPath, fetchThreadFiles, json, message, requestKey, threadPath } from './api.js'
 import { AddMembers, Composer } from './compose.js'
 import { CopyButton, Feedback, Time, formatSize, speakerLabel, statusLabel } from './ui.js'
+
+function MountControls({ thread, tasks, onChanged }: { thread: V2Thread; tasks: V2TaskSummary[]; onChanged: () => void }) {
+  const [addTaskId, setAddTaskId] = useState('')
+  const [fromTaskId, setFromTaskId] = useState(thread.tasks[0]?.taskId ?? '')
+  const [toTaskId, setToTaskId] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => setFromTaskId(current => thread.tasks.some(task => task.taskId === current) ? current : (thread.tasks[0]?.taskId ?? '')), [thread.tasks])
+  const adminTasks = tasks.filter(task => task.effectiveRole === 'admin')
+  const mounted = new Set(thread.tasks.map(task => task.taskId))
+  const addTargets = adminTasks.filter(task => !mounted.has(task.id))
+  const moveTargets = adminTasks.filter(task => task.id !== fromTaskId && !mounted.has(task.id))
+  async function run(path: string, options: RequestInit, reset?: () => void) {
+    setBusy(true); setError('')
+    try { await api(path, options); onChanged(); reset?.() } catch (error) { setError(message(error)) } finally { setBusy(false) }
+  }
+  return <section className="mount-controls"><h3>任务挂载</h3><p className="muted">新增挂载后，目标任务及其所有上级成员都将可见此议题。</p>
+    <div className="mount-row"><label>添加到任务<select value={addTaskId} onChange={event => setAddTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{addTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || !addTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId: addTaskId }, requestKey()), () => setAddTaskId(''))}>添加挂载</button></div>
+    <div className="mount-row"><label>移动来源<select value={fromTaskId} onChange={event => setFromTaskId(event.target.value)} disabled={busy || thread.tasks.length <= 1}>{thread.tasks.map(task => <option key={task.taskId} value={task.taskId}>{task.path.map(item => item.title).join(' / ')}</option>)}</select></label><label>移动到<select value={toTaskId} onChange={event => setToTaskId(event.target.value)} disabled={busy}><option value="">选择目标任务</option>{moveTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label><button className="button" type="button" disabled={busy || thread.tasks.length <= 1 || !fromTaskId || !toTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId, toTaskId }, requestKey()), () => setToTaskId(''))}>移动挂载</button></div>
+    {thread.tasks.map(mount => <div className="mount-row" key={mount.taskId}><span>{mount.path.map(item => item.title).join(' / ')}</span><button className="button danger" type="button" disabled={busy || thread.tasks.length <= 1} title={thread.tasks.length <= 1 ? '至少保留一个挂载' : undefined} onClick={() => run(`${threadPath(thread.id)}/tasks/${encodeURIComponent(mount.taskId)}`, { method: 'DELETE' })}>移除</button></div>)}<Feedback error={error} />
+  </section>
+}
 
 function useVault(threadId: string, snapshotSeq: number, artifactId?: string) {
   const [files, setFiles] = useState<VaultFile[]>()
@@ -167,13 +189,13 @@ function NodeCard({ node, names, files }: { node: ThreadNode; names: Map<string,
   </li>
 }
 
-export function ThreadDetail({ detail, userId, error, pendingStatus, statusError, onStatus, onRefresh, onBack }: {
-  detail: ThreadDetailResponse; userId: string; error: string; pendingStatus: ThreadStatus | null; statusError: string;
-  onStatus: (status: ThreadStatus) => void; onRefresh: () => void; onBack: () => void
+export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, statusError, onStatus, onRefresh, onBack, onNewInTask }: {
+  detail: V2ThreadDetailResponse; tasks: V2TaskSummary[]; userId: string; error: string; pendingStatus: ThreadStatus | null; statusError: string;
+  onStatus: (status: ThreadStatus) => void; onRefresh: () => void; onBack: () => void; onNewInTask?: (taskId: string) => void
 }) {
-  const { thread, nodes } = detail
+  const thread = detail.thread
+  const nodes = detail.nodes
   const archived = thread.status === 'archived'
-  const owner = thread.members.some(member => member.userId === userId && member.role === 'owner')
   const replace = useRef<ReplaceFile>(null)
   const { files, feedback } = useVault(thread.id, thread.latestSeq)
   const [history, setHistory] = useState(new Map<string, VaultFile>())
@@ -184,26 +206,49 @@ export function ThreadDetail({ detail, userId, error, pendingStatus, statusError
   }), [])
   const metadata = new Map(history)
   for (const file of files ?? []) metadata.set(file.fileId, file)
+  const [memberError, setMemberError] = useState('')
+  const [title, setTitle] = useState(thread.title)
+  const [editingTitle, setEditingTitle] = useState(false)
+  useEffect(() => setTitle(thread.title), [thread.title])
+  async function saveTitle() {
+    setMemberError('')
+    try { await api(threadPath(thread.id), json('PATCH', { title })); setEditingTitle(false); onRefresh() } catch (error) { setMemberError(message(error)) }
+  }
+  async function removeMember(userId: string) {
+    if (!window.confirm('确认移除该成员？')) return
+    setMemberError('')
+    try { await api(`${threadPath(thread.id)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }); onRefresh() } catch (error) { setMemberError(message(error)) }
+  }
+  async function transferOwner(userId: string) {
+    if (!window.confirm('确认转让议题 Owner？')) return
+    setMemberError('')
+    try { await api(`${threadPath(thread.id)}/owner`, json('POST', { newOwnerUserId: userId })); onRefresh() } catch (error) { setMemberError(message(error)) }
+  }
   const names = new Map(thread.members.map(member => [member.userId, member.user.displayName]))
   return <>
     <header className="detail-head">
       <button className="button mobile-back" type="button" onClick={onBack}><ArrowLeft size={17} />议题列表</button>
       <div className="detail-title-row">
-        <h1>{thread.title}</h1>
+        {editingTitle ? <div className="form-actions"><input aria-label="议题标题" value={title} onChange={event => setTitle(event.target.value)} /><button className="button primary" type="button" disabled={!title.trim()} onClick={saveTitle}>保存</button><button className="button" type="button" onClick={() => { setTitle(thread.title); setEditingTitle(false) }}>取消</button></div> : <h1>{thread.title}</h1>}
+        {thread.capabilities.canEditTitle && !editingTitle && <button className="button" type="button" onClick={() => setEditingTitle(true)}>编辑标题</button>}
         <label className="status-field"><span className="sr-only">议题状态</span>
-          <select value={pendingStatus ?? thread.status} disabled={pendingStatus !== null || !owner} onChange={event => onStatus(event.target.value as ThreadStatus)}>
+          <select value={pendingStatus ?? thread.status} disabled={pendingStatus !== null || !thread.capabilities.canChangeStatus} onChange={event => onStatus(event.target.value as ThreadStatus)}>
             {Object.entries(statusLabel).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
           </select>
         </label>
       </div>
       <div className="detail-tools">
         <ul className="member-chips" aria-label="议题成员">
-          {thread.members.map(member => <li key={member.userId} title={member.user.username}>{member.user.displayName}</li>)}
+          {thread.members.map(member => <li key={member.userId}><span title={member.user.username}>{member.user.displayName}</span>{thread.capabilities.canManageMembers && member.userId !== userId && <button className="member-action" type="button" onClick={() => removeMember(member.userId)}>移除</button>}{thread.capabilities.canTransferOwner && member.userId !== userId && <button className="member-action" type="button" onClick={() => transferOwner(member.userId)}>转让 Owner</button>}</li>)}
         </ul>
-        {!archived && <AddMembers thread={thread} onSaved={onRefresh} />}
+        {thread.tasks.map(task => <span className="tag" key={task.taskId}>{task.path.map(item => item.title).join(' / ')}</span>)}
+        {thread.hasHiddenTasks && <span className="tag">含受保护任务路径</span>}
+        {thread.capabilities.canManageMembers && <AddMembers thread={thread} onSaved={onRefresh} />}
+        {thread.capabilities.canManageMounts && <MountControls thread={thread} tasks={tasks} onChanged={onRefresh} />}
         <CopyButton label="复制议题 ID" value={thread.id} />
       </div>
       <Feedback error={statusError} />
+      <Feedback error={memberError} />
     </header>
     <div className="detail-content">
       <Feedback error={error} />
@@ -211,14 +256,15 @@ export function ThreadDetail({ detail, userId, error, pendingStatus, statusError
       <Boundary state={thread.liveState}>
         {feedback}
         {files?.map(file => <Series key={file.artifactId} file={file} threadId={thread.id} snapshotSeq={thread.latestSeq}
-          onLoaded={onLoaded} onReplace={archived ? undefined : target => replace.current?.(target)} />)}
+          onLoaded={onLoaded} onReplace={archived || !thread.capabilities.canReplaceFile ? undefined : target => replace.current?.(target)} />)}
       </Boundary>
       <section className="sequence" aria-labelledby="timeline-title">
         <h2 id="timeline-title">议题演进流</h2>
         {nodes.length ? <ol className="timeline">{nodes.map(node => <NodeCard key={node.id} node={node} names={names} files={metadata} />)}</ol>
           : <p className="muted">暂无节点。可以先发一条轻回复或交接节点。</p>}
       </section>
-      {!archived && <Composer ref={replace} targets={files ?? []} thread={thread} nodes={nodes} userId={userId} onSent={onRefresh} />}
+      {!archived && !thread.capabilities.canReply && <div className="notice read-only-callout"><p>你当前通过任务权限只读查看此议题，暂不可直接回复。</p>{thread.tasks[0] && onNewInTask && <button className="button primary" type="button" onClick={() => onNewInTask(thread.tasks[0].taskId)}>在当前任务新建议题</button>}</div>}
+      {!archived && thread.capabilities.canReply && <Composer ref={replace} targets={files ?? []} thread={thread} nodes={nodes} userId={userId} onSent={onRefresh} />}
     </div>
   </>
 }
