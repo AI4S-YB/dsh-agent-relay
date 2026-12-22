@@ -3,7 +3,7 @@ import type { FormEvent, Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { versionConflictTipSchema } from '@local/agent-relay-shared'
 import { Plus, Send } from 'lucide-react'
-import type { AppendNodeRequest, CreateThreadRequest, Thread, ThreadNode, ThreadResponse, User, UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
+import type { AppendNodeRequest, CreateThreadV2, Thread, ThreadNode, ThreadResponse, User, V2MeUser, V2TaskSummary, V2Thread, V2UsersResponse, VaultFile, VersionConflictTip } from '@local/agent-relay-shared'
 import { ApiError, api, json, message, mutationKey, requestKey, sendNode, threadPath } from './api.js'
 import type { Attachment, Delivery } from './api.js'
 import { DraftError, PacketFields, choices, field, packetFrom } from './packet.js'
@@ -17,7 +17,7 @@ function useUsers(enabled: boolean) {
     if (!enabled) return
     const controller = new AbortController()
     setError('')
-    api<UsersResponse>('/api/v1/users', { signal: controller.signal })
+    api<V2UsersResponse>('/api/v2/users', { signal: controller.signal })
       .then(result => setUsers(result.users))
       .catch(error => { if (!controller.signal.aborted) setError(message(error)) })
     return () => controller.abort()
@@ -34,7 +34,7 @@ function mayBeCommitted(error: unknown): boolean {
   return !(error instanceof ApiError) || error.status >= 500
 }
 
-export function AddMembers({ thread, onSaved }: { thread: Thread; onSaved: () => void }) {
+export function AddMembers({ thread, onSaved }: { thread: V2Thread; onSaved: () => void }) {
   const id = useId()
   const popover = useRef<HTMLDivElement>(null)
   const [opened, setOpened] = useState(false)
@@ -89,12 +89,15 @@ function useTray() {
   return { files, update, packet: { conclusion, onConclusion } }
 }
 
-type NewAttempt = { body: CreateThreadRequest; node?: AppendNodeRequest; files: Attachment[] }
+type NewAttempt = { body: CreateThreadV2; node?: AppendNodeRequest; files: Attachment[] }
 
-export function NewThread({ user, onClose, onCreated }: { user: User; onClose: () => void; onCreated: (thread: Thread) => void }) {
+export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCreateTask }: {
+  user: V2MeUser; tasks: V2TaskSummary[]; defaultTaskId?: string; onClose: () => void; onCreated: (thread: Thread) => void; onCreateTask: () => void
+}) {
   const directory = useUsers(true)
   const [selected, setSelected] = useState<string[]>([])
   const [initial, setInitial] = useState(false)
+  const [taskId, setTaskId] = useState(defaultTaskId ?? tasks[0]?.id ?? '')
   const tray = useTray()
   const [created, setCreated] = useState<Thread>()
   const [progress, setProgress] = useState('')
@@ -113,10 +116,11 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
       try {
         const title = field(data, 'title').trim()
         if (!created && !title) throw new DraftError('请填写议题标题。')
+        if (!created && !taskId) throw new DraftError('请先选择一个任务。')
         const node = initial ? { kind: 'handoff' as const, packet: packetFrom(data) } : undefined
         const attachments = node ? tray.files : []
         attempt = {
-          body: { title, memberIds: selected, initialNode: attachments.length ? undefined : node },
+          body: { taskId, title, memberIds: selected, initialNode: attachments.length ? undefined : node },
           node: attachments.length || created ? node : undefined, files: attachments,
         }
       } catch (error) {
@@ -129,7 +133,7 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
     let thread = created
     try {
       if (!thread) {
-        const result = await api<ThreadResponse>('/api/v1/threads', json('POST', attempt.body, mutationKey(creation.current, attempt.body)))
+        const result = await api<ThreadResponse>('/api/v2/threads', json('POST', attempt.body, mutationKey(creation.current, attempt.body)))
         thread = result.thread
         setCreated(thread)
       }
@@ -153,6 +157,8 @@ export function NewThread({ user, onClose, onCreated }: { user: User; onClose: (
       {created && <p className="notice">「{created.title}」已创建。可以继续发送首节点。</p>}
       <fieldset className="stack" disabled={!!progress || retry}>
         {!created && <>
+          {tasks.length ? <label>所属任务<select value={taskId} onChange={event => setTaskId(event.target.value)} required>{tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
+            : <p className="notice">暂无可见任务。请先创建任务。 <button className="button" type="button" onClick={onCreateTask}>新建任务</button></p>}
           <label>议题标题<input name="title" required autoFocus /></label>
           <fieldset onChange={event => {
             const form = event.currentTarget.closest('form')

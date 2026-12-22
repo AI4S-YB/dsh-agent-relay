@@ -24,15 +24,15 @@ export function requestKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export function json(method: 'POST' | 'PATCH', body: unknown, key?: string): RequestInit {
+export function json(method: 'POST' | 'PATCH' | 'DELETE', body?: unknown, key?: string): RequestInit {
   return {
-    method, body: JSON.stringify(body),
-    headers: { 'Content-Type': 'application/json', ...(key && { 'Idempotency-Key': key }) },
+    method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(key && { 'Idempotency-Key': key }) },
   }
 }
 
 export function threadPath(id: string): string {
-  return `/api/v1/threads/${encodeURIComponent(id)}`
+  return `/api/v2/threads/${encodeURIComponent(id)}`
 }
 
 export function fetchThreadFiles(threadId: string, params: {
@@ -46,7 +46,7 @@ export function fetchThreadFiles(threadId: string, params: {
 export type Attachment = { file: File; replacesFileId?: string; note?: string }
 
 export function downloadPath(id: string): string {
-  return `/api/v1/files/${encodeURIComponent(id)}/download`
+  return `/api/v2/files/${encodeURIComponent(id)}/download`
 }
 
 export type Delivery = {
