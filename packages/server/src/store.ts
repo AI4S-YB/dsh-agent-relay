@@ -4,11 +4,14 @@ import type {
   ListThreadFilesQuery, NodeAttachmentInput, ThreadFilesResponse, VaultFile, VersionConflictTip,
   AppendNodeRequest, CreateThreadRequest, HandoffPacketV1, NodeFile, NodeKind, NodeSummary,
   SyncSummary, SyncThread, Thread, ThreadLiveState, ThreadMember, ThreadNode, ThreadStatus, UpdateThreadRequest, User,
+  V2Thread, V2ThreadTaskMount, V2ThreadCapabilities,
 } from '@local/agent-relay-shared'
 import type { RelayDatabase } from './database.js'
 import type { Config } from './config.js'
 import type { StorageDriver } from './storage.js'
-import { ApiError, invalid, notFound } from './http.js'
+import { ApiError, forbidden, invalid, notFound } from './http.js'
+import { audit } from './audit.js'
+import { authorizeThread, canViewTask, checkAntichain, effectiveTaskRole, requireThreadAuthz, redactThreadTasks, subtreeTaskIds } from './authz.js'
 
 const fileColumns = `id, thread_id AS threadId, node_id AS nodeId, filename, mime_type AS mimeType,
   sha256, size_bytes AS sizeBytes, uploaded_by AS uploadedBy, created_at AS createdAt`
@@ -72,15 +75,16 @@ export class RelayStore {
     return this.db.prepare<string[], ThreadRow>(`
       SELECT t.id, t.title, t.created_by AS createdBy, t.status, t.latest_seq AS latestSeq,
         t.live_state_json AS liveStateJson, t.created_at AS createdAt, t.updated_at AS updatedAt,
-        m.last_read_seq AS lastReadSeq,
+        COALESCE(rs.last_read_seq, m.last_read_seq, 0) AS lastReadSeq,
         n.kind AS latestKind, n.author_id AS latestAuthorId, u.display_name AS latestAuthorDisplayName, n.body_text AS latestBodyText,
         json_extract(n.packet_json, '$.conclusion') AS latestConclusion, n.created_at AS latestNodeCreatedAt,
         (SELECT COUNT(*) FROM thread_nodes AS pending WHERE pending.thread_id = t.id
-          AND pending.seq > m.last_read_seq AND pending.author_id <> m.user_id) AS unreadCount,
+          AND pending.seq > COALESCE(rs.last_read_seq, m.last_read_seq, 0) AND pending.author_id <> m.user_id) AS unreadCount,
         EXISTS (SELECT 1 FROM thread_nodes AS pending, json_each(pending.mentions_json) AS mention
-          WHERE pending.thread_id = t.id AND pending.seq > m.last_read_seq
+          WHERE pending.thread_id = t.id AND pending.seq > COALESCE(rs.last_read_seq, m.last_read_seq, 0)
             AND pending.author_id <> m.user_id AND mention.value = m.user_id) AS hasUnreadMention
       FROM thread_members AS m JOIN threads AS t ON t.id = m.thread_id
+      LEFT JOIN thread_read_state rs ON rs.thread_id = t.id AND rs.user_id = m.user_id
       LEFT JOIN thread_nodes AS n ON n.thread_id = t.id AND n.seq = t.latest_seq
       LEFT JOIN users AS u ON u.id = n.author_id
       WHERE ${conditions.join(' AND ')} ORDER BY t.updated_at DESC, t.id
@@ -106,13 +110,13 @@ export class RelayStore {
   }
 
   requireMember(threadId: string, userId: string): void {
-    if (!this.db.prepare('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?').get(threadId, userId)) {
-      throw notFound()
-    }
+    requireThreadAuthz(this.db, userId, threadId)
   }
 
   requireWritable(threadId: string, userId: string) {
-    this.requireMember(threadId, userId)
+    const authz = requireThreadAuthz(this.db, userId, threadId)
+    if (authz.status === 'archived') throw archived()
+    if (!authz.capabilities.canReply) throw forbidden('Thread reply capability required')
     const thread = this.db.prepare<[string], { latestSeq: number; liveStateJson: string; status: ThreadStatus }>(`
       SELECT latest_seq AS latestSeq, live_state_json AS liveStateJson, status FROM threads WHERE id = ?
     `).get(threadId)
@@ -123,10 +127,12 @@ export class RelayStore {
 
   members(threadId: string): ThreadMember[] {
     return this.db.prepare<[string], Omit<ThreadMember, 'user'> & { userJson: string }>(`
-      SELECT m.thread_id AS threadId, m.user_id AS userId, m.role, m.last_read_seq AS lastReadSeq,
+      SELECT m.thread_id AS threadId, m.user_id AS userId, m.role,
+        COALESCE(rs.last_read_seq, m.last_read_seq, 0) AS lastReadSeq,
         m.joined_at AS joinedAt, ${personJson} AS userJson
       FROM thread_members AS m JOIN users AS u ON u.id = m.user_id
-      WHERE thread_id = ? ORDER BY m.role DESC, m.joined_at, u.username
+      LEFT JOIN thread_read_state rs ON rs.thread_id = m.thread_id AND rs.user_id = m.user_id
+      WHERE m.thread_id = ? ORDER BY m.role DESC, m.joined_at, u.username
     `).all(threadId).map(({ userJson, ...member }) => ({ ...member, user: JSON.parse(userJson) as User }))
   }
 
@@ -134,51 +140,285 @@ export class RelayStore {
   createThread(userId: string, input: CreateThreadRequest): Thread {
     const id = `thr_${randomUUID()}`
     const at = new Date().toISOString()
+    const taskId = input.taskId ?? `tsk_legacy_user_${userId}`
+    if (input.taskId !== undefined && !canViewTask(this.db, userId, input.taskId)) throw notFound()
+    if (input.taskId === undefined) {
+      const existing = this.db.prepare<[string], { createdBy: string }>('SELECT created_by AS createdBy FROM tasks WHERE id = ?').get(taskId)
+      if (existing && existing.createdBy !== userId) throw new ApiError(409, 'conflict', 'Legacy task owner mismatch')
+      if (!existing) {
+        this.db.prepare(`INSERT INTO tasks (id, parent_task_id, title, created_by, created_at, updated_at)
+          VALUES (?, NULL, ?, ?, ?, ?)`).run(taskId, '个人默认任务', userId, at, at)
+      }
+      this.db.prepare('DELETE FROM task_members WHERE task_id = ? AND user_id <> ?').run(taskId, userId)
+      this.db.prepare(`INSERT INTO task_members (task_id, user_id, role, joined_at) VALUES (?, ?, 'admin', ?)
+        ON CONFLICT(task_id, user_id) DO UPDATE SET role = 'admin'`).run(taskId, userId, at)
+    }
     this.db.prepare(`INSERT INTO threads (id, title, created_by, status, live_state_json, created_at, updated_at)
       VALUES (?, ?, ?, 'open', ?, ?, ?)`)
       .run(id, input.title, userId, JSON.stringify(emptyThreadLiveState()), at, at)
     this.db.prepare("INSERT INTO thread_members (thread_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)")
       .run(id, userId, at)
     this.addMembers(id, userId, input.memberIds ?? [], at)
+    this.db.prepare('INSERT INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(id, taskId, userId, at)
+    this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
+      VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, userId, at, at)
+    audit(this.db, { actorId: userId, action: 'thread.created', objectType: 'thread', objectId: id, metadata: { taskId } })
     if (input.initialNode) this.appendNode(id, userId, input.initialNode)
     return this.thread(id, userId)
   }
 
+  private v2ThreadRow(threadId: string): {
+    id: string; title: string; createdBy: string; status: ThreadStatus; discussionMode: 'open' | 'private'; membershipRevision: number; mountRevision: number; latestSeq: number; liveStateJson: string; createdAt: string; updatedAt: string
+  } {
+    const row = this.db.prepare<[string], {
+      id: string; title: string; createdBy: string; status: ThreadStatus; discussionMode: 'open' | 'private'; membershipRevision: number; mountRevision: number; latestSeq: number; liveStateJson: string; createdAt: string; updatedAt: string
+    }>(`SELECT id, title, created_by AS createdBy, status, discussion_mode AS discussionMode,
+      membership_revision AS membershipRevision, mount_revision AS mountRevision, latest_seq AS latestSeq,
+      live_state_json AS liveStateJson, created_at AS createdAt, updated_at AS updatedAt
+      FROM threads WHERE id = ?`).get(threadId)
+    if (!row) throw notFound()
+    return row
+  }
+
+  private v1ThreadFromV2(thread: V2Thread): Thread {
+    return {
+      id: thread.id, title: thread.title, createdBy: thread.createdBy, status: thread.status,
+      latestSeq: thread.latestSeq, lastReadSeq: thread.lastReadSeq, unreadCount: thread.unreadCount,
+      hasUnreadMention: thread.hasUnreadMention, latestNodeSummary: thread.latestNodeSummary,
+      members: thread.members, liveState: thread.liveState, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
+    }
+  }
+
+  threadV2(threadId: string, userId: string): V2Thread {
+    const authz = requireThreadAuthz(this.db, userId, threadId)
+    const row = this.v2ThreadRow(threadId)
+    const read = this.db.prepare<[string, string], { lastReadSeq: number }>(
+      'SELECT last_read_seq AS lastReadSeq FROM thread_read_state WHERE thread_id = ? AND user_id = ?',
+    ).get(threadId, userId)
+    const lastReadSeq = read?.lastReadSeq ?? 0
+    const latestNodeRow = this.db.prepare<[string], NodePreviewRow>(`SELECT t.latest_seq AS latestSeq,
+      n.kind AS latestKind, n.author_id AS latestAuthorId, u.display_name AS latestAuthorDisplayName,
+      n.body_text AS latestBodyText, json_extract(n.packet_json, '$.conclusion') AS latestConclusion,
+      n.created_at AS latestNodeCreatedAt FROM threads t LEFT JOIN thread_nodes n ON n.thread_id = t.id AND n.seq = t.latest_seq
+      LEFT JOIN users u ON u.id = n.author_id WHERE t.id = ?`).get(threadId)!
+    const unreadCount = this.db.prepare<[string, number, string], { count: number }>(
+      'SELECT count(*) AS count FROM thread_nodes WHERE thread_id = ? AND seq > ? AND author_id <> ?',
+    ).get(threadId, lastReadSeq, userId)!.count
+    const hasUnreadMention = Boolean(this.db.prepare<[string, number, string, string], { value: number }>(`
+      SELECT EXISTS (SELECT 1 FROM thread_nodes n, json_each(n.mentions_json) mention
+        WHERE n.thread_id = ? AND n.seq > ? AND n.author_id <> ? AND mention.value = ?) AS value
+    `).get(threadId, lastReadSeq, userId, userId)?.value)
+    const mounts = redactThreadTasks(this.db, userId, threadId)
+    const latest = latestNode(latestNodeRow)
+    return {
+      id: row.id, title: row.title, createdBy: row.createdBy, status: row.status,
+      discussionMode: row.discussionMode, membershipRevision: row.membershipRevision, mountRevision: row.mountRevision,
+      latestSeq: row.latestSeq, lastReadSeq, unreadCount, hasUnreadMention, latestNodeSummary: latest,
+      members: this.members(threadId), tasks: mounts.tasks, hasHiddenTasks: mounts.hasHiddenTasks,
+      capabilities: authz.capabilities as V2ThreadCapabilities, liveState: JSON.parse(row.liveStateJson) as ThreadLiveState,
+      createdAt: row.createdAt, updatedAt: row.updatedAt,
+    }
+  }
+
+  threadsV2(userId: string, status?: ThreadStatus, taskId?: string, includeSubtree = false): V2Thread[] {
+    let ids = this.db.prepare<[], { id: string }>('SELECT id FROM threads ORDER BY updated_at DESC, id').all().map(row => row.id)
+    if (taskId !== undefined) {
+      const allowed = new Set(includeSubtree ? subtreeTaskIds(this.db, taskId) : [taskId])
+      if (!canViewTask(this.db, userId, taskId)) throw notFound()
+      ids = ids.filter(id => this.db.prepare<[string], { taskId: string }>(
+        'SELECT task_id AS taskId FROM thread_tasks WHERE thread_id = ?',
+      ).all(id).some(row => allowed.has(row.taskId)))
+    }
+    return ids.flatMap(id => {
+      const authz = authorizeThread(this.db, userId, id)
+      if (!authz || status !== undefined && authz.status !== status) return []
+      return [this.threadV2(id, userId)]
+    })
+  }
+
+  threadsForTask(userId: string, taskId: string, limit: number): { threads: V2Thread[]; truncated: boolean } {
+    const ids = this.db.prepare<[string], { id: string }>(`SELECT tt.thread_id AS id FROM thread_tasks tt
+      JOIN threads t ON t.id = tt.thread_id WHERE tt.task_id = ? ORDER BY t.updated_at DESC, t.id`).all(taskId)
+    const visible = ids.flatMap(row => authorizeThread(this.db, userId, row.id) ? [this.threadV2(row.id, userId)] : [])
+    return { threads: visible.slice(0, limit), truncated: visible.length > limit }
+  }
+
+  createThreadV2(userId: string, input: import('@local/agent-relay-shared').CreateThreadV2): V2Thread {
+    if (!canViewTask(this.db, userId, input.taskId)) throw notFound()
+    const id = `thr_${randomUUID()}`
+    const at = new Date().toISOString()
+    this.db.prepare(`INSERT INTO threads (id, title, created_by, status, discussion_mode, live_state_json, created_at, updated_at)
+      VALUES (?, ?, ?, 'open', 'private', ?, ?, ?)`).run(id, input.title, userId, JSON.stringify(emptyThreadLiveState()), at, at)
+    this.db.prepare("INSERT INTO thread_members (thread_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)").run(id, userId, at)
+    this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
+      VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, userId, at, at)
+    this.db.prepare('INSERT INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(id, input.taskId, userId, at)
+    for (const memberId of new Set(input.memberIds ?? [])) {
+      const target = this.db.prepare<[string], { disabledAt: string | null }>('SELECT disabled_at AS disabledAt FROM users WHERE id = ?').get(memberId)
+      if (!target || target.disabledAt !== null) throw invalid('memberIds contains an unknown or disabled user')
+      this.db.prepare("INSERT INTO thread_members (thread_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)").run(id, memberId, at)
+      this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
+        VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, memberId, at, at)
+    }
+    audit(this.db, { actorId: userId, action: 'thread.created', objectType: 'thread', objectId: id, metadata: { taskId: input.taskId } })
+    if (input.initialNode) this.appendNode(id, userId, input.initialNode)
+    return this.threadV2(id, userId)
+  }
+
   updateThread(threadId: string, userId: string, input: UpdateThreadRequest): Thread {
     return this.db.transaction(() => {
-      const current = this.thread(threadId, userId)
-      const owner = current.members.some(member => member.userId === userId && member.role === 'owner')
-      if (!owner && input.status !== undefined) {
-        throw new ApiError(403, 'forbidden', 'Only the owner may change the thread status')
-      }
-      if (input.status === current.status && input.title === undefined) return current
+      const authz = requireThreadAuthz(this.db, userId, threadId)
+      if (input.title !== undefined && !authz.capabilities.canEditTitle) throw forbidden('Thread title edit capability required')
+      if (input.status !== undefined && !authz.capabilities.canChangeStatus) throw forbidden('Thread status capability required')
+      const current = this.v2ThreadRow(threadId)
+      if (input.status === current.status && input.title === undefined) return this.v1ThreadFromV2(this.threadV2(threadId, userId))
       if (current.status === 'archived' && (!input.status || input.status === 'archived')) throw archived()
       this.db.prepare('UPDATE threads SET title = COALESCE(?, title), status = COALESCE(?, status), updated_at = ? WHERE id = ?')
         .run(input.title ?? null, input.status ?? null, new Date().toISOString(), threadId)
-      return this.thread(threadId, userId)
+      audit(this.db, { actorId: userId, action: 'thread.updated', objectType: 'thread', objectId: threadId, metadata: { titleUpdated: input.title !== undefined, statusUpdated: input.status !== undefined } })
+      return this.v1ThreadFromV2(this.threadV2(threadId, userId))
     }).immediate()
   }
 
-  addMembers(threadId: string, actor: string, userIds: string[], at = new Date().toISOString()): ThreadMember[] {
-    this.requireWritable(threadId, actor)
-    const exists = this.db.prepare('SELECT 1 FROM users WHERE id = ?')
+  addMembers(threadId: string, actor: string, userIds: string[], at = new Date().toISOString(), enforceCapability = true): ThreadMember[] {
+    const authz = requireThreadAuthz(this.db, actor, threadId)
+    if (authz.status === 'archived') throw archived()
+    if (enforceCapability && !authz.capabilities.canManageMembers) throw forbidden('Thread member management capability required')
+    const exists = this.db.prepare('SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL')
     const insert = this.db.prepare(`INSERT INTO thread_members (thread_id, user_id, role, joined_at)
       VALUES (?, ?, 'member', ?) ON CONFLICT(thread_id, user_id) DO NOTHING`)
+    let added = 0
     for (const id of new Set(userIds)) {
-      if (!exists.get(id)) throw invalid('memberIds contains an unknown user')
-      insert.run(threadId, id, at)
+      if (!exists.get(id)) throw invalid('memberIds contains an unknown or disabled user')
+      const changed = insert.run(threadId, id, at)
+      if (changed.changes) {
+        this.db.prepare(`INSERT OR IGNORE INTO thread_read_state
+          (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at) VALUES (?, ?, 0, 'thread_member', ?, ?)`)
+          .run(threadId, id, at, at)
+        added++
+        audit(this.db, { actorId: actor, action: 'thread.member_added', objectType: 'thread', objectId: threadId, metadata: { userId: id } })
+      }
     }
+    if (added > 0) this.db.prepare('UPDATE threads SET membership_revision = membership_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
     return this.members(threadId)
   }
 
   markRead(threadId: string, userId: string, lastReadSeq: number): number {
-    const changed = this.db.prepare<[number, string, string], { lastReadSeq: number }>(`
-      UPDATE thread_members SET last_read_seq = MAX(last_read_seq,
-        MIN(?, (SELECT latest_seq FROM threads WHERE id = thread_members.thread_id)))
-      WHERE thread_id = ? AND user_id = ? RETURNING last_read_seq AS lastReadSeq
-    `).get(lastReadSeq, threadId, userId)
-    if (!changed) throw notFound()
-    return changed.lastReadSeq
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, userId, threadId)
+      const at = new Date().toISOString()
+      const latest = this.db.prepare<[string], { latestSeq: number }>('SELECT latest_seq AS latestSeq FROM threads WHERE id = ?').get(threadId)!.latestSeq
+      const clamped = Math.min(lastReadSeq, latest)
+      const direct = authz.isDirectMember
+      const existing = this.db.prepare<[string, string], { lastReadSeq: number }>(
+        'SELECT last_read_seq AS lastReadSeq FROM thread_read_state WHERE thread_id = ? AND user_id = ?',
+      ).get(threadId, userId)
+      this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(thread_id, user_id) DO UPDATE SET last_read_seq = MAX(thread_read_state.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at`)
+        .run(threadId, userId, clamped, direct ? 'thread_member' : 'task_viewer', at, at)
+      if (direct) this.db.prepare(`UPDATE thread_members SET last_read_seq = MAX(last_read_seq, ?) WHERE thread_id = ? AND user_id = ?`)
+        .run(clamped, threadId, userId)
+      return Math.max(existing?.lastReadSeq ?? 0, clamped)
+    }).immediate()
+  }
+
+  removeThreadMember(threadId: string, actorId: string, targetUserId: string): ThreadMember[] {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, actorId, threadId)
+      if (!authz.capabilities.canManageMembers) throw forbidden('Thread member management capability required')
+      const target = this.db.prepare<[string, string], { role: 'owner' | 'member' }>(
+        'SELECT role FROM thread_members WHERE thread_id = ? AND user_id = ?',
+      ).get(threadId, targetUserId)
+      if (!target) throw notFound()
+      if (target.role === 'owner' && this.db.prepare<[string], { count: number }>(
+        "SELECT count(*) AS count FROM thread_members WHERE thread_id = ? AND role = 'owner'",
+      ).get(threadId)!.count <= 1) throw new ApiError(409, 'last_thread_owner', 'A thread must retain one owner')
+      const at = new Date().toISOString()
+      this.db.prepare('DELETE FROM thread_members WHERE thread_id = ? AND user_id = ?').run(threadId, targetUserId)
+      this.db.prepare('UPDATE threads SET membership_revision = membership_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+      const invalidated = this.db.prepare(`UPDATE node_files SET expires_at = ?, gc_claimed_at = ?
+        WHERE thread_id = ? AND uploaded_by = ? AND node_id IS NULL AND gc_claimed_at IS NULL`).run(at, at, threadId, targetUserId).changes
+      this.db.prepare(`INSERT OR IGNORE INTO expired_stages (file_id, thread_id, uploaded_by)
+        SELECT id, thread_id, uploaded_by FROM node_files WHERE thread_id = ? AND uploaded_by = ? AND node_id IS NULL AND gc_claimed_at IS NOT NULL`).run(threadId, targetUserId)
+      this.db.prepare(`UPDATE idempotency_keys SET http_status = 410, response_json = ?, updated_at = ?
+        WHERE protocol IN ('v1', 'v2') AND scope = ? AND actor_id = ? AND http_status = 201
+          AND EXISTS (SELECT 1 FROM node_files f WHERE f.id = json_extract(response_json, '$.file.id')
+            AND f.thread_id = ? AND f.uploaded_by = ? AND f.node_id IS NULL AND f.gc_claimed_at IS NOT NULL)`).run(
+        JSON.stringify({ error: { code: 'stage_expired', message: 'Uploaded file stage expired; upload again with a new Idempotency-Key' } }), at,
+        'upload:' + threadId, targetUserId, threadId, targetUserId,
+      )
+      audit(this.db, { actorId: actorId, action: 'thread.member_removed', objectType: 'thread', objectId: threadId,
+        metadata: { targetUserId, invalidatedStageCount: invalidated, membershipRevision: authz ? (this.db.prepare<[string], number>('SELECT membership_revision FROM threads WHERE id = ?').pluck().get(threadId) as number) : 0 } })
+      return this.members(threadId)
+    }).immediate()
+  }
+
+  transferThreadOwner(threadId: string, actorId: string, newOwnerUserId: string): ThreadMember[] {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, actorId, threadId)
+      if (!authz.capabilities.canTransferOwner) throw forbidden('Thread owner transfer capability required')
+      if (newOwnerUserId === actorId) throw invalid('New owner must differ from current owner')
+      const target = this.db.prepare<[string, string], { disabledAt: string | null }>(`SELECT u.disabled_at AS disabledAt
+        FROM users u JOIN thread_members m ON m.user_id = u.id AND m.thread_id = ? WHERE u.id = ?`).get(threadId, newOwnerUserId)
+      if (!target || target.disabledAt !== null) throw invalid('New owner must be an active thread member')
+      const at = new Date().toISOString()
+      this.db.prepare("UPDATE thread_members SET role = 'member' WHERE thread_id = ? AND user_id = ?").run(threadId, actorId)
+      this.db.prepare("UPDATE thread_members SET role = 'owner' WHERE thread_id = ? AND user_id = ?").run(threadId, newOwnerUserId)
+      this.db.prepare('UPDATE threads SET membership_revision = membership_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+      audit(this.db, { actorId, action: 'thread.owner_transferred', objectType: 'thread', objectId: threadId, metadata: { newOwnerUserId } })
+      return this.members(threadId)
+    }).immediate()
+  }
+
+  attachTask(threadId: string, actorId: string, taskId: string): V2Thread {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, actorId, threadId)
+      if (!authz.capabilities.canManageMounts) throw forbidden('Thread mount management capability required')
+      if (!canViewTask(this.db, actorId, taskId)) throw notFound()
+      if (effectiveTaskRole(this.db, actorId, taskId) !== 'admin') throw forbidden('Target task admin role required')
+      const current = authz.mountTaskIds
+      checkAntichain(this.db, [...current, taskId])
+      const at = new Date().toISOString()
+      this.db.prepare('INSERT OR IGNORE INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(threadId, taskId, actorId, at)
+      this.db.prepare('UPDATE threads SET mount_revision = mount_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+      audit(this.db, { actorId, action: 'thread.task_attached', objectType: 'thread', objectId: threadId, metadata: { taskId } })
+      return this.threadV2(threadId, actorId)
+    }).immediate()
+  }
+
+  detachTask(threadId: string, actorId: string, taskId: string): V2Thread {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, actorId, threadId)
+      if (!authz.capabilities.canManageMounts) throw forbidden('Thread mount management capability required')
+      if (!authz.mountTaskIds.includes(taskId)) throw notFound()
+      const next = authz.mountTaskIds.filter(id => id !== taskId)
+      checkAntichain(this.db, next)
+      const at = new Date().toISOString()
+      this.db.prepare('DELETE FROM thread_tasks WHERE thread_id = ? AND task_id = ?').run(threadId, taskId)
+      this.db.prepare('UPDATE threads SET mount_revision = mount_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+      audit(this.db, { actorId, action: 'thread.task_detached', objectType: 'thread', objectId: threadId, metadata: { taskId } })
+      return this.threadV2(threadId, actorId)
+    }).immediate()
+  }
+
+  moveTask(threadId: string, actorId: string, fromTaskId: string, toTaskId: string): V2Thread {
+    return this.db.transaction(() => {
+      const authz = requireThreadAuthz(this.db, actorId, threadId)
+      if (!authz.capabilities.canManageMounts) throw forbidden('Thread mount management capability required')
+      if (fromTaskId === toTaskId) throw invalid('Source and target tasks must differ')
+      if (!authz.mountTaskIds.includes(fromTaskId)) throw invalid('Source task is not mounted')
+      if (!canViewTask(this.db, actorId, toTaskId)) throw notFound()
+      if (effectiveTaskRole(this.db, actorId, toTaskId) !== 'admin') throw forbidden('Target task admin role required')
+      const next = [...new Set([...authz.mountTaskIds.filter(id => id !== fromTaskId), toTaskId])]
+      checkAntichain(this.db, next)
+      const at = new Date().toISOString()
+      this.db.prepare('DELETE FROM thread_tasks WHERE thread_id = ? AND task_id = ?').run(threadId, fromTaskId)
+      this.db.prepare('INSERT OR IGNORE INTO thread_tasks (thread_id, task_id, attached_by, attached_at) VALUES (?, ?, ?, ?)').run(threadId, toTaskId, actorId, at)
+      this.db.prepare('UPDATE threads SET mount_revision = mount_revision + 1, updated_at = ? WHERE id = ?').run(at, threadId)
+      audit(this.db, { actorId, action: 'thread.task_moved', objectType: 'thread', objectId: threadId, metadata: { fromTaskId, toTaskId } })
+      return this.threadV2(threadId, actorId)
+    }).immediate()
   }
 
   private nodeDto(row: NodeRow, files: NodeFile[]): ThreadNode {
@@ -309,11 +549,14 @@ export class RelayStore {
       .all(threadId)
   }
 
-  checkUpload(threadId: string, userId: string, size: number, replayKey?: string) {
-    this.requireWritable(threadId, userId)
+  checkUpload(threadId: string, userId: string, size: number, protocol: 'v1' | 'v2' = 'v1', replayKey?: string) {
     // A replay must still pass the body hash check, but consumes no additional quota.
-    if (replayKey && this.db.prepare('SELECT 1 FROM idempotency_keys WHERE key = ? AND actor_id = ? AND scope = ?')
-      .get(replayKey, userId, 'upload:' + threadId)) return
+    if (replayKey && this.db.prepare<[string, string, string, string], unknown>(`SELECT 1 FROM idempotency_keys
+      WHERE protocol = ? AND key = ? AND actor_id = ? AND scope = ?`).get(protocol, replayKey, userId, 'upload:' + threadId)) return
+    const authz = requireThreadAuthz(this.db, userId, threadId)
+    if (authz.status === 'archived') throw archived()
+    if (!authz.capabilities.canView) throw notFound()
+    if (!authz.capabilities.canUpload) throw forbidden('Thread upload capability required')
     const usage = this.db.prepare<[string], { count: number; bytes: number }>(`
       SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM node_files
       WHERE uploaded_by = ? AND node_id IS NULL
@@ -330,8 +573,8 @@ export class RelayStore {
     if (expiredStage) throw expired()
   }
 
-  insertFile(file: NodeFile, storageKey: string): NodeFile {
-    this.checkUpload(file.threadId, file.uploadedBy, file.sizeBytes)
+  insertFile(file: NodeFile, storageKey: string, protocol: 'v1' | 'v2' = 'v1'): NodeFile {
+    this.checkUpload(file.threadId, file.uploadedBy, file.sizeBytes, protocol)
     const expires = new Date(Date.now() + this.config.stageTtlMs).toISOString()
     this.db.prepare(`INSERT INTO node_files (id, thread_id, filename, storage_key, mime_type, sha256, size_bytes, uploaded_by, created_at, expires_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -377,7 +620,7 @@ export class RelayStore {
 
   vaultFiles(threadId: string, userId: string, query: ListThreadFilesQuery): ThreadFilesResponse {
     return this.db.transaction(() => {
-      this.requireMember(threadId, userId)
+      requireThreadAuthz(this.db, userId, threadId)
       const latestSeq = this.db.prepare<[string], number>('SELECT latest_seq FROM threads WHERE id = ?').pluck().get(threadId)!
       const { artifactId, view, limit } = query
       let snapshotSeq = query.snapshotSeq ?? latestSeq
@@ -431,10 +674,11 @@ export class RelayStore {
   }
 
   downloadFile(fileId: string, userId: string): FileRow {
-    const file = this.db.prepare<[string, string], FileRow>(`SELECT ${fileColumns}, storage_key AS storageKey
-      FROM node_files WHERE id = ? AND node_id IS NOT NULL AND EXISTS (SELECT 1 FROM thread_members AS m
-      WHERE m.thread_id = node_files.thread_id AND m.user_id = ?)`)
-      .get(fileId, userId)
+    const owner = this.db.prepare<[string], { threadId: string }>('SELECT thread_id AS threadId FROM node_files WHERE id = ? AND node_id IS NOT NULL').get(fileId)
+    if (!owner || !authorizeThread(this.db, userId, owner.threadId)) throw notFound()
+    const file = this.db.prepare<[string], FileRow>(`SELECT ${fileColumns}, storage_key AS storageKey
+      FROM node_files WHERE id = ? AND node_id IS NOT NULL`)
+      .get(fileId)
     if (!file) throw notFound()
     return file
   }
@@ -452,6 +696,37 @@ export class RelayStore {
       }
     }
     return { totalUnreadThreads, totalUnreadNodes, threads }
+  }
+
+  syncSummaryV2(userId: string, filter?: Set<string>): SyncSummary {
+    let totalUnreadThreads = 0
+    let totalUnreadNodes = 0
+    const threads: SyncThread[] = []
+    for (const thread of this.threadsV2(userId)) {
+      if (thread.unreadCount > 0) totalUnreadThreads++
+      totalUnreadNodes += thread.unreadCount
+      if (filter === undefined || filter.has(thread.id)) {
+        threads.push({ threadId: thread.id, title: thread.title, status: thread.status,
+          latestSeq: thread.latestSeq, lastReadSeq: thread.lastReadSeq, unreadCount: thread.unreadCount,
+          hasUnreadMention: thread.hasUnreadMention, latestNode: thread.latestNodeSummary })
+      }
+    }
+    return { totalUnreadThreads, totalUnreadNodes, threads }
+  }
+
+  sessionSyncSummaryV2(userId: string, threadId: string, sinceSeq: number) {
+    const summary = this.syncSummaryV2(userId, new Set([threadId]))
+    const visible = authorizeThread(this.db, userId, threadId)
+    if (!visible) throw notFound()
+    const row = this.db.prepare<[string, number, string], NodePreviewRow & { count: number }>(`
+      SELECT COUNT(*) OVER () AS count, n.seq AS latestSeq, n.kind AS latestKind,
+        n.author_id AS latestAuthorId, u.display_name AS latestAuthorDisplayName, n.body_text AS latestBodyText,
+        json_extract(n.packet_json, '$.conclusion') AS latestConclusion, n.created_at AS latestNodeCreatedAt
+      FROM thread_nodes AS n JOIN users AS u ON u.id = n.author_id
+      WHERE n.thread_id = ? AND n.seq > ? AND n.author_id <> ? AND n.kind = 'handoff'
+      ORDER BY n.seq DESC LIMIT 1
+    `).get(threadId, sinceSeq, userId)
+    return { ...summary, pending: { count: row?.count ?? 0, latestNode: row ? latestNode(row) : null } }
   }
 
   sessionSyncSummary(userId: string, threadId: string, sinceSeq: number) {

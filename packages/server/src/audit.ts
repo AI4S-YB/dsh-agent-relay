@@ -65,3 +65,5 @@ export function writeAuditEvent(db: RelayDatabase, input: {
   `).run(id, input.actorId, input.action, input.objectType, input.objectId, metadataJson, input.createdAt ?? new Date().toISOString())
   return id
 }
+
+export const audit = writeAuditEvent

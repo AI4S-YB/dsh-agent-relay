@@ -13,6 +13,7 @@ export const notFound = () => new ApiError(404, 'not_found', 'Resource not found
 export const invalid = (message: string) => new ApiError(400, 'invalid_request', message)
 export const conflict = (message: string) => new ApiError(409, 'conflict', message)
 export const unauthorized = (message = 'Authentication required') => new ApiError(401, 'unauthorized', message)
+export const forbidden = (message = 'Forbidden') => new ApiError(403, 'forbidden', message)
 
 export function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const parsed = schema.safeParse(value)

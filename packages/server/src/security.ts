@@ -1,4 +1,4 @@
-import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { isIP } from 'node:net'
 import { ApiError } from './http.js'
 
@@ -54,12 +54,34 @@ function derive(password: string, salt: Buffer, semaphore: ScryptSemaphore): Pro
   }))
 }
 
+export function hashPasswordSync(password: string): string {
+  const salt = randomBytes(16)
+  const hash = scryptSync(password, salt, SCRYPT_PARAMS.keyLen, {
+    N: SCRYPT_PARAMS.N,
+    r: SCRYPT_PARAMS.r,
+    p: SCRYPT_PARAMS.p,
+    maxmem: SCRYPT_PARAMS.maxmem,
+  })
+  return `scrypt$${SCRYPT_PARAMS.N}$${SCRYPT_PARAMS.r}$${SCRYPT_PARAMS.p}$${salt.toString('base64url')}$${hash.toString('base64url')}`
+}
+
+export function selfCheckScryptSync(): void {
+  const parsed = /^scrypt\$16384\$8\$1\$([A-Za-z0-9_-]+)\$([A-Za-z0-9_-]+)$/.exec(DUMMY_PASSWORD_HASH)
+  if (!parsed) throw new Error('Scrypt self-check failed')
+  const actual = scryptSync(DUMMY_PASSWORD, Buffer.from(parsed[1], 'base64url'), SCRYPT_PARAMS.keyLen, {
+    N: SCRYPT_PARAMS.N,
+    r: SCRYPT_PARAMS.r,
+    p: SCRYPT_PARAMS.p,
+    maxmem: SCRYPT_PARAMS.maxmem,
+  })
+  const expected = Buffer.from(parsed[2], 'base64url')
+  if (expected.length !== actual.length || !timingSafeEqual(actual, expected)) throw new Error('Scrypt self-check failed')
+}
 export async function hashPassword(password: string, semaphore = defaultScryptSemaphore): Promise<string> {
   const salt = randomBytes(16)
   const hash = await derive(password, salt, semaphore)
   return `scrypt$${SCRYPT_PARAMS.N}$${SCRYPT_PARAMS.r}$${SCRYPT_PARAMS.p}$${salt.toString('base64url')}$${hash.toString('base64url')}`
 }
-
 function parseScryptHash(storedHash: string): { salt: Buffer; hash: Buffer } | undefined {
   const match = /^scrypt\$16384\$8\$1\$([A-Za-z0-9_-]+)\$([A-Za-z0-9_-]+)$/.exec(storedHash)
   if (!match) return undefined
@@ -191,7 +213,7 @@ function ownOrigin(input: {
   try {
     const request = new URL(input.requestUrl)
     if (input.trustProxyHops === 0) return request.origin
-    const protocol = input.forwardedProto?.trim().replace(/:$/, '') || request.protocol.replace(/:$/, '')
+    const protocol = input.forwardedProto?.split(',')[0]?.trim().replace(/:$/, '') || request.protocol.replace(/:$/, '')
     const host = input.host?.trim() || request.host
     return new URL(`${protocol}://${host}`).origin
   } catch {
