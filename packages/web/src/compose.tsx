@@ -61,14 +61,16 @@ export function AddMembers({ thread, onSaved }: { thread: V2Thread; onSaved: () 
   }
 
   return <>
-    <button className="button member-trigger" type="button" popoverTarget={id} onClick={() => setOpened(true)}><Plus size={16} />添加成员</button>
+    <button className="button ghost xs member-trigger" type="button" popoverTarget={id} onClick={() => setOpened(true)}><Plus size={13} />添加成员</button>
     <div ref={popover} id={id} popover="auto" className="member-popover" aria-label="添加成员">
       <form onSubmit={submit}>
-        <fieldset className="stack" disabled={busy}>
+        <fieldset className="stack-sm" disabled={busy}>
           <legend>添加成员</legend>
           {available ? <MemberPicker name="members" users={available} empty="所有同事都已加入。" /> : <UsersFeedback {...directory} />}
           <Feedback error={error} />
-          <button className="button primary" disabled={!available?.length}>确认添加</button>
+          <div className="dialog-footer">
+            <button className="button primary sm" disabled={!available?.length}>确认添加</button>
+          </div>
         </fieldset>
       </form>
     </div>
@@ -162,17 +164,19 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
       {created && <p className="notice">「{created.title}」已创建。可以继续发送首节点。</p>}
       <fieldset className="stack" disabled={!!progress || retry}>
         {!created && <>
-          {tasks.length ? <label>所属任务<select value={taskId} onChange={event => setTaskId(event.target.value)} required>{tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
-            : <p className="notice">暂无可见任务。请先创建任务。 <button className="button" type="button" onClick={onCreateTask}>新建任务</button></p>}
-          <label>讨论模式<select name="discussionMode" value={discussionMode} onChange={event => setDiscussionMode(event.target.value as 'private' | 'open')}><option value="private">私密讨论（仅直属成员可回复，默认）</option><option value="open">开放讨论（任务可见成员均可回复，首次回复自动加入）</option></select></label>
-          <label>议题标题<input name="title" required autoFocus /></label>
+          <label>议题标题<input name="title" placeholder="简洁概括协作议题" required autoFocus /></label>
+          <div className="form-grid-2">
+            {tasks.length ? <label>所属任务<select value={taskId} onChange={event => setTaskId(event.target.value)} required>{tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
+              : <p className="notice">暂无可见任务。<button className="button sm" type="button" onClick={onCreateTask}>新建任务</button></p>}
+            <label>讨论模式<select name="discussionMode" value={discussionMode} onChange={event => setDiscussionMode(event.target.value as 'private' | 'open')}><option value="private">私密讨论（默认）</option><option value="open">开放讨论（自动加入）</option></select></label>
+          </div>
           <fieldset onChange={event => {
             const form = event.currentTarget.closest('form')
             if (form) setSelected(choices(new FormData(form), 'members'))
           }}><legend>邀请同事</legend>
             {available ? <MemberPicker users={available} name="members" /> : <UsersFeedback {...directory} />}
           </fieldset>
-          <label className="choice"><input type="checkbox" checked={initial} onChange={event => setInitial(event.target.checked)} />同时发送首个交接节点</label>
+          <label className="choice inline-check"><input type="checkbox" checked={initial} onChange={event => setInitial(event.target.checked)} />同时发送首个交接节点</label>
         </>}
         <fieldset className="stack" disabled={!initial} hidden={!initial}>
           <Attachments files={tray.files} onChange={tray.update} />
@@ -181,9 +185,9 @@ export function NewThread({ user, tasks, defaultTaskId, onClose, onCreated, onCr
         </fieldset>
       </fieldset>
       <Feedback error={error} />
-      <footer className="form-actions">
-        <button className="button" type="button" disabled={!!progress} onClick={close}>{created ? '前往议题' : '取消'}</button>
-        <button className="button primary" disabled={!!progress}>{retry ? '重试发送' : created ? '发送首节点' : '创建议题'}</button>
+      <footer className="dialog-footer">
+        <button className="button ghost sm" type="button" disabled={!!progress} onClick={close}>{created ? '前往议题' : '取消'}</button>
+        <button className="button primary sm" disabled={!!progress}>{retry ? '重试发送' : created ? '发送首节点' : '创建议题'}</button>
       </footer>
       {progress && <p className="muted" role="status">{progress}…</p>}
     </form>

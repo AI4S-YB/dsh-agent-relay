@@ -7,7 +7,7 @@ import type {
 import { api, json, message, mutationKey, requestKey } from './api.js'
 import type { Delivery } from './api.js'
 import { field } from './packet.js'
-import { Brand, CopyButton, Dialog, Feedback, Time } from './ui.js'
+import { Avatar, Brand, CopyButton, Dialog, Feedback, Time } from './ui.js'
 
 export function SignIn({ mode, onLogin }: { mode: AuthMode; onLogin: (user: V2MeUser) => void }) {
   const [busy, setBusy] = useState(false)
@@ -45,18 +45,18 @@ export function SignIn({ mode, onLogin }: { mode: AuthMode; onLogin: (user: V2Me
     <div className="auth-card">
       <Brand />
       <h1>登录消息中心</h1>
-      <p className="muted">接收同事的交接节点、边界和附件。</p>
+      <p className="muted">人际与私有 Agent 异步协作交接台。</p>
       <form onSubmit={submit}>
         <fieldset className="stack auth-fields" disabled={busy}>
           {mode.authMode === 'password' ? <>
-            <label>用户名或邮箱<input name="identifier" autoComplete="username" required maxLength={254} autoFocus /></label>
+            <label>用户名或邮箱<input name="identifier" autoComplete="username" placeholder="username 或 email" required maxLength={254} autoFocus /></label>
             <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
           </> : <>
             <label>用户名<input name="username" autoComplete="username" required maxLength={64} pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]{0,63}" autoFocus /></label>
             <label>显示名称（可选）<input name="displayName" autoComplete="nickname" /></label>
             {mode.passcodeRequired && <label>团队口令<input name="passcode" type="password" autoComplete="current-password" required /></label>}
           </>}
-          <button className="button primary auth-submit">{busy ? '正在登录…' : '登录'}<ArrowRight size={17} /></button>
+          <button className="button primary auth-submit">{busy ? '正在登录…' : '登录'}<ArrowRight size={16} /></button>
         </fieldset>
         <Feedback error={error} />
       </form>
@@ -102,22 +102,47 @@ function TokenList() {
     } catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   return <>
-    {fresh && <section className="token-secret"><h3><KeyRound size={17} aria-hidden />{fresh.token.name}</h3>
-      {fresh.plaintext ? <><p>仅展示一次，复制到 DSH 插件配置页即可连接。</p><code>{fresh.plaintext}</code><CopyButton label="复制 Token" value={fresh.plaintext} /></>
-        : <p>该 Token 已创建，首次响应的明文无法恢复。请撤销后重新创建。</p>}</section>}
+    {fresh && <section className="token-secret">
+      <h3><KeyRound size={15} aria-hidden />{fresh.token.name}</h3>
+      {fresh.plaintext ? <>
+        <p>仅展示一次，复制到 DSH 插件配置页即可连接。</p>
+        <code>{fresh.plaintext}</code>
+        <CopyButton label="复制 Token" value={fresh.plaintext} />
+      </> : <p>该 Token 已创建，首次响应的明文无法恢复。请撤销后重新创建。</p>}
+    </section>}
     <Feedback error={error} />
-    <section className="token-list" aria-labelledby="token-list-title"><h3 id="token-list-title">插件 Token</h3>
-      {!tokens ? error ? <button className="button" type="button" onClick={() => setReload(value => value + 1)}>重试加载</button> : <p className="muted" role="status">正在加载 Token…</p>
-        : tokens.length === 0 ? <p className="muted">暂无 Token。</p> : <ul>{[...tokens].reverse().map(token => {
-          const expired = token.expiresAt !== null && Date.parse(token.expiresAt) <= Date.now()
-          return <li key={token.id}><div><strong>{token.name}</strong> <span className="tag">{token.revokedAt ? '已撤销' : expired ? '已过期' : '有效'}</span>
-            <p className="muted">{token.lastUsedAt ? <>上次使用 <Time value={token.lastUsedAt} /></> : <>创建于 <Time value={token.createdAt} /></>}</p></div>
-            {!token.revokedAt && (requested === token.id ? <div className="form-actions"><button className="button" type="button" disabled={busy} onClick={() => setRequested(undefined)}>取消</button><button className="button danger" type="button" disabled={busy} onClick={() => revoke(token.id)}>确认撤销</button></div>
-              : <button className="button" type="button" disabled={busy} onClick={() => setRequested(token.id)}>撤销</button>)}</li>
-        })}</ul>}
+    <section className="token-list" aria-labelledby="token-list-title">
+      <div className="section-head"><h3 id="token-list-title">插件 Token</h3>{tokens && <span className="count-pill">{tokens.length}</span>}</div>
+      {!tokens ? error ? <button className="button sm" type="button" onClick={() => setReload(value => value + 1)}>重试加载</button>
+        : <p className="muted" role="status">正在加载 Token…</p>
+        : tokens.length === 0 ? <p className="muted">暂无 Token，生成后可用于连接 DSH 插件。</p>
+          : <ul className="entity-list">{[...tokens].reverse().map(token => {
+            const expired = token.expiresAt !== null && Date.parse(token.expiresAt) <= Date.now()
+            return <li key={token.id} className="entity-row">
+              <div className="entity-main-col">
+                <div className="entity-main">
+                  <strong className="entity-name">{token.name}</strong>
+                  <span className={`pill ${token.revokedAt || expired ? 'neutral' : 'emerald'}`}>
+                    {token.revokedAt ? '已撤销' : expired ? '已过期' : '有效'}
+                  </span>
+                </div>
+                <small>{token.lastUsedAt ? <>上次使用 <Time value={token.lastUsedAt} /></> : <>创建于 <Time value={token.createdAt} /></>}</small>
+              </div>
+              {!token.revokedAt && (requested === token.id ? (
+                <div className="row-actions">
+                  <button className="button ghost xs" type="button" disabled={busy} onClick={() => setRequested(undefined)}>取消</button>
+                  <button className="button ghost-danger xs" type="button" disabled={busy} onClick={() => revoke(token.id)}>确认撤销</button>
+                </div>
+              ) : (
+                <button className="button ghost xs" type="button" disabled={busy} onClick={() => setRequested(token.id)}>撤销</button>
+              ))}
+            </li>
+          })}</ul>}
     </section>
-    <form className="token-mint" onSubmit={mint}><label>新 Token 名称<input name="name" placeholder="如 DSH 办公电脑" required disabled={busy} /></label><button className="button primary" disabled={busy || !tokens}><Plus size={17} />生成 Token</button></form>
-    {busy && <p className="muted" role="status">正在保存…</p>}
+    <form className="inline-add-bar token-mint" onSubmit={mint}>
+      <input name="name" aria-label="新 Token 名称" placeholder="新 Token 名称，如 DSH 办公电脑" required disabled={busy} />
+      <button className="button primary sm" disabled={busy || !tokens}><Plus size={14} />生成 Token</button>
+    </form>
   </>
 }
 
@@ -139,22 +164,60 @@ export function AccountDialog({ mode, user, onClose, onUpdated }: {
   }
   async function changePassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const form = new FormData(event.currentTarget)
-    const next = field(form, 'newPassword'); if (next !== field(form, 'confirmPassword')) { setPasswordError('两次输入的新密码不一致。'); setPasswordNotice(''); return }
+    const next = field(form, 'newPassword')
+    if (next !== field(form, 'confirmPassword')) { setPasswordError('两次输入的新密码不一致。'); setPasswordNotice(''); return }
     setBusy(true); setPasswordError(''); setPasswordNotice('')
-    try { await api('/api/v2/me/password', json('POST', { currentPassword: field(form, 'currentPassword'), newPassword: next })); event.currentTarget.reset(); setPasswordNotice('密码已修改，其他会话已退出。') }
-    catch (error) { setPasswordError(message(error)) } finally { setBusy(false) }
+    try {
+      await api('/api/v2/me/password', json('POST', { currentPassword: field(form, 'currentPassword'), newPassword: next }))
+      event.currentTarget.reset()
+      setPasswordNotice('密码已修改，其他会话已退出。')
+    } catch (error) { setPasswordError(message(error)) } finally { setBusy(false) }
   }
   return <Dialog title="账号与安全" onClose={onClose} busy={busy}>
-    <section className="account-section"><h3>个人资料</h3><form className="stack" onSubmit={saveProfile}>
-      <p><strong>用户名</strong><br />{user.username}</p><p><strong>邮箱</strong><br />{user.email ?? '未设置'} <span className="tag">{user.email ? (user.emailVerified ? '已验证' : '未验证') : '未设置'}</span></p>
-      <label>显示名称<input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={80} required /></label><Feedback error={profileError} />
-      {saved && <p className="notice">个人资料已保存。</p>}<button className="button primary" disabled={busy || displayName.trim() === user.displayName}>保存资料</button>
-    </form></section>
-    {mode.authMode === 'password' && <section className="account-section"><h3>修改密码</h3><form className="stack" onSubmit={changePassword}>
-      <label>当前密码<input name="currentPassword" type="password" autoComplete="current-password" required /></label><label>新密码<input name="newPassword" type="password" minLength={8} autoComplete="new-password" required /></label><label>确认新密码<input name="confirmPassword" type="password" minLength={8} autoComplete="new-password" required /></label>
-      <Feedback error={passwordError} />{passwordNotice && <p className="notice">{passwordNotice}</p>}<button className="button primary" disabled={busy}>修改密码</button>
-    </form></section>}
-    <section className="account-section"><TokenList /></section>
+    <div className="modal-sections">
+      <section className="modal-section">
+        <div className="identity-banner">
+          <Avatar name={user.displayName} size="md" />
+          <div className="identity-info">
+            <strong>{user.displayName}</strong>
+            <span className="muted">@{user.username} · {user.email ?? '未设置邮箱'}</span>
+          </div>
+          <span className={`pill ${user.email && user.emailVerified ? 'emerald' : 'neutral'}`}>
+            {user.email ? (user.emailVerified ? '已验证' : '未验证') : '未设置'}
+          </span>
+        </div>
+        <form className="stack-sm" onSubmit={saveProfile}>
+          <label>显示名称<input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={80} required /></label>
+          <Feedback error={profileError} />
+          {saved && <p className="notice">个人资料已保存。</p>}
+          <div className="dialog-footer">
+            <button className="button primary sm" disabled={busy || displayName.trim() === user.displayName}>保存资料</button>
+          </div>
+        </form>
+      </section>
+
+      {mode.authMode === 'password' && (
+        <section className="modal-section">
+          <h3>修改密码</h3>
+          <form className="stack-sm" onSubmit={changePassword}>
+            <label>当前密码<input name="currentPassword" type="password" autoComplete="current-password" required /></label>
+            <div className="form-grid-2">
+              <label>新密码<input name="newPassword" type="password" minLength={8} autoComplete="new-password" required /></label>
+              <label>确认新密码<input name="confirmPassword" type="password" minLength={8} autoComplete="new-password" required /></label>
+            </div>
+            <Feedback error={passwordError} />
+            {passwordNotice && <p className="notice">{passwordNotice}</p>}
+            <div className="dialog-footer">
+              <button className="button primary sm" disabled={busy}>修改密码</button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      <section className="modal-section">
+        <TokenList />
+      </section>
+    </div>
   </Dialog>
 }
 

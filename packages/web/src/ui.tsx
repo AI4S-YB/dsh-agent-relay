@@ -5,12 +5,19 @@ import type { Attachment } from './api.js'
 import type { User, VaultFile } from '@local/agent-relay-shared'
 
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+const shortClock = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export const statusLabel = { open: '进行中', resolved: '已收口', archived: '已归档' }
 export const speakerLabel = { human: '本人原话', agent: '外部 Agent 推导（未核实）', external: '外部摘录' }
 
-export function Time({ value }: { value: string }) {
-  return <time dateTime={value}>{clock.format(new Date(value))}</time>
+export function Time({ value, compact = false }: { value: string; compact?: boolean }) {
+  const date = new Date(value)
+  return <time dateTime={value} title={clock.format(date)}>{(compact ? shortClock : clock).format(date)}</time>
+}
+
+export function Avatar({ name, size = 'sm' }: { name: string; size?: 'xs' | 'sm' | 'md' }) {
+  const initial = Array.from(name.trim())[0]?.toUpperCase() || '?'
+  return <span className={`avatar avatar-${size}`} aria-hidden>{initial}</span>
 }
 
 export function formatSize(bytes: number): string {
@@ -20,27 +27,34 @@ export function formatSize(bytes: number): string {
 }
 
 export function Brand() {
-  return <div className="brand"><span className="brand-mark"><GitPullRequestArrow size={20} aria-hidden /></span><span>Agent Relay</span></div>
+  return <div className="brand">
+    <span className="brand-mark"><GitPullRequestArrow size={17} aria-hidden /></span>
+    <span className="brand-title">Agent Relay</span>
+  </div>
 }
 
 export function Feedback({ error }: { error: string }) {
   return error ? <p className="error" role="alert">{error}</p> : null
 }
 
-export function Dialog({ title, children, onClose, busy = false }: {
-  title: string; children: ReactNode; onClose: () => void; busy?: boolean
+export function Dialog({ title, subtitle, size = 'md', children, onClose, busy = false }: {
+  title: string; subtitle?: string; size?: 'md' | 'lg'; children: ReactNode; onClose: () => void; busy?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => { ref.current?.showModal() }, [])
-  return <dialog ref={ref} aria-label={title} onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
-    <header className="dialog-head"><h2>{title}</h2>
-      <button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><X size={19} /></button>
+  return <dialog ref={ref} className={`dialog-${size}`} aria-label={title} onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
+    <header className="dialog-head">
+      <div className="dialog-head-text">
+        <h2>{title}</h2>
+        {subtitle && <p className="muted dialog-subtitle">{subtitle}</p>}
+      </div>
+      <button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><X size={17} /></button>
     </header>
     <div className="dialog-content">{children}</div>
   </dialog>
 }
 
-export function CopyButton({ value, label }: { value: string; label: string }) {
+export function CopyButton({ value, label, subtle = false }: { value: string; label: string; subtle?: boolean }) {
   const [state, setState] = useState<'copied' | 'manual' | null>(null)
   const field = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -73,8 +87,8 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
     setState(copied ? 'copied' : 'manual')
   }
   return <div className="copy">
-    <button className="button" type="button" onClick={copy}>
-      {state === 'copied' ? <Check size={16} /> : <Copy size={16} />}
+    <button className={subtle ? 'button ghost sm' : 'button sm'} type="button" onClick={copy}>
+      {state === 'copied' ? <Check size={14} /> : <Copy size={14} />}
       <span aria-live="polite">{state === 'copied' ? '已复制' : label}</span>
     </button>
     {state === 'manual' && <label>请手动复制<input ref={field} readOnly value={value} /></label>}
@@ -100,8 +114,8 @@ export function Attachments({ files, onChange, targets }: {
   }
   return <section className="attachments">
     <div className="tray-head">
-      <h3>待发附件托盘 <small>{files.length} 件 · {formatSize(files.reduce((sum, item) => sum + item.file.size, 0))}</small></h3>
-      <label className="file-picker"><Paperclip size={17} />添加附件
+      <h3>待发附件 <small>{files.length} 件 · {formatSize(files.reduce((sum, item) => sum + item.file.size, 0))}</small></h3>
+      <label className="file-picker"><Paperclip size={15} />添加附件
         <input type="file" multiple onChange={event => {
           const added = Array.from(event.currentTarget.files ?? [], file => ({ file }))
           if (added.length) onChange([...files, ...added])
@@ -122,7 +136,7 @@ export function Attachments({ files, onChange, targets }: {
           </option>)}
         </select></label>}
         <label>改动说明<input value={note ?? ''} placeholder="可选" onChange={event => update(index, { note: event.target.value })} /></label>
-        <button type="button" className="icon-button" aria-label={`移除 ${file.name}`} onClick={() => onChange(files.filter((_, i) => i !== index))}><X size={16} /></button>
+        <button type="button" className="icon-button" aria-label={`移除 ${file.name}`} onClick={() => onChange(files.filter((_, i) => i !== index))}><X size={15} /></button>
       </li>)}
     </ul>}
   </section>
