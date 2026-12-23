@@ -104,7 +104,7 @@ async function appendV2Node(origin, token, thread, packet, kind = 'handoff') {
   const result = await relayRequest(origin, token, '/api/v2/threads/' + thread.id + '/nodes', { method: 'POST', body })
   return { ...result, thread: current }
 }
-async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion, privateThread, openThread, mutateAudience, screenshotDirectory) {
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, seedViewerThreads, version, previousVersion, getPrivateThread, getOpenThread, mutateAudience, screenshotDirectory) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -428,6 +428,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         await writeFile(join(screenshots, number + '-pack-v040-' + theme + '.png'), Buffer.from(data, 'base64'))
       }
       await send('Emulation.clearDeviceMetricsOverride')
+      await send('Emulation.setEmulatedMedia', { features: [] })
     }
     await panelClick('预览交接')
     await until('refs, replacement and manual upload in preview', () => evaluate(`(() => {
@@ -456,9 +457,14 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     const target = '[data-conversation-session=' + JSON.stringify(targetSessionId) + ']'
     await until('navigate to new session', () => evaluate(select(target) + '?.getClientRects().length > 0'))
     await seedThreadList()
+    await seedViewerThreads()
+    await evaluate("window.dispatchEvent(new Event('focus'))")
+    const privateThread = getPrivateThread()
+    const openThread = getOpenThread()
     await click('open populated Relay list', "button.classList.contains('ar-inbox-footer')")
     const search = panel + ' input[type="search"]'
-    const filter = panel + ' .ar-thread-filters select'
+    const taskFilter = panel + ' select[aria-label="按任务筛选"]'
+    const statusFilter = panel + ' select[aria-label="议题状态"]'
     const cards = panel + ' .ar-thread-card'
     const cardCount = 'document.querySelectorAll(' + JSON.stringify(cards) + ').length'
     async function searchFor(value) {
@@ -495,16 +501,34 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
           'Sidebar overflows at ' + number + '-' + theme)
         const { data } = await send('Page.captureScreenshot', { format: 'png', clip })
         await mkdir(screenshotDirectory, { recursive: true })
-        await writeFile(join(screenshotDirectory, number + '-v040-' + theme + '.png'), Buffer.from(data, 'base64'))
+        const fileNumber = theme === 'light' ? number.slice(0, 2) : String(Number(number.slice(0, 2)) + 1).padStart(2, '0')
+        await writeFile(join(screenshotDirectory, fileNumber + number.slice(2) + '-v040-' + theme + '.png'), Buffer.from(data, 'base64'))
       }
+      await send('Emulation.clearDeviceMetricsOverride')
+      await send('Emulation.setEmulatedMedia', { features: [] })
     }
     await searchFor('Smoke')
     await until('show Smoke v040 threads', () => evaluate(cardCount + ' >= 3'))
+    await until('show child task filter', () => evaluate(`${select(taskFilter)}?.options.length >= 2 && [...${select(taskFilter)}.options].some(option => option.textContent.includes('Visible Child Task C'))`))
+    await evaluate(`(() => {
+      const input = ${select(taskFilter)}
+      const option = [...input.options].find(option => option.textContent.includes('Visible Child Task C'))
+      input.value = option.value
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await until('filter Smoke threads by child task', () => evaluate(cardCount + ' >= 3 && [...document.querySelectorAll(' + JSON.stringify(cards) + ')].every(card => card.innerText.includes(' + JSON.stringify('Visible Child Task C') + '))'))
+    await evaluate(`${select(taskFilter)}.value = ''`)
+    await evaluate(`${select(taskFilter)}.dispatchEvent(new Event('change', { bubbles: true }))`)
     await until('hide parent task from all Smoke DOM', () => evaluate(`!document.body.innerText.includes(${JSON.stringify('Hidden Parent Task B')}) &&
       ![...document.querySelectorAll('option')].some(option => option.textContent.includes(${JSON.stringify('Hidden Parent Task B')}))`))
     await capturePair('08-list')
+    await until('show private read-only card pill', () => evaluate(`(() => {
+      const card = [...${select(panel)}.querySelectorAll('button.ar-thread-card')].find(button => button.innerText.includes(${JSON.stringify(privateThread.title)}))
+      return card?.innerText.includes('仅只读')
+    })()`))
     await click('open private viewer thread', `button.classList.contains('ar-thread-card') && button.innerText.includes(${JSON.stringify(privateThread.title)})`, select(panel))
-    await until('render private read-only viewer detail', () => evaluate(`${select(panel)}?.innerText.includes('仅只读') &&
+    await until('render private read-only viewer detail', () => evaluate(`${select(panel)}?.innerText.includes('当前通过任务只读可见') &&
+      ${select(panel + ' .ar-readonly-notice')}?.textContent.includes('当前通过任务只读可见') &&
       ${select(panel)}?.innerText.includes('带入当前会话并对齐') && !${select(panel + ' .ar-note-form')} && !${select(panel)}?.innerText.includes('发新版')`))
     await capturePair('10-detail')
     await click('return from private viewer detail', "button.textContent.trim() === '← 返回列表'", select(panel))
@@ -513,7 +537,6 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await click('open open viewer thread', `button.classList.contains('ar-thread-card') && button.innerText.includes(${JSON.stringify(openThread.title)})`, select(panel))
     await until('render open viewer reply hint', () => evaluate(`${select(panel)}?.innerText.includes('开放') &&
       ${select(panel)}?.innerText.includes('开放讨论 · 发送留言后将自动加入本议题直属成员')`))
-    await capturePair('10-detail')
     await evaluate(`(() => {
       const area = ${select(panel + ' textarea[aria-label="轻回复"]')}
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Smoke B open reply')
@@ -526,7 +549,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await panelClick('打包发出')
     await panelClick('追加到议题')
     await change('.ar-destination select', openThread.id)
-    await change('.ar-pack textarea[aria-label="结论"]', 'Audience conflict draft')
+    await change('.ar-pack textarea[required]', 'Audience conflict draft')
     await panelClick('预览交接')
     await until('open audience conflict preview', () => evaluate('!!' + select(panel + ' [aria-label="交接确认"]')))
     await mutateAudience()
@@ -538,9 +561,9 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await panelClick('消息中心')
     await until('restore thread list after audience conflict', () => evaluate('!!' + select(search)))
     async function filterBy(value) {
-      await until('show thread status filter', () => evaluate('!!' + select(filter)))
+      await until('show thread status filter', () => evaluate('!!' + select(statusFilter)))
       await evaluate(`(() => {
-        const select = ${select(filter)}
+        const select = ${select(statusFilter)}
         select.value = ${JSON.stringify(value)}
         select.dispatchEvent(new Event('change', { bubbles: true }))
       })()`)
@@ -563,7 +586,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await click('end owned thread', "button.textContent === '结束议题'", select(panel))
     await until('render ended status', () => evaluate(`${select(panel + ' .ar-thread-head')}?.innerText.includes('已结束')`))
     await click('return to open threads', "button.textContent === '← 返回列表'", select(panel))
-    await until('hide ended thread from default list', () => evaluate(cardCount + ' === 0 && !!' + select(filter)))
+    await until('hide ended thread from default list', () => evaluate(cardCount + ' === 0 && !!' + select(statusFilter)))
     await filterBy('resolved')
     await click('find ended thread in status filter', "button.classList.contains('ar-thread-card') && button.innerText.includes('已结束')", select(panel))
     await until('open owner management', () => evaluate(`(() => {
@@ -642,7 +665,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     const recipient = await seed(origin, 'smoke_c')
     const hiddenParent = await createTask(origin, recipient.token, { title: 'Hidden Parent Task B' })
     const childTask = await createTask(origin, recipient.token, { parentTaskId: hiddenParent.id, title: 'Visible Child Task C' })
-    await addTaskMember(origin, recipient.token, childTask.id, owner.user.id)
+    await addTaskMember(origin, recipient.token, childTask.id, owner.user.id, 'admin')
     await addTaskMember(origin, recipient.token, childTask.id, colleague.user.id)
     const mutationTask = await createTask(origin, owner.token, { title: 'Mutation Task D' })
     const installPath = previous ? resolve(previous) : tarball.path
@@ -791,15 +814,20 @@ await withScratch('relay-web-smoke-', async temporary => {
     await appendHandoff(2, draftConclusion)
     const { linked } = await call('pollSync', b)
     assert.deepEqual([linked.syncedSeq, linked.latestSeq, linked.behindCount], [1, 2, 1])
-    const privateThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke private viewer', memberIds: [recipient.user.id], discussionMode: 'private' })
-    await appendV2Node(origin, owner.token, privateThread, { schemaVersion: 1, conclusion: 'Private viewer boundary' })
-    const openThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke open viewer', memberIds: [recipient.user.id], discussionMode: 'open' })
-    await appendV2Node(origin, owner.token, openThread, { schemaVersion: 1, conclusion: 'Open viewer boundary' })
+    let privateThread
+    let openThread
+    async function seedViewerThreads() {
+      privateThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke private viewer', memberIds: [recipient.user.id], discussionMode: 'private' })
+      await appendV2Node(origin, owner.token, privateThread, { schemaVersion: 1, conclusion: 'Private viewer boundary' })
+      openThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke open viewer', memberIds: [recipient.user.id], discussionMode: 'open' })
+      await relayRequest(origin, owner.token, '/api/v2/threads/' + openThread.id + '/tasks', { method: 'POST', body: { taskId: mutationTask.id } })
+      await appendV2Node(origin, owner.token, openThread, { schemaVersion: 1, conclusion: 'Open viewer boundary' })
+    }
     let audienceMutated = false
     const mutateAudience = async () => {
       if (audienceMutated) return
       audienceMutated = true
-      await relayRequest(origin, owner.token, '/api/v2/threads/' + openThread.id + '/tasks', { method: 'POST', body: { taskId: mutationTask.id } })
+      await relayRequest(origin, owner.token, '/api/v2/threads/' + openThread.id + '/members/' + recipient.user.id, { method: 'DELETE' })
     }
     const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
@@ -817,8 +845,8 @@ await withScratch('relay-web-smoke-', async temporary => {
       }
     }
     const screenshotDirectory = process.env.RELAY_SMOKE_SCREENSHOT_DIR
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion,
-      privateThread, openThread, mutateAudience, screenshotDirectory)
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, seedViewerThreads, version, previousVersion,
+      () => privateThread, () => openThread, mutateAudience, screenshotDirectory)
     if (previous) return
     const files = await call('getThreadFiles', { ...b, threadId: receipt.thread.id })
     assert.equal(files.items.find(file => file.filename === 'relay fixture.txt').versionNo, 2)
