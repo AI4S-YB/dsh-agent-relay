@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { linkSchema } from './links.js'
-import { handoffPacketV1Schema, nodeSummarySchema, threadStatusSchema, threadNodeSchema, threadSchema,
-  nodeFileSchema, userSchema, pathRefSchema, threadFilesResponseSchema, versionConflictTipSchema } from './protocol.js'
+import { handoffPacketV1Schema, nodeSummarySchema, threadStatusSchema, threadNodeSchema,
+  nodeFileSchema, userSchema, pathRefSchema, threadFilesResponseSchema, versionConflictTipSchema,
+  discussionModeSchema, v2MeUserSchema, v2TaskSummarySchema, v2ThreadSchema, audienceConflictDetailsSchema } from './protocol.js'
 import { tokenSchema } from './api.js'
 
 export function originOf(value) {
@@ -47,9 +48,10 @@ const draftFields = {
   expectedMemberIds: z.array(id).max(101).optional(),
 }
 export const handoffDraft = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('new'), title: z.string().trim().min(1).max(500), memberIds: z.array(id).max(100).optional(),
-    ...draftFields }),
+  z.strictObject({ kind: z.literal('new'), taskId: threadId, title: z.string().trim().min(1).max(500), memberIds: z.array(id).max(100).optional(),
+    discussionMode: discussionModeSchema.optional(), mentions: z.array(id).max(100).optional(), ...draftFields }),
   z.strictObject({ kind: z.literal('append'), threadId, replyToSeq: seq.optional(), mentions: z.array(id).max(100).optional(),
+    expectedRecipientIds: z.array(id).max(500).optional(), expectedMembershipRevision: seq.optional(), expectedMountRevision: seq.optional(),
     ...draftFields }),
 ]).refine(draft => !(draft.attachments && draft.attachmentPaths))
 const fileInfo = z.strictObject({ filename: z.string(), sizeBytes: cursor, sha256: fingerprint })
@@ -63,8 +65,8 @@ const pendingAck = z.strictObject({ threadId, toSeq: cursor })
 export const conflictDetails = z.strictObject({ fileId: id, artifactId: id, expectedFileId: id, currentTip: versionConflictTipSchema })
 const connection = {
   health: z.enum(['ok', 'unavailable']),
-  identity: z.enum(['ok', 'unavailable', 'unauthorized', 'not_configured', 'skipped_unsaved_origin']),
-  user: userSchema.optional(),
+  identity: z.enum(['ok', 'unavailable', 'unauthorized', 'not_configured', 'server_upgrade_required', 'skipped_unsaved_origin']),
+  user: v2MeUserSchema.optional(),
 }
 const credential = z.strictObject({ bound: z.boolean(), writable: z.boolean() })
 const error = z.strictObject({ outcome: z.literal('error'), code: z.string() })
@@ -81,13 +83,18 @@ export const rpc = {
   saveConfig: contract(z.strictObject({ config: normalizedConfig, expectedFingerprint: fingerprint }),
     { config: normalizedConfig, fingerprint, reloadRequired: z.boolean() }),
   testConnection: contract(z.strictObject({ serverUrl: origin.optional() }), connection),
-  saveCredential: contract(z.strictObject({ token: tokenSchema }), { bound: z.literal(true), user: userSchema }),
-  status: contract(session, { protocol: z.literal(1), configured: z.boolean(), serverUrl: origin,
-    pollIntervalSeconds: z.number().int(), user: userSchema.optional(), linkedThread: linkSchema.optional() }),
-  listThreads: contract(session, { threads: z.array(threadSchema), users: z.array(userSchema), links: z.record(z.string(), linkSchema) }),
-  getThreadDetail: contract(thread.extend({ expectedReaderId: id.optional() }), { thread: threadSchema, nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
+  saveCredential: contract(z.strictObject({ token: tokenSchema }), { bound: z.literal(true), user: v2MeUserSchema }),
+  status: contract(session, { protocol: z.literal(2), configured: z.boolean(), serverUrl: origin,
+    pollIntervalSeconds: z.number().int(), user: v2MeUserSchema.optional(), linkedThread: linkSchema.optional(), incompatibleServer: z.boolean().optional() }),
+  listTasks: contract(session, { tasks: z.array(v2TaskSummarySchema), truncated: z.boolean() }),
+  listThreads: contract(session.extend({ status: threadStatusSchema.optional(), taskId: threadId.optional(), includeSubtree: z.boolean().optional() }), {
+    threads: z.array(v2ThreadSchema), threadsTruncated: z.boolean().optional(), tasks: z.array(v2TaskSummarySchema), tasksTruncated: z.boolean(),
+    users: z.array(userSchema), links: z.record(z.string(), linkSchema),
+  }),
+  getThreadDetail: contract(thread.extend({ expectedReaderId: id.optional() }), { thread: v2ThreadSchema, nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
     syncedSeq: cursor, readerId: id.optional() }),
-  setThreadStatus: contract(thread.extend({ accountId: id, status: threadStatusSchema }), { thread: threadSchema }),
+  setThreadStatus: contract(thread.extend({ accountId: id, status: threadStatusSchema }), { thread: v2ThreadSchema }),
+  setThreadMode: contract(thread.extend({ accountId: id, discussionMode: discussionModeSchema }), { thread: v2ThreadSchema }),
   markThreadRead: contract(thread.extend({ lastReadSeq: cursor, readerId: id }), { lastReadSeq: cursor }),
   checkPluginUpdate: contract(session, { installedVersion: z.string(), update: z.strictObject({
     version: z.string(), releaseUrl: z.url(), downloadUrl: z.url(),
@@ -137,15 +144,19 @@ export const rpc = {
     toolResults: z.array(toolResult),
   })) }),
   postNote: contract(thread.extend({ bodyText: z.string().max(60_000).refine(value => !!value.trim()),
-    replyToSeq: seq.optional(), idempotencyKey: key.optional() }), { node: threadNodeSchema }),
+    replyToSeq: seq.optional(), idempotencyKey: key.optional(), expectedRecipientIds: z.array(id).max(500).optional(),
+    expectedMembershipRevision: seq.optional(), expectedMountRevision: seq.optional() }), { node: threadNodeSchema, autoJoined: z.boolean() }),
   prepareHandoff: contract(session.extend({ draft: handoffDraft }), { confirmationCode: key, idempotencyKey: key,
-    expiresInSeconds: z.literal(300), preview: z.strictObject({ title: z.string(), recipients: z.array(userSchema),
-      conclusion: z.string(), excerptsCount: cursor, attachments: z.array(filePreview), totalAttachmentBytes: cursor,
-      refs: z.array(pathRefSchema), privacyNotice: z.string() }) }),
+    expiresInSeconds: z.literal(300), preview: z.strictObject({ title: z.string(), discussionMode: discussionModeSchema,
+      tasks: z.array(z.strictObject({ taskId: id, title: z.string() })), hasHiddenTasks: z.boolean(), recipients: z.array(userSchema), viewers: z.array(userSchema),
+      willAutoJoin: z.boolean(), taskScopeNotice: z.string().optional(), conclusion: z.string(), excerptsCount: cursor, attachments: z.array(filePreview),
+      totalAttachmentBytes: cursor, refs: z.array(pathRefSchema), privacyNotice: z.string() }) }),
   commitHandoff: { request: session.extend({ confirmationCode: key }), result: z.union([
-    z.strictObject({ outcome: z.literal('ok'), thread: threadSchema, node: threadNodeSchema }), error,
+    z.strictObject({ outcome: z.literal('ok'), thread: v2ThreadSchema, node: threadNodeSchema, autoJoined: z.boolean() }), error,
     z.strictObject({ outcome: z.literal('conflict'), code: z.literal('version_conflict'),
       conflict: conflictDetails.extend({ attachmentIndex: cursor }) }),
+    z.strictObject({ outcome: z.literal('conflict'), code: z.literal('audience_changed'), audienceConflict: audienceConflictDetailsSchema,
+      createdThreadId: threadId.optional() }),
   ]) },
   syncToSession: contract(thread.extend({ targetSessionId: id.optional(), mode, deliver }), syncResult),
 }

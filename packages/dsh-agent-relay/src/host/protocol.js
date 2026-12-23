@@ -1,7 +1,8 @@
-// Standalone v1 wire contracts and renderers. test/protocol.test.js checks shared parity.
+// Standalone wire contracts and renderers. test/protocol.test.js checks shared parity.
 import { z } from 'zod'
 
 const text = z.string().trim().min(1)
+const taskTitle = z.string().trim().min(1).max(120)
 const verbatim = z.string().refine(value => value.trim().length > 0, 'Must contain text')
 const id = z.string().min(1)
 const seq = z.number().int().positive()
@@ -107,6 +108,49 @@ export const threadsResponseSchema = z.strictObject({ threads: z.array(threadSch
 export const threadDetailResponseSchema = threadResponseSchema.extend({
   nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
 })
+
+export const systemRoleSchema = z.enum(['user', 'system_admin'])
+export const discussionModeSchema = z.enum(['open', 'private'])
+export const taskRoleSchema = z.enum(['admin', 'member'])
+export const v2MeUserSchema = z.strictObject({
+  id, username: usernameSchema, displayName: text, email: z.email().nullable(), emailVerified: z.boolean(),
+  systemRole: systemRoleSchema, createdAt: timestamp,
+})
+export const v2MeResponseSchema = z.strictObject({ user: v2MeUserSchema })
+export const v2TaskRefSchema = z.strictObject({ id, parentTaskId: id.nullable(), title: taskTitle })
+export const v2TaskSummarySchema = z.strictObject({
+  id, parentTaskId: id.nullable(), title: taskTitle, description: z.string().nullable(),
+  effectiveRole: taskRoleSchema, localRole: taskRoleSchema.nullable(), memberCount: cursor, threadCount: cursor,
+  createdBy: id, createdAt: timestamp, updatedAt: timestamp,
+})
+export const v2TasksListResponseSchema = z.strictObject({ tasks: z.array(v2TaskSummarySchema), truncated: z.boolean() })
+export const v2ThreadCapabilitiesSchema = z.strictObject({
+  canView: z.boolean(), canReply: z.boolean(), canAppendHandoff: z.boolean(), canUpload: z.boolean(),
+  canReplaceFile: z.boolean(), canManageMembers: z.boolean(), canManageMounts: z.boolean(), canEditTitle: z.boolean(),
+  canChangeStatus: z.boolean(), canTransferOwner: z.boolean(), canChangeMode: z.boolean(),
+})
+export const v2ThreadTaskMountSchema = z.strictObject({
+  taskId: id, title: taskTitle, path: z.array(v2TaskRefSchema), attachedAt: timestamp,
+})
+export const v2ThreadSchema = z.strictObject({
+  id, title: text, createdBy: id, status: threadStatusSchema, discussionMode: discussionModeSchema,
+  membershipRevision: seq, mountRevision: seq, latestSeq: cursor, lastReadSeq: cursor, unreadCount: cursor,
+  hasUnreadMention: z.boolean(), latestNodeSummary: nodeSummarySchema.nullable(), members: z.array(threadMemberSchema),
+  viewers: z.array(userSchema).optional(), tasks: z.array(v2ThreadTaskMountSchema), hasHiddenTasks: z.boolean(),
+  capabilities: v2ThreadCapabilitiesSchema, liveState: threadLiveStateSchema, createdAt: timestamp, updatedAt: timestamp,
+})
+export const v2ThreadResponseSchema = z.strictObject({ thread: v2ThreadSchema })
+export const v2ThreadsResponseSchema = z.strictObject({ threads: z.array(v2ThreadSchema), truncated: z.boolean().optional() })
+export const v2ThreadDetailResponseSchema = v2ThreadResponseSchema.extend({
+  nodes: z.array(threadNodeSchema), files: z.array(nodeFileSchema),
+})
+export const v2NodeResponseSchema = z.strictObject({ node: threadNodeSchema, autoJoined: z.boolean().optional() })
+export const audienceConflictDetailsSchema = z.strictObject({
+  reason: z.enum(['membership', 'mounts', 'recipients', 'members']),
+  currentMembershipRevision: seq, currentMountRevision: seq,
+  currentMemberIds: z.array(id), currentRecipientIds: z.array(id),
+})
+
 export const markReadSchema = z.strictObject({ lastReadSeq: cursor })
 export const syncThreadSchema = z.strictObject({
   threadId: id, title: text, status: threadStatusSchema, ...unreadFields, latestNode: nodeSummarySchema.nullable(),

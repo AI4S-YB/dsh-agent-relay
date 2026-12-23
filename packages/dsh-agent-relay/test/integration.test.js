@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { createApp } from '../../server/dist/app.js'
 import { readConfig } from '../../server/dist/config.js'
-import { renderRelayContextEnvelope, threadDetailResponseSchema } from '../../shared/dist/index.js'
+import { renderRelayContextEnvelope, v2ThreadDetailResponseSchema } from '../../shared/dist/index.js'
 import { sessionKey } from '../src/host/links.js'
 import { compatibleUpdate } from '../src/host/plugin-release.js'
 import { registerBusinessTools } from '../src/host/tools.js'
@@ -23,9 +23,9 @@ const signal = () => AbortSignal.timeout(15_000)
 const close = server => new Promise(resolve => server.close(resolve))
 
 test('release offers only a newer stable plugin for the running DSH', () => {
-  const release = { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
-  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0-rc.1').version, '0.3.10')
-  assert.equal(compatibleUpdate(release, '0.3.10', '0.3.0-rc.1'), null)
+  const release = { version: '0.4.1', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
+  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0-rc.1').version, '0.4.1')
+  assert.equal(compatibleUpdate(release, '0.4.1', '0.3.0-rc.1'), null)
   assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0'), null)
 })
 
@@ -96,6 +96,10 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const origin = 'http://127.0.0.1:' + relay.address().port
       const userA = await seed(origin, 'a')
       const userB = await seed(origin, 'b')
+      const taskResponse = await fetch(origin + '/api/v2/tasks', { method: 'POST', headers: { Authorization: 'Bearer ' + userA.token,
+        'Content-Type': 'application/json', 'Idempotency-Key': 'integration-task' }, body: JSON.stringify({ title: 'Integration task' }) })
+      assert.equal(taskResponse.status, 201)
+      const taskId = (await taskResponse.json()).task.id
       const agents = new Map(['source', 'target'].map(id => [id, { id, session: { id } }]))
       const prompts = []
        const workspace = join(dir, 'workspace')
@@ -135,7 +139,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
            return Response.json({ error: { code: 'not_found' } }, { status: 404 })
          }
          if (path.endsWith('/plugin-release?capabilities=git')) {
-           return Response.json({ release: { version: '0.3.10', dshVersion: '0.3.0-rc.1',
+           return Response.json({ release: { version: '0.4.1', dshVersion: '0.3.0-rc.1',
              sha256: 'a'.repeat(64), commit: releaseCommit } })
          }
         if (expire && path.endsWith('/nodes') && options.method === 'POST') {
@@ -165,7 +169,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
        const source = { sessionId: 'source' }
        const target = { sessionId: 'target' }
       const priorRelease = (await call('checkPluginUpdate', source)).update
-      assert.equal(priorRelease.version, '0.3.10')
+      assert.equal(priorRelease.version, '0.4.1')
       assert.equal(priorRelease.installSpec, undefined)
       releaseCommit = 'c'.repeat(40)
       const name = '@local/dsh-agent-relay'
@@ -190,7 +194,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       const packet = { schemaVersion: 1, conclusion: 'Original', locked: ['Budget'], excerpts: [
         { speaker: 'human', label: 'Quote', sourceTurnSeq: 7, content: '  Keep whitespace\n' },
       ] }
-      const draft = { kind: 'new', title: 'Thread <1>', memberIds: [userB.user.id], packet, attachmentPaths: [filename] }
+      const draft = { kind: 'new', taskId, title: 'Thread <1>', memberIds: [userB.user.id], packet, attachmentPaths: [filename] }
       const oldPreview = await call('prepareHandoff', { ...source, draft })
       await writeFile(path, 'edit')
       await assert.rejects(call('commitHandoff', { ...source, confirmationCode: oldPreview.confirmationCode }), { code: 'attachment_changed' })
@@ -238,8 +242,8 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(full.envelopeText, renderRelayContextEnvelope(fullEnvelope))
       const attachments = await call('getThreadDetail', { ...source, threadId })
       assert.equal(attachments.syncedSeq, 1)
-      assert.ok(threadDetailResponseSchema.safeParse({ thread: attachments.thread, nodes: attachments.nodes, files: attachments.files }).success)
-      const append = await fetch(origin + '/api/v1/threads/' + threadId + '/nodes', { method: 'POST',
+      assert.ok(v2ThreadDetailResponseSchema.safeParse({ thread: attachments.thread, nodes: attachments.nodes, files: attachments.files }).success)
+      const append = await fetch(origin + '/api/v2/threads/' + threadId + '/nodes', { method: 'POST',
         headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/json', 'Idempotency-Key': 'test-append-unique' },
         body: JSON.stringify({ kind: 'handoff', packet: { ...packet, conclusion: 'Revised' }, mentions: [userA.user.id] }) })
       assert.equal(append.status, 201)
@@ -321,14 +325,14 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal(historical.savedFiles[0].location, 'cache')
       assert.equal(await readFile(historical.savedFiles[0].localPath, 'utf8'), 'test')
       assert.equal(await readFile(full.downloadedFiles[0].localPath, 'utf8'), 'revised')
-      const upload = await fetch(origin + '/api/v1/threads/' + threadId + '/files', { method: 'POST',
+      const upload = await fetch(origin + '/api/v2/threads/' + threadId + '/files', { method: 'POST',
         headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/octet-stream',
           'X-Filename': 'private.txt', 'Idempotency-Key': 'human-only-file' }, body: 'human only' })
       const { file } = await upload.json()
       for (const fileId of [file.id, 'absent']) {
         await assert.rejects(call('prepareFileDownload', { ...source, threadId, fileId }), { code: 'invalid_attachment' })
       }
-      const note = await fetch(origin + '/api/v1/threads/' + threadId + '/nodes', { method: 'POST',
+      const note = await fetch(origin + '/api/v2/threads/' + threadId + '/nodes', { method: 'POST',
         headers: { Authorization: 'Bearer ' + userB.token, 'Content-Type': 'application/json', 'Idempotency-Key': 'human-only-note' },
         body: JSON.stringify({ kind: 'note', bodyText: 'private', attachments: [{ fileId: file.id, note: 'private note',
           replacesFileId: v2.node.files[0].id }] }) })
@@ -350,7 +354,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
       assert.equal((await runtime.getLink('source')).syncedSeq, onlyNote.toSeq)
       const nextPull = await pull()
       assert.doesNotMatch(nextPull.result.envelopeText, /<node seq=/)
-      const inlinePreview = await call('prepareHandoff', { ...source, draft: { kind: 'new', title: 'No attachments', packet } })
+      const inlinePreview = await call('prepareHandoff', { ...source, draft: { kind: 'new', taskId, title: 'No attachments', packet } })
        const inline = await call('commitHandoff', { ...source, confirmationCode: inlinePreview.confirmationCode })
        assert.equal(inline.node.seq, 1)
        assert.equal(inline.node.files.length, 0)
@@ -394,7 +398,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
         await assert.rejects(call('discardBrowserFile', { ...key, ...target }), rejected)
         await assert.rejects(chunk(1, first), { code: 'invalid_input' })
         await assert.rejects(chunk(0, binary.subarray(0, downloadChunkSize + 1)))
-        const send = { kind: 'new', title: 'Local', packet, attachments: [{ path: stage.path, note: 'binary' }] }
+        const send = { kind: 'new', taskId, title: 'Local', packet, attachments: [{ path: stage.path, note: 'binary' }] }
         await assert.rejects(call('prepareHandoff', { ...source, draft: send }), { code: 'invalid_input' })
         assert.equal((await chunk(0, first)).done, false)
         await assert.rejects(chunk(0, first), { code: 'invalid_input' })
@@ -468,7 +472,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
         const sessionId = 'multi-excerpt-test'
         const agent = { id: sessionId, session: { id: sessionId } }
         agents.set(sessionId, agent)
-        const initial = await call('prepareHandoff', { sessionId, draft: { kind: 'new',
+        const initial = await call('prepareHandoff', { sessionId, draft: { kind: 'new', taskId,
           title: 'Eight-excerpt test', memberIds: [userB.user.id], packet: { schemaVersion: 1, conclusion: 'Test only' } } })
         const { thread } = await call('commitHandoff', { sessionId, confirmationCode: initial.confirmationCode })
         const attachment = join(workspace, '需求测试.md')
@@ -516,7 +520,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
         const { nodes } = await detail()
         assert.deepEqual(nodes[1].packet.excerpts, excerpts)
         assert.equal(nodes[1].files[0].filename, '需求测试.md')
-        const response = await fetch(origin + '/api/v1/files/' + nodes[1].files[0].id + '/download',
+        const response = await fetch(origin + '/api/v2/files/' + nodes[1].files[0].id + '/download',
           { headers: { Authorization: 'Bearer ' + userB.token }, signal: signal() })
         assert.equal(response.status, 200)
         assert.deepEqual(Buffer.from(await response.arrayBuffer()), content)
@@ -526,3 +530,89 @@ test('real Relay REST integration covers confirmations, file verification, full/
       application.close()
     }
   }))
+
+
+test('v2 host enforces viewer capabilities, open auto-join, and task-admin status', t => withScratch('relay-v2-host-', async dir => {
+  const config = readConfig({ SQLITE_PATH: ':memory:', LOCAL_USERS: 'a:Test A,b:Test B,c:Test C', STORAGE_ROOT: join(dir, 'storage') })
+  const application = createApp(config)
+  const relay = serve({ fetch: application.app.fetch, hostname: 'localhost', port: 0 })
+  try {
+    if (!relay.listening) await once(relay, 'listening')
+    const origin = 'http://localhost:' + relay.address().port
+    const userA = await seed(origin, 'a')
+    const userB = await seed(origin, 'b')
+    const userC = await seed(origin, 'c')
+    const request = (path, token, body, method = 'POST', key) => fetch(origin + path, { method,
+      headers: { Authorization: 'Bearer ' + token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(key ? { 'Idempotency-Key': key } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+    const task = (await (await request('/api/v2/tasks', userA.token, { title: 'Viewer task' }, 'POST', 'host-task')).json()).task
+    await request(`/api/v2/tasks/${task.id}/members`, userA.token, { userId: userB.user.id, role: 'member' }, 'POST', 'host-task-b')
+    const create = async (title, discussionMode, key) => (await (await request('/api/v2/threads', userA.token,
+      { taskId: task.id, title, discussionMode, initialNode: { kind: 'handoff', packet: { schemaVersion: 1, conclusion: 'seed' } } }, 'POST', key)).json()).thread
+    const privateThread = await create('Private viewer', 'private', 'host-private')
+    const openThread = await create('Open viewer', 'open', 'host-open')
+    const makeRuntime = (token, sessionId) => {
+      const agent = { id: sessionId, session: { id: sessionId } }
+      const agents = new Map([[sessionId, agent]])
+      const creds = { resolve: async () => ({ value: token }), describe: async () => ({ configured: true, writable: true }), set: async () => {} }
+      const ctx = { agents, fiber: { entry: {} }, get: name => name === 'credentials' ? creds : undefined,
+        sessionController: { resolveAgent: async id => ({ agent: agents.get(id) }), prompt: async () => ({ accepted: true }) } }
+      return { runtime: createRuntime(ctx, { serverUrl: origin, filesRoot: join(dir, sessionId), pollIntervalSeconds: 5 }, 'AGENT_RELAY_TOKEN'), agent }
+    }
+    const viewer = makeRuntime(userB.token, 'viewer')
+    const listed = await viewer.runtime.session.listThreads({ sessionId: 'viewer' }, AbortSignal.timeout(5_000))
+    assert.ok(listed.threads.some(thread => thread.id === privateThread.id))
+    const privateDetail = await viewer.runtime.session.getThreadDetail({ sessionId: 'viewer', threadId: privateThread.id }, AbortSignal.timeout(5_000))
+    assert.equal(privateDetail.thread.capabilities.canView, true)
+    assert.equal(privateDetail.thread.capabilities.canReply, false)
+    assert.equal((await viewer.runtime.session.markThreadRead({ threadId: privateThread.id, lastReadSeq: privateDetail.thread.latestSeq,
+      readerId: userB.user.id }, AbortSignal.timeout(5_000))).lastReadSeq, privateDetail.thread.latestSeq)
+    await assert.rejects(viewer.runtime.prepare(viewer.agent, { kind: 'append', threadId: privateThread.id,
+      packet: { schemaVersion: 1, conclusion: 'blocked' } }, AbortSignal.timeout(5_000)), { code: 'read_only_thread' })
+    await assert.rejects(viewer.runtime.session.postNote({ threadId: privateThread.id, bodyText: 'blocked' }, AbortSignal.timeout(5_000)), { code: 'forbidden' })
+    await assert.rejects(viewer.runtime.session.setThreadStatus({ threadId: privateThread.id, accountId: userB.user.id, status: 'resolved' }, AbortSignal.timeout(5_000)), { code: 'forbidden' })
+    const openPlan = await viewer.runtime.prepare(viewer.agent, { kind: 'append', threadId: openThread.id,
+      packet: { schemaVersion: 1, conclusion: 'open reply' } }, AbortSignal.timeout(5_000))
+    assert.equal(openPlan.preview.willAutoJoin, true)
+    const openResult = await viewer.runtime.commit(openPlan, AbortSignal.timeout(5_000))
+    assert.equal(openResult.autoJoined, true)
+    const openAfter = await viewer.runtime.session.getThreadDetail({ sessionId: 'viewer', threadId: openThread.id }, AbortSignal.timeout(5_000))
+    assert.ok(openAfter.thread.members.some(member => member.userId === userB.user.id))
+    const note = await viewer.runtime.session.postNote({ threadId: openThread.id, bodyText: 'follow-up',
+      expectedRecipientIds: [...new Set([...openAfter.thread.members.map(member => member.userId), ...(openAfter.thread.viewers ?? []).map(user => user.id)])].sort(),
+      expectedMembershipRevision: openAfter.thread.membershipRevision, expectedMountRevision: openAfter.thread.mountRevision }, AbortSignal.timeout(5_000))
+    assert.equal(note.autoJoined, false)
+    await request(`/api/v2/tasks/${task.id}/members`, userA.token, { userId: userC.user.id, role: 'admin' }, 'POST', 'host-task-c')
+    const admin = makeRuntime(userC.token, 'admin')
+    const managed = await create('Managed status', 'private', 'host-managed')
+    const changed = await admin.runtime.session.setThreadStatus({ threadId: managed.id, accountId: userC.user.id, status: 'resolved' }, AbortSignal.timeout(5_000))
+    assert.equal(changed.thread.status, 'resolved')
+    await assert.rejects(admin.runtime.session.setThreadMode({ threadId: managed.id, accountId: userC.user.id, discussionMode: 'open' }, AbortSignal.timeout(5_000)), { code: 'forbidden' })
+    const owner = makeRuntime(userA.token, 'owner')
+    const opened = await owner.runtime.session.setThreadMode({ threadId: managed.id, accountId: userA.user.id, discussionMode: 'open' }, AbortSignal.timeout(5_000))
+    assert.equal(opened.thread.discussionMode, 'open')
+    await owner.runtime.session.setThreadStatus({ threadId: managed.id, accountId: userA.user.id, status: 'archived' }, AbortSignal.timeout(5_000))
+    await assert.rejects(owner.runtime.session.setThreadMode({ threadId: managed.id, accountId: userA.user.id, discussionMode: 'private' }, AbortSignal.timeout(5_000)), { code: 'thread_archived' })
+  } finally {
+    await close(relay)
+    application.close()
+  }
+}))
+
+test('v1-only servers map JSON and HTML v2 identity 404s to upgrade-required', async () => {
+  await withScratch('relay-upgrade-', async dir => {
+    for (const failure of [Response.json({ error: { code: 'not_found' } }, { status: 404 }), new Response('<html>404</html>', { status: 404 })]) {
+      let credential = 'x'
+      const creds = { resolve: async () => ({ value: credential }), describe: async () => ({ configured: true, writable: true }), set: async (_ref, value) => { credential = value } }
+      const ctx = { agents: new Map(), fiber: { entry: {} }, get: name => name === 'credentials' ? creds : undefined }
+      const runtime = createRuntime(ctx, { serverUrl: 'http://relay.test', filesRoot: dir, pollIntervalSeconds: 5 }, 'AGENT_RELAY_TOKEN', path =>
+        path.endsWith('/healthz') ? Response.json({ ok: true }) : failure.clone())
+      const probe = await runtime.settings.testConnection({}, AbortSignal.timeout(5_000))
+      assert.deepEqual(probe, { health: 'ok', identity: 'server_upgrade_required' })
+      await assert.rejects(runtime.settings.saveCredential({ token: 'x' }, AbortSignal.timeout(5_000)), { code: 'server_upgrade_required' })
+      const status = await runtime.session.status({ sessionId: 'upgrade-session' }, AbortSignal.timeout(5_000))
+      assert.deepEqual({ protocol: status.protocol, configured: status.configured, incompatibleServer: status.incompatibleServer },
+        { protocol: 2, configured: true, incompatibleServer: true })
+    }
+  })
+})

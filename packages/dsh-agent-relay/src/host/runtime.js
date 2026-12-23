@@ -6,16 +6,17 @@ import { browserStaging, listWorkspaceDir, cachedFile, readCachedChunk, saveFile
 import { readTurns } from './history.js'
 import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
 import { compatibleUpdate, installedVersion, pluginReleaseSchema, runningDshVersion } from './plugin-release.js'
-import { fileResponseSchema, markReadSchema, nodeResponseSchema, renderHandoffMarkdown,
-  renderRelayContextEnvelope, sessionSyncSummarySchema, syncSummarySchema, threadDetailResponseSchema, threadResponseSchema,
-  threadsResponseSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema } from './protocol.js'
+import { fileResponseSchema, markReadSchema, v2NodeResponseSchema, renderHandoffMarkdown,
+  renderRelayContextEnvelope, sessionSyncSummarySchema, syncSummarySchema, v2ThreadDetailResponseSchema, v2ThreadResponseSchema,
+  v2ThreadsResponseSchema, v2TasksListResponseSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema,
+  audienceConflictDetailsSchema } from './protocol.js'
 import { createSettings } from './settings.js'
 
-const threadsPath = '/api/v1/threads'
+const threadsPath = '/api/v2/threads'
 const pathFor = id => threadsPath + '/' + encodeURIComponent(threadId.parse(id))
 const previewLifetime = 300_000
 const downloadLifetime = 300_000
-const privacyNotice = '议题成员可查看结论、摘录、附件和引用路径。引用不复制内容。请核对接收范围，并删除凭据、私聊及无关内容。'
+const privacyNotice = '议题成员及所属任务（含上级任务）可见成员可查看结论、摘录、附件和引用路径。引用不复制内容。请核对接收范围，并删除凭据、私聊及无关内容。'
 const sessionDir = (root, sessionId, id) => join(root, 'sessions', sessionKey(sessionId), threadId.parse(id))
 const sortedIds = ids => JSON.stringify([...new Set(ids)].sort())
 const ok = value => ({ outcome: 'ok', ...value })
@@ -64,10 +65,11 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     return files
   }
   const synced = (link, id) => link?.threadId === id ? link.syncedSeq : 0
-  const detail = (id, signal, token) => api.json(pathFor(id), threadDetailResponseSchema, { signal, token })
+  const detail = (id, signal, token) => api.json(pathFor(id), v2ThreadDetailResponseSchema, { signal, token })
   const markRead = (id, seq, signal, token) => retryWrite(() => api.json(pathFor(id) + '/read', markReadSchema,
     { signal, token, method: 'POST', json: { lastReadSeq: seq } }), signal)
-  const listUsers = async (signal) => (await api.json('/api/v1/users', usersResponseSchema, { signal })).users
+  const listUsers = async (signal) => (await api.json('/api/v2/users', usersResponseSchema, { signal })).users
+  const listTasks = async signal => api.json('/api/v2/tasks', v2TasksListResponseSchema, { signal })
   const linkThread = (sessionId, thread, seq, localDir) => links.write(sessionId, {
     threadId: thread.id, threadTitle: thread.title, syncedSeq: seq, localDir,
   })
@@ -83,18 +85,67 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
   }
 
   async function prepare(agent, draft, signal) {
-    const account = await settings.me(signal)
-    const [users, existing] = await Promise.all([listUsers(signal), draft.kind === 'append' ? detail(draft.threadId, signal) : undefined])
-    if (existing?.thread.status === 'archived') throw new RelayError('thread_archived')
-    const title = existing?.thread.title ?? draft.title
-    const ids = [...new Set(existing ? existing.thread.members.map(item => item.userId) : draft.memberIds ?? [])]
-      .filter(id => id !== account.id)
-    const recipients = ids.map(id => users.find(user => user.id === id) ?? existing?.thread.members.find(item => item.userId === id)?.user)
-    if (recipients.some(user => !user)) throw new RelayError('invalid_recipient')
-    const targetIds = [...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])]
-    if (targetIds.some(id => id !== account.id && !ids.includes(id))) throw new RelayError('invalid_recipient')
-    const expectedMemberIds = [...ids, account.id]
-    if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
+    const [account, users, source] = await Promise.all([
+      settings.me(signal), listUsers(signal), draft.kind === 'append' ? detail(draft.threadId, signal) : listTasks(signal),
+    ])
+    const activeUsers = new Map(users.map(user => [user.id, user]))
+    let existing
+    let tasks
+    let title
+    let discussionMode
+    let expectedMemberIds
+    let expectedRecipientIds
+    let expectedMembershipRevision
+    let expectedMountRevision
+    let recipients
+    let viewers
+    let willAutoJoin = false
+    let taskScopeNotice
+    if (draft.kind === 'new') {
+      tasks = source.tasks
+      const task = tasks.find(item => item.id === draft.taskId)
+      if (!task) throw new RelayError('invalid_task')
+      const memberIds = [...new Set(draft.memberIds ?? [])]
+      if (memberIds.some(id => id !== account.id && !activeUsers.has(id))) throw new RelayError('invalid_recipient')
+      const targetIds = [...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])]
+      if (targetIds.some(id => id !== account.id && !memberIds.includes(id))) throw new RelayError('invalid_recipient')
+      title = draft.title
+      discussionMode = draft.discussionMode ?? 'private'
+      expectedMemberIds = [...new Set([...memberIds, account.id])].sort()
+      if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
+      recipients = memberIds.filter(id => id !== account.id).map(id => activeUsers.get(id)).filter(Boolean)
+      viewers = []
+      tasks = [{ taskId: task.id, title: task.title }]
+      taskScopeNotice = '所属任务「' + task.title + '」及其上级任务成员也将只读可见' +
+        (discussionMode === 'open' ? '，并在开放讨论中可回复并自动加入' : '') + '。'
+    } else {
+      existing = source
+      if (existing.thread.status === 'archived') throw new RelayError('thread_archived')
+      if (!existing.thread.capabilities.canAppendHandoff) throw new RelayError('read_only_thread')
+      const directMemberIds = existing.thread.members.map(member => member.userId)
+      const viewerUsers = existing.thread.viewers ?? []
+      expectedMemberIds = [...new Set(directMemberIds)].sort()
+      expectedRecipientIds = [...new Set([...directMemberIds, ...viewerUsers.map(user => user.id)])].sort()
+      expectedMembershipRevision = existing.thread.membershipRevision
+      expectedMountRevision = existing.thread.mountRevision
+      if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
+      if (draft.expectedRecipientIds && sortedIds(draft.expectedRecipientIds) !== sortedIds(expectedRecipientIds)) throw new RelayError('audience_changed')
+      if (draft.expectedMembershipRevision !== undefined && draft.expectedMembershipRevision !== expectedMembershipRevision) throw new RelayError('audience_changed')
+      if (draft.expectedMountRevision !== undefined && draft.expectedMountRevision !== expectedMountRevision) throw new RelayError('audience_changed')
+      const activeIds = new Set(users.map(user => user.id))
+      const allowed = existing.thread.discussionMode === 'private'
+        ? new Set(directMemberIds) : new Set(expectedRecipientIds.filter(id => activeIds.has(id)))
+      const targetIds = [...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])]
+      if (targetIds.some(id => !allowed.has(id))) throw new RelayError('invalid_recipient')
+      title = existing.thread.title
+      discussionMode = existing.thread.discussionMode
+      recipients = existing.thread.members.filter(member => member.userId !== account.id)
+        .map(member => activeUsers.get(member.userId) ?? member.user).filter(Boolean)
+      viewers = viewerUsers.filter(user => user.id !== account.id)
+      tasks = existing.thread.tasks.map(task => ({ taskId: task.taskId, title: task.title }))
+      willAutoJoin = discussionMode === 'open' && !directMemberIds.includes(account.id)
+      expectedRecipientIds = [...expectedRecipientIds]
+    }
     const items = draft.attachments ?? draft.attachmentPaths?.map(path => ({ path }))
     const workspace = cwd(agent)
     if (items) await browser.check(items.map(item => item.path), workspace, agent)
@@ -116,10 +167,13 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       }
       return file
     })
-    const preview = { title, recipients, conclusion: draft.packet.conclusion, excerptsCount: draft.packet.excerpts?.length ?? 0,
+    const preview = { title, discussionMode, tasks, hasHiddenTasks: existing?.thread.hasHiddenTasks ?? false,
+      recipients, viewers, willAutoJoin, ...(taskScopeNotice ? { taskScopeNotice } : {}),
+      conclusion: draft.packet.conclusion, excerptsCount: draft.packet.excerpts?.length ?? 0,
       attachments: previews, totalAttachmentBytes: attachments.reduce((sum, item) => sum + item.sizeBytes, 0),
       refs: draft.packet.refs ?? [], privacyNotice }
-    return { agent, draft, accountId: account.id, expectedMemberIds, attachments, preview,
+    return { agent, draft, accountId: account.id, expectedMemberIds, expectedRecipientIds,
+      expectedMembershipRevision, expectedMountRevision, attachments, preview, discussionMode,
       key: randomUUID(), expires: Date.now() + previewLifetime }
   }
 
@@ -128,63 +182,97 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     if (plan.expires <= Date.now()) throw new RelayError('confirmation_expired')
     const sessionId = agent.session.id
     await privateDirectory(root, { recursive: true })
-    return serialize(lock(sessionId), () => withStagedAttachments(root, attachments, signal, async staged => {
+    return serialize(lock(sessionId), async () => {
       if (ctx.agents.get(agent.id) !== agent) throw new RelayError('session_not_accessible')
-      // Keep every request in this write under the identity that approved the preview.
       const token = await settings.resolveToken()
       const account = await settings.me(signal, token)
       if (account.id !== plan.accountId || !token) throw new RelayError('confirmation_expired')
+      let pinned
       if (draft.kind === 'append') {
-        const { thread } = await api.json(pathFor(draft.threadId), threadDetailResponseSchema, { signal, token })
-        const ids = thread.members.map(member => member.userId)
-        if (thread.title !== plan.preview.title || sortedIds(ids) !== sortedIds(plan.expectedMemberIds)) {
+        pinned = await api.json(pathFor(draft.threadId), v2ThreadDetailResponseSchema, { signal, token })
+        const thread = pinned.thread
+        if (thread.status === 'archived') throw new RelayError('thread_archived')
+        if (!thread.capabilities.canAppendHandoff) throw new RelayError('read_only_thread')
+        if (thread.title !== plan.preview.title || thread.discussionMode !== plan.preview.discussionMode) {
           throw new RelayError('confirmation_expired')
         }
-      }
-      const base = { kind: 'handoff', packet: draft.packet, expectedMemberIds: plan.expectedMemberIds,
-        ...(draft.kind === 'append' && draft.replyToSeq !== undefined ? { replyToSeq: draft.replyToSeq } : {}),
-        mentions: [...new Set([...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])])],
-      }
-      const inline = draft.kind === 'new' && !staged.length
-      const created = draft.kind === 'new' ? await retryWrite(() => api.json(threadsPath, threadResponseSchema, {
-        signal, token, method: 'POST', key: inline ? key : key + '-thread', json: { title: draft.title, memberIds: draft.memberIds,
-          ...(inline ? { initialNode: base } : {}) },
-      }), signal) : undefined
-      const id = created?.thread.id ?? draft.threadId
-      const path = pathFor(id)
-      const uploadedFiles = []
-      for (const [index, file] of staged.entries()) {
-        const uploaded = await retryWrite(async () => {
-          const stream = file.stream()
-          try { return await api.json(path + '/files', fileResponseSchema, { signal, token, method: 'POST',
-            key: key + '-file-' + index, upload: { ...file, stream } }) }
-          finally { stream.destroy() }
-        }, signal)
-        if (uploaded.file.sha256 !== file.sha256 || uploaded.file.sizeBytes !== file.sizeBytes) throw new RelayError('attachment_checksum_mismatch')
-        uploadedFiles.push({ fileId: uploaded.file.id, replacesFileId: file.replacesFileId, note: file.note })
-      }
-      const appended = inline ? undefined : await retryWrite(() => api.json(path + '/nodes', nodeResponseSchema,
-        { signal, token, method: 'POST', key, json: { ...base, attachments: uploadedFiles } }), signal).catch(error => {
-        const details = conflictDetails.safeParse(error.details)
-        if (error.code === 'version_conflict' && details.success) {
-          const attachmentIndex = uploadedFiles.findIndex(file => file.fileId === details.data.fileId &&
-            file.replacesFileId === details.data.expectedFileId)
-          if (attachmentIndex >= 0) error.conflict = { ...details.data, attachmentIndex }
+        const currentMemberIds = [...new Set(thread.members.map(member => member.userId))].sort()
+        const currentRecipientIds = [...new Set([...currentMemberIds, ...(thread.viewers ?? []).map(user => user.id)])].sort()
+        let reason
+        if (thread.membershipRevision !== plan.expectedMembershipRevision) reason = 'membership'
+        else if (thread.mountRevision !== plan.expectedMountRevision) reason = 'mounts'
+        else if (sortedIds(currentMemberIds) !== sortedIds(plan.expectedMemberIds)) reason = 'members'
+        else if (sortedIds(currentRecipientIds) !== sortedIds(plan.expectedRecipientIds)) reason = 'recipients'
+        if (reason) {
+          const error = new RelayError('audience_changed')
+          error.audienceConflict = audienceConflictDetailsSchema.parse({ reason,
+            currentMembershipRevision: thread.membershipRevision, currentMountRevision: thread.mountRevision,
+            currentMemberIds, currentRecipientIds })
+          throw error
         }
-        throw error
+      }
+      return withStagedAttachments(root, attachments, signal, async staged => {
+        const mentions = [...new Set([...(draft.mentions ?? []), ...(draft.packet.ask ?? []).flatMap(ask => ask.toUserIds ?? [])])]
+        const base = { kind: 'handoff', packet: draft.packet, expectedMemberIds: plan.expectedMemberIds,
+          ...(draft.kind === 'append' && draft.replyToSeq !== undefined ? { replyToSeq: draft.replyToSeq } : {}), mentions }
+        const inline = draft.kind === 'new' && !staged.length
+        const created = draft.kind === 'new' ? await retryWrite(() => api.json(threadsPath, v2ThreadResponseSchema, {
+          signal, token, method: 'POST', key: inline ? key : key + '-thread', json: {
+            taskId: draft.taskId, title: draft.title, ...(draft.memberIds ? { memberIds: draft.memberIds } : {}),
+            discussionMode: plan.discussionMode, ...(inline ? { initialNode: base } : {}),
+          },
+        }), signal) : undefined
+        const id = created?.thread.id ?? draft.threadId
+        const path = pathFor(id)
+        const uploadedFiles = []
+        for (const [index, file] of staged.entries()) {
+          const uploaded = await retryWrite(async () => {
+            const stream = file.stream()
+            try { return await api.json(path + '/files', fileResponseSchema, { signal, token, method: 'POST',
+              key: key + '-file-' + index, upload: { ...file, stream } }) }
+            finally { stream.destroy() }
+          }, signal)
+          if (uploaded.file.sha256 !== file.sha256 || uploaded.file.sizeBytes !== file.sizeBytes) throw new RelayError('attachment_checksum_mismatch')
+          uploadedFiles.push({ fileId: uploaded.file.id, replacesFileId: file.replacesFileId, note: file.note })
+        }
+        let appended
+        if (!inline) {
+          const thread = created?.thread ?? pinned?.thread
+          const currentMemberIds = thread ? [...new Set(thread.members.map(member => member.userId))].sort() : plan.expectedMemberIds
+          const currentRecipientIds = thread ? [...new Set([...currentMemberIds, ...(thread.viewers ?? []).map(user => user.id)])].sort() : plan.expectedRecipientIds
+          const nodeBody = { ...base, attachments: uploadedFiles,
+            expectedRecipientIds: currentRecipientIds,
+            expectedMembershipRevision: thread?.membershipRevision ?? plan.expectedMembershipRevision,
+            expectedMountRevision: thread?.mountRevision ?? plan.expectedMountRevision,
+          }
+          appended = await retryWrite(() => api.json(path + '/nodes', v2NodeResponseSchema,
+            { signal, token, method: 'POST', key, json: nodeBody }), signal).catch(error => {
+            const details = conflictDetails.safeParse(error.details)
+            if (error.code === 'version_conflict' && details.success) {
+              const attachmentIndex = uploadedFiles.findIndex(file => file.fileId === details.data.fileId &&
+                file.replacesFileId === details.data.expectedFileId)
+              if (attachmentIndex >= 0) error.conflict = { ...details.data, attachmentIndex }
+            }
+            const audience = audienceConflictDetailsSchema.safeParse(error.details)
+            if (error.code === 'audience_changed' && audience.success) {
+              error.audienceConflict = audience.data
+              if (created) error.createdThreadId = created.thread.id
+            }
+            throw error
+          })
+        }
+        const result = await api.json(path, v2ThreadDetailResponseSchema, { signal, token })
+        const node = appended?.node ?? result.nodes.find(item => item.seq === created?.thread.latestSeq)
+        if (!node || node.kind !== 'handoff') throw new RelayError('server_protocol')
+        const previous = synced(await getLink(sessionId), id)
+        const hasHandoffGap = result.nodes.some(item => item.kind === 'handoff' && item.seq > previous && item.seq < node.seq)
+        const through = hasHandoffGap ? previous : Math.max(previous, node.seq)
+        await linkThread(sessionId, result.thread, through, sessionDir(root, sessionId, id))
+        if (pending.get(agent)?.thread.id !== id) pending.delete(agent)
+        await browser.committed(attachments, agent).catch(() => {})
+        return { thread: result.thread, node, autoJoined: Boolean(appended?.autoJoined) }
       })
-      const result = await api.json(path, threadDetailResponseSchema, { signal, token })
-      const node = appended?.node ?? result.nodes.find(item => item.seq === created.thread.latestSeq)
-      if (!node || node.kind !== 'handoff') throw new RelayError('server_protocol')
-      const previous = synced(await getLink(sessionId), id)
-      const hasHandoffGap = result.nodes.some(item => item.kind === 'handoff' && item.seq > previous && item.seq < node.seq)
-      const through = hasHandoffGap ? previous : Math.max(previous, node.seq)
-      await linkThread(sessionId, result.thread, through, sessionDir(root, sessionId, id))
-      if (pending.get(agent)?.thread.id !== id) pending.delete(agent)
-      // A cleanup failure must never turn an acknowledged send into a retry.
-      await browser.committed(attachments, agent).catch(() => {})
-      return { thread: result.thread, node }
-    }))
+    })
   }
 
   async function acknowledge(sessionId, delivery, signal) {
@@ -335,16 +423,33 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     async status({ sessionId }, signal) {
       const { bound } = await settings.credential()
       let user
+      let incompatibleServer = false
       if (bound) {
         try { user = await settings.me(signal) }
-        catch { signal.throwIfAborted() }
+        catch (error) {
+          signal.throwIfAborted()
+          if (error.code === 'server_upgrade_required') incompatibleServer = true
+        }
       }
-      return { protocol: 1, configured: bound, serverUrl: config.serverUrl, pollIntervalSeconds: config.pollIntervalSeconds,
-        user, linkedThread: await getLink(sessionId) }
+      return { protocol: 2, configured: bound, serverUrl: config.serverUrl, pollIntervalSeconds: config.pollIntervalSeconds,
+        user, ...(incompatibleServer ? { incompatibleServer: true } : {}), linkedThread: await getLink(sessionId) }
     },
-    async listThreads({ sessionId }, signal) {
-      const [{ threads }, users, local] = await Promise.all([api.json(threadsPath, threadsResponseSchema, { signal }), listUsers(signal), getLink(sessionId)])
-      return { threads, users, links: local ? { [sessionId]: local } : {} }
+    async listTasks(_request, signal) {
+      return listTasks(signal)
+    },
+    async listThreads({ sessionId, status, taskId, includeSubtree }, signal) {
+      const query = new URLSearchParams()
+      if (status) query.set('status', status)
+      if (taskId) {
+        query.set('taskId', taskId)
+        query.set('includeSubtree', String(includeSubtree ?? true))
+      } else if (includeSubtree !== undefined) query.set('includeSubtree', String(includeSubtree))
+      const suffix = query.toString() ? '?' + query : ''
+      const [{ threads, truncated: threadsTruncated }, users, tasks, local] = await Promise.all([
+        api.json(threadsPath + suffix, v2ThreadsResponseSchema, { signal }), listUsers(signal), listTasks(signal), getLink(sessionId),
+      ])
+      return { threads, ...(threadsTruncated === undefined ? {} : { threadsTruncated }), tasks: tasks.tasks, tasksTruncated: tasks.truncated,
+        users, links: local ? { [sessionId]: local } : {} }
     },
     async getThreadDetail(request, signal) {
       const token = await settings.resolveToken()
@@ -362,8 +467,18 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       const account = await settings.me(signal, token)
       if (account.id !== accountId) throw new RelayError('authorization_required')
       const { thread } = await detail(threadId, signal, token)
-      if (!thread.members.some(member => member.userId === account.id && member.role === 'owner')) throw new RelayError('forbidden')
-      return api.json(pathFor(threadId), threadResponseSchema, { signal, token, method: 'PATCH', json: { status } })
+      if (!thread.capabilities.canChangeStatus) throw new RelayError('forbidden')
+      return api.json(pathFor(threadId), v2ThreadResponseSchema, { signal, token, method: 'PATCH', json: { status } })
+    },
+    async setThreadMode({ threadId, accountId, discussionMode }, signal) {
+      const token = await settings.resolveToken()
+      if (!token) throw new RelayError('credential_missing')
+      const account = await settings.me(signal, token)
+      if (account.id !== accountId) throw new RelayError('authorization_required')
+      const { thread } = await detail(threadId, signal, token)
+      if (thread.status === 'archived') throw new RelayError('thread_archived')
+      if (!thread.capabilities.canChangeMode) throw new RelayError('forbidden')
+      return api.json(pathFor(threadId), v2ThreadResponseSchema, { signal, token, method: 'PATCH', json: { discussionMode } })
     },
     async markThreadRead({ threadId, lastReadSeq, readerId }, signal) {
       const token = await settings.resolveToken()
@@ -393,14 +508,14 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     async pollSync({ sessionId }, signal) {
       const link = await getLink(sessionId)
       const unread = async () => {
-        const { totalUnreadThreads, totalUnreadNodes } = await api.json('/api/v1/sync/summary?threadIds=', syncSummarySchema, { signal })
+        const { totalUnreadThreads, totalUnreadNodes } = await api.json('/api/v2/sync/summary?threadIds=', syncSummarySchema, { signal })
         return { totalUnreadThreads, totalUnreadNodes }
       }
       if (!link) return unread()
       const params = new URLSearchParams({ threadId: link.threadId, sinceSeq: String(link.syncedSeq) })
       let summary
       try {
-        summary = await api.json('/api/v1/sync/session-summary?' + params, sessionSyncSummarySchema, { signal })
+        summary = await api.json('/api/v2/sync/session-summary?' + params, sessionSyncSummarySchema, { signal })
       } catch (error) {
         if (error.code !== 'not_found') throw error
         return unread()
@@ -414,12 +529,16 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       return { turns: await readTurns(ctx, sessionId, limit, signal) }
     },
     async postNote(request, signal) {
-      const { bodyText, replyToSeq } = request
+      const { bodyText, replyToSeq, expectedRecipientIds, expectedMembershipRevision, expectedMountRevision } = request
       const key = request.idempotencyKey ?? randomUUID()
       const token = await settings.resolveToken()
       if (!token) throw new RelayError('credential_missing')
-      return retryWrite(() => api.json(pathFor(request.threadId) + '/nodes', nodeResponseSchema,
-        { signal, token, method: 'POST', key, json: { kind: 'note', bodyText, replyToSeq } }), signal)
+      const result = await retryWrite(() => api.json(pathFor(request.threadId) + '/nodes', v2NodeResponseSchema,
+        { signal, token, method: 'POST', key, json: { kind: 'note', bodyText, replyToSeq,
+          ...(expectedRecipientIds ? { expectedRecipientIds } : {}),
+          ...(expectedMembershipRevision !== undefined ? { expectedMembershipRevision } : {}),
+          ...(expectedMountRevision !== undefined ? { expectedMountRevision } : {}) } }), signal)
+      return { node: result.node, autoJoined: Boolean(result.autoJoined) }
     },
     async prepareHandoff({ draft }, signal, agent) {
       const plan = await prepare(agent, draft, signal)
@@ -434,7 +553,9 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       if (plan?.agent !== agent) throw new RelayError('confirmation_expired')
       confirmations.delete(confirmationCode)
       return commit(plan, signal).catch(error => {
-        if (error.conflict) return { outcome: 'conflict', code: error.code, conflict: error.conflict }
+        if (error.conflict) return { outcome: 'conflict', code: 'version_conflict', conflict: error.conflict }
+        if (error.audienceConflict) return { outcome: 'conflict', code: 'audience_changed', audienceConflict: error.audienceConflict,
+          ...(error.createdThreadId ? { createdThreadId: error.createdThreadId } : {}) }
         throw error
       })
     },

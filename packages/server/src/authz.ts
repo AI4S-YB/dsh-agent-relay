@@ -243,7 +243,7 @@ export function redactThreadTasks(db: RelayDatabase, userId: string, threadId: s
       const task = db.prepare<[string], TaskPathItem>(`
         SELECT id, parent_task_id AS parentTaskId, title FROM tasks WHERE id = ?
       `).get(ancestor.id)
-      if (task) path.push(task)
+      if (task) path.push({ ...task, parentTaskId: task.parentTaskId !== null && !visible.has(task.parentTaskId) ? null : task.parentTaskId })
     }
     const mountTask = path.find(task => task.id === mount.taskId)
     if (!mountTask) {

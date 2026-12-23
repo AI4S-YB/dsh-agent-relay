@@ -65,9 +65,9 @@ export async function validate() {
   assert.ok(inject.includes('typert'))
   const tools = []
   const commands = []
-  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 27) },
+  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 29) },
     tools: { guard() {}, register: tool => tools.push(tool.name) }, commands: { register: command => commands.push(command.name) } })
-  assert.deepEqual(tools, ['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
+  assert.deepEqual(tools, ['relay_read_recent_turns', 'relay_list_tasks', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
   assert.deepEqual(commands, ['relay-status', 'relay-sync'])
   assert.equal(await readFile(join(directory, 'cordis.patch.yml'), 'utf8'), expectedPatch)
   assert.deepEqual((await readdir(join(directory, 'skills'))).sort(), [...skills].sort())

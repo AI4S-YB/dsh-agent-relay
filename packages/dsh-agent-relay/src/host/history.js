@@ -1,4 +1,4 @@
-const relayTools = new Set(['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
+const relayTools = new Set(['relay_read_recent_turns', 'relay_list_tasks', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
 const textOf = content => content.filter(block => block.type === 'text').map(block => block.text).join('')
 const resultLimit = 4000
 

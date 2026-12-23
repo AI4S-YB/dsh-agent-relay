@@ -354,3 +354,50 @@ test('AC-15 audit endpoints paginate, enforce roles, redact hidden tasks, and re
   const regularCookie = regularLogin.headers.get('Set-Cookie')!.split(';')[0]
   await expectError(await adminFixture.request('/api/v2/admin/audit', { headers: { Cookie: regularCookie } }), 403, 'forbidden')
 })
+
+test('visible child task redacts hidden parent IDs in task and thread responses', async t => {
+  const f = await fixture(t)
+  const root = await createTask(f, 'Hidden parent', 'redact-root')
+  const child = await createTask(f, 'Visible child', 'redact-child', 'leader_a', root.id)
+  const member = (await users(f)).find(user => user.username === 'member_b')!
+  await f.json(`/api/v2/tasks/${child.id}/members`, { userId: member.id, role: 'member' }, { ...dev(), 'Idempotency-Key': 'redact-member' })
+  const thread = await createThread(f, child.id, 'Child thread', 'redact-thread')
+  const tasks = await f.request('/api/v2/tasks', { headers: dev('member_b') })
+  const taskList = await tasks.json() as { tasks: Array<{ id: string; parentTaskId: string | null; title: string }> }
+  const listedChild = taskList.tasks.find(task => task.id === child.id)!
+  assert.equal(listedChild.parentTaskId, null)
+  assert.doesNotMatch(JSON.stringify(taskList), new RegExp(root.id + '|' + root.title))
+  const list = await f.request('/api/v2/threads', { headers: dev('member_b') })
+  const listedThread = (await list.json() as { threads: Array<{ id: string; tasks: Array<{ path: Array<{ id: string; parentTaskId: string | null; title: string }> }> }> }).threads
+    .find(item => item.id === thread.id)!
+  assert.deepEqual(listedThread.tasks[0].path.map(item => item.id), [child.id])
+  assert.equal(listedThread.tasks[0].path[0].parentTaskId, null)
+  assert.doesNotMatch(JSON.stringify(listedThread), new RegExp(root.id + '|' + root.title))
+  const detailResponse = await f.request(`/api/v2/threads/${thread.id}`, { headers: dev('member_b') })
+  const detailBody = await detailResponse.json() as { thread: { tasks: Array<{ path: Array<{ id: string; parentTaskId: string | null }> }> } }
+  assert.deepEqual(detailBody.thread.tasks[0].path.map(item => item.id), [child.id])
+  assert.equal(detailBody.thread.tasks[0].path[0].parentTaskId, null)
+  const taskDetail = await f.request(`/api/v2/tasks/${child.id}`, { headers: dev('member_b') })
+  const taskDetailBody = await taskDetail.json() as { task: { parentTaskId: string | null }; ancestors: unknown[] }
+  assert.equal(taskDetailBody.task.parentTaskId, null)
+  assert.deepEqual(taskDetailBody.ancestors, [])
+})
+
+test('v2 upload replay bypasses full quota without crossing v1 idempotency scope', async t => {
+  const f = await fixture(t, { MAX_STAGED_FILES_PER_USER: '1' })
+  const task = await createTask(f, 'Upload task', 'upload-task')
+  const thread = await createThread(f, task.id, 'Upload thread', 'upload-thread')
+  const first = await upload(f, thread.id, 'leader_a', 'same-upload-key')
+  assert.equal(first.status, 201)
+  const firstFile = (await first.json()).file
+  const replay = await upload(f, thread.id, 'leader_a', 'same-upload-key')
+  assert.equal(replay.status, 201)
+  assert.equal((await replay.json()).file.id, firstFile.id)
+  const legacy = await f.json('/api/v1/threads', { title: 'Legacy upload' }, { ...dev(), 'Idempotency-Key': 'legacy-upload-thread' })
+  assert.equal(legacy.status, 201)
+  const legacyThread = (await legacy.json()).thread
+  const crossProtocol = await f.request(`/api/v1/threads/${legacyThread.id}/files`, {
+    method: 'POST', headers: { ...dev(), 'Content-Type': 'application/octet-stream', 'Idempotency-Key': 'same-upload-key', 'X-Filename': 'legacy.txt' }, body: 'legacy',
+  })
+  await expectError(crossProtocol, 413, 'staged_quota_exceeded')
+})

@@ -41,6 +41,51 @@ test('standalone packet, filenames, XML and Markdown match shared v1', () => {
   }
 })
 
+test('standalone v2 schemas match shared strict wire contracts', () => {
+  const at = '2000-01-01T00:00:00.000Z'
+  const sha256 = 'a'.repeat(64)
+  const user = { id: 'usr_a', username: 'alice', displayName: 'Alice', email: 'alice@example.com', createdAt: at }
+  const me = { user: { ...user, emailVerified: true, systemRole: 'user' } }
+  const taskRef = { id: 'tsk_a', parentTaskId: null, title: 'Task' }
+  const task = { ...taskRef, description: null, effectiveRole: 'admin', localRole: 'admin', memberCount: 1, threadCount: 1,
+    createdBy: user.id, createdAt: at, updatedAt: at }
+  const file = { id: 'fil_a', threadId: 'thr_a', nodeId: 'nod_a', filename: 'a.txt', mimeType: 'text/plain', sha256,
+    sizeBytes: 1, uploadedBy: user.id, createdAt: at }
+  const summary = { seq: 1, kind: 'handoff', authorId: user.id, authorDisplayName: user.displayName,
+    preview: 'Conclusion', createdAt: at }
+  const liveState = { latestHandoffSeq: 1, latestConclusion: 'Conclusion', activeLocked: [], activeOpenAssumptions: [], ruledOut: [],
+    latestFiles: [{ fileId: file.id, filename: file.filename, nodeSeq: 1, sha256, sizeBytes: 1 }] }
+  const member = { threadId: 'thr_a', userId: user.id, role: 'owner', lastReadSeq: 0, joinedAt: at, user }
+  const node = { id: 'nod_a', threadId: 'thr_a', seq: 1, kind: 'handoff', authorId: user.id, author: user,
+    replyToSeq: null, mentions: [], createdAt: at, files: [file], bodyText: '', packet }
+  const thread = { id: 'thr_a', title: 'Thread', createdBy: user.id, status: 'open', discussionMode: 'private', membershipRevision: 1,
+    mountRevision: 1, latestSeq: 1, lastReadSeq: 0, unreadCount: 1, hasUnreadMention: false, latestNodeSummary: summary,
+    members: [member], viewers: [user], tasks: [{ taskId: task.id, title: task.title, path: [taskRef], attachedAt: at }], hasHiddenTasks: false,
+    capabilities: { canView: true, canReply: true, canAppendHandoff: true, canUpload: true, canReplaceFile: true,
+      canManageMembers: true, canManageMounts: true, canEditTitle: true, canChangeStatus: true, canTransferOwner: true, canChangeMode: true },
+    liveState, createdAt: at, updatedAt: at }
+  const detail = { thread, nodes: [node], files: [file] }
+  const parity = (actual, expected, values) => values.forEach(value => {
+    const left = actual.safeParse(value)
+    const right = expected.safeParse(value)
+    assert.equal(left.success, right.success)
+    if (right.success) assert.deepEqual(left.data, right.data)
+  })
+  parity(protocol.v2MeResponseSchema, shared.v2MeResponseSchema, [me, { ...me, user: { ...me.user, phone: '+12345' } }])
+  parity(protocol.v2TasksListResponseSchema, shared.v2TasksListResponseSchema, [{ tasks: [task], truncated: false }])
+  parity(protocol.v2ThreadSchema, shared.v2ThreadSchema, [thread, { ...thread, discussionMode: 'invalid' },
+    { ...thread, capabilities: { ...thread.capabilities, unknown: true } }])
+  parity(protocol.v2ThreadDetailResponseSchema, shared.v2ThreadDetailResponseSchema, [detail])
+  parity(protocol.v2NodeResponseSchema, shared.v2NodeResponseSchema, [{ node }, { node, autoJoined: true }])
+  assert.equal(protocol.v2MeResponseSchema.safeParse({ ...me, user: { ...me.user, phone: '+12345' } }).success, false)
+  assert.equal(protocol.v2ThreadSchema.safeParse({ ...thread, discussionMode: 'invalid' }).success, false)
+  assert.equal(protocol.v2ThreadSchema.safeParse({ ...thread, capabilities: { ...thread.capabilities, unknown: true } }).success, false)
+  assert.equal(protocol.v2NodeResponseSchema.safeParse({ node }).success, true)
+  assert.equal(protocol.v2NodeResponseSchema.safeParse({ node, autoJoined: true }).success, true)
+  assert.ok(protocol.audienceConflictDetailsSchema.safeParse({ reason: 'recipients', currentMembershipRevision: 1,
+    currentMountRevision: 1, currentMemberIds: [user.id], currentRecipientIds: [user.id] }).success)
+})
+
 test('history joins assistant steps and preserves whitespace, speakers and attachments', async () => {
   const events = [
     { seq: 4, type: 'turn/start', data: {} },
@@ -69,7 +114,7 @@ test('history pairs DSH tool results within each turn and limits text and argume
   const text = value => ({ type: 'text', text: value })
   const hidden = { type: 'reasoning', text: 'private model thinking' }
   const long = 'x'.repeat(3999) + '😀tail'
-  const metaTools = ['relay_read_recent_turns', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread']
+  const metaTools = ['relay_read_recent_turns', 'relay_list_tasks', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread']
   const events = [start(7, 10),
     { seq: 8, type: 'user/message', data: { content: [text('Question')] } },
     { seq: 9, type: 'user/message', data: { content: [text('injected')], source: { kind: 'context' } } },
@@ -80,7 +125,7 @@ test('history pairs DSH tool results within each turn and limits text and argume
     result(14, 10, 'a', [hidden, text(long)]),
     ...metaTools.flatMap((name, i) => [call(15 + 2 * i, 10, name, name, '{}'),
       result(16 + 2 * i, 10, name, [text('private relay output')])]),
-    call(23, 10, 'empty', 'read', '{}'), result(24, 10, 'empty', [hidden]),
+    call(25, 10, 'empty', 'read', '{}'), result(26, 10, 'empty', [hidden]),
     start(464, 11),
     { seq: 465, type: 'assistant/message', data: { turn: 11, message: { content: [hidden, text('Answer')] } } },
     result(466, 11, 'a', [text('unmatched across turns')]),
@@ -111,10 +156,10 @@ test('history pairs DSH tool results within each turn and limits text and argume
 })
 
 test('RPC request codecs are strict and separate root and session scope', () => {
-  const draft = { kind: 'new', title: 'T', packet, attachments: [{ path: 'a' }], attachmentPaths: [] }
+  const draft = { kind: 'new', taskId: 'task', title: 'T', packet, attachments: [{ path: 'a' }], attachmentPaths: [] }
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft }).success, false)
   assert.equal(rpc.getConfig.request.safeParse({ sessionId: 's' }).success, false)
-  assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', title: 'T', packet } }).success, true)
+  assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', taskId: 'task', title: 'T', packet } }).success, true)
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', title: 'T', packet: { ...packet, extra: 1 } } }).success, false)
   assert.equal(rpc.syncToSession.request.safeParse({ sessionId: 's', threadId: '../escape', mode: 'full', deliver: 'draft' }).success, false)
 })

@@ -12,7 +12,7 @@ function directoryUser(db: RelayDatabase, id: string): User | undefined {
     FROM users WHERE id = ?`).get(id)
 }
 
-function summary(db: RelayDatabase, userId: string, taskId: string): V2TaskSummary {
+function summary(db: RelayDatabase, userId: string, taskId: string, visible = visibleTaskIds(db, userId)): V2TaskSummary {
   const row = db.prepare<[string, string], {
     id: string; parentTaskId: string | null; title: string; description: string | null; createdBy: string; createdAt: string; updatedAt: string; localRole: 'admin' | 'member' | null; memberCount: number; threadCount: number
   }>(`
@@ -26,14 +26,15 @@ function summary(db: RelayDatabase, userId: string, taskId: string): V2TaskSumma
   if (!row) throw notFound()
   const role = effectiveTaskRole(db, userId, taskId)
   if (!role) throw notFound()
-  return { ...row, effectiveRole: role }
+  return { ...row, parentTaskId: row.parentTaskId !== null && !visible.has(row.parentTaskId) ? null : row.parentTaskId, effectiveRole: role }
 }
 
 export function listTasks(db: RelayDatabase, userId: string): { tasks: V2TaskSummary[]; truncated: boolean } {
-  const ids = [...visibleTaskIds(db, userId)]
+  const visible = visibleTaskIds(db, userId)
+  const ids = [...visible]
   const rows = db.prepare<string[], { id: string }>(`SELECT id FROM tasks WHERE id IN (${ids.length ? ids.map(() => '?').join(',') : "''"}) ORDER BY updated_at DESC, id`).all(...ids)
   const truncated = rows.length > MAX_VISIBLE_TASKS
-  return { tasks: rows.slice(0, MAX_VISIBLE_TASKS).map(row => summary(db, userId, row.id)), truncated }
+  return { tasks: rows.slice(0, MAX_VISIBLE_TASKS).map(row => summary(db, userId, row.id, visible)), truncated }
 }
 
 
@@ -51,7 +52,7 @@ export function createTask(db: RelayDatabase, actorId: string, input: CreateTask
   db.prepare(`INSERT INTO task_members (task_id, user_id, role, joined_at) VALUES (?, ?, 'admin', ?)`)
     .run(id, actorId, at)
   audit(db, { actorId, action: 'task.created', objectType: 'task', objectId: id, metadata: { parentTaskId } })
-  return summary(db, actorId, id)
+  return summary(db, actorId, id, visibleTaskIds(db, actorId))
 }
 
 export function updateTask(db: RelayDatabase, actorId: string, taskId: string, input: UpdateTask): V2TaskSummary {
@@ -62,7 +63,7 @@ export function updateTask(db: RelayDatabase, actorId: string, taskId: string, i
     .run(input.title ?? null, input.description === undefined ? null : 1, input.description ?? null, at, taskId)
   if (input.description === null) db.prepare('UPDATE tasks SET description = NULL WHERE id = ?').run(taskId)
   audit(db, { actorId, action: 'task.updated', objectType: 'task', objectId: taskId, metadata: { titleUpdated: input.title !== undefined, descriptionUpdated: input.description !== undefined } })
-  return summary(db, actorId, taskId)
+  return summary(db, actorId, taskId, visibleTaskIds(db, actorId))
 }
 
 function members(db: RelayDatabase, taskId: string): V2TaskMember[] {
@@ -115,14 +116,15 @@ export function taskAudit(db: RelayDatabase, actorId: string, taskId: string, qu
 }
 
 export function taskDetail(db: RelayDatabase, actorId: string, taskId: string, threadList: (taskId: string, limit: number) => { threads: unknown[]; truncated: boolean }): V2TaskDetailResponse {
-  if (!canViewTask(db, actorId, taskId)) throw notFound()
-  const task = summary(db, actorId, taskId)
-  const ancestors = [...ancestorsOf(db, taskId)].filter(row => row.depth > 0).reverse().filter(row => canViewTask(db, actorId, row.id)).map(row => {
+  const visible = visibleTaskIds(db, actorId)
+  if (!visible.has(taskId)) throw notFound()
+  const task = summary(db, actorId, taskId, visible)
+  const ancestors = [...ancestorsOf(db, taskId)].filter(row => row.depth > 0).reverse().filter(row => visible.has(row.id)).map(row => {
     const ref = db.prepare<[string], { id: string; parentTaskId: string | null; title: string }>('SELECT id, parent_task_id AS parentTaskId, title FROM tasks WHERE id = ?').get(row.id)
-    return ref!
+    return ref ? { ...ref, parentTaskId: ref.parentTaskId !== null && !visible.has(ref.parentTaskId) ? null : ref.parentTaskId } : ref!
   })
   const children = db.prepare<[string], { id: string }>('SELECT id FROM tasks WHERE parent_task_id = ? ORDER BY updated_at DESC, id').all(taskId)
-    .filter(row => canViewTask(db, actorId, row.id)).map(row => summary(db, actorId, row.id))
+    .filter(row => visible.has(row.id)).map(row => summary(db, actorId, row.id, visible))
   const listed = threadList(taskId, MAX_TASK_DETAIL_THREADS)
   const role = effectiveTaskRole(db, actorId, taskId)
   const capabilities: V2TaskCapabilities = {

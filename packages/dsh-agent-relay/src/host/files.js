@@ -298,7 +298,7 @@ export async function cachedFile(root, api, id, file, signal, token) {
   if (!await statIfPresent(path)) {
     const temp = join(dir, '.download-' + randomUUID())
     try {
-      const response = await api.request('/api/v1/files/' + file.fileId + '/download', { signal, token })
+      const response = await api.request('/api/v2/files/' + file.fileId + '/download', { signal, token })
       if (!matches(file, await digest(response.body, file.sizeBytes, signal, temp))) throw new RelayError('attachment_checksum_mismatch')
       try { await link(temp, path) }
       catch (error) { if (error.code !== 'EEXIST') throw error }

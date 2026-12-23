@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { createApi, RelayError } from './api.js'
 import { Config, originOf } from './contracts.js'
-import { userResponseSchema } from './protocol.js'
+import { v2MeResponseSchema } from './protocol.js'
 
 const normalize = raw => {
   const config = Config.parse(raw ?? {})
@@ -19,7 +19,13 @@ export function createSettings({ raw, getCredentials, reference, getEditor, entr
     const value = await getCredentials()?.describe(reference)
     return { bound: value?.configured === true, writable: value?.writable === true }
   }
-  const me = async (signal, token) => (await api.json('/api/v1/me', userResponseSchema, { signal, token })).user
+  const me = async (signal, token) => {
+    try { return (await api.json('/api/v2/me', v2MeResponseSchema, { signal, token })).user }
+    catch (error) {
+      if (error.code === 'not_found') throw new RelayError('server_upgrade_required')
+      throw error
+    }
+  }
   async function probe(serverUrl, signal) {
     const target = originOf(serverUrl ?? config.serverUrl)
     if (!target) throw new RelayError('invalid_input')
@@ -33,6 +39,7 @@ export function createSettings({ raw, getCredentials, reference, getEditor, entr
     try { return { health, identity: 'ok', user: await me(signal) } }
     catch (error) {
       signal.throwIfAborted()
+      if (error.code === 'server_upgrade_required') return { health, identity: 'server_upgrade_required' }
       return { health, identity: error.code === 'authorization_required' ? 'unauthorized' : 'unavailable' }
     }
   }
