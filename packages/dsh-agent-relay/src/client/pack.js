@@ -1,3 +1,10 @@
+const audienceReasonLabels = {
+  membership: '议题直属成员已变更',
+  mounts: '议题所属任务已变更',
+  recipients: '任务可见范围已变更',
+  members: '议题成员已变更',
+}
+
 function splitRows(source, divider, map) {
   return lines(source).map(line => {
     const offset = line.indexOf(divider)
@@ -142,11 +149,13 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
   const readOnlyThreads = allThreads.filter(thread => !thread.capabilities.canAppendHandoff)
   const orderedTasks = orderTasksDfs(data?.tasks ?? [])
   const selectedThread = writableThreads.find(thread => thread.id === draft.threadId) ?? allThreads.find(thread => thread.id === draft.threadId)
+  const directMemberIds = new Set((selectedThread?.members ?? []).map(member => member.userId))
   const validUsers = draft.kind === 'new' ? (data?.users ?? []).filter(user => user.id !== currentUserId) :
     (selectedThread?.members ?? []).map(member => data?.users?.find(user => user.id === member.userId) ?? member.user)
       .concat(selectedThread?.discussionMode === 'open' ? (selectedThread.viewers ?? []) : [])
       .filter(user => user && user.id !== currentUserId)
   const users = [...new Map(validUsers.map(user => [user.id, user])).values()]
+  const appendAutoJoin = draft.kind === 'append' && selectedThread?.discussionMode === 'open' && !directMemberIds.has(currentUserId)
   React.useEffect(() => {
     if (!data) return
     const visibleTasks = data.tasks ?? []
@@ -181,22 +190,25 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     setAudienceConflict(null)
     setPreview(null)
     job.run(signal => {
-      const excerpts = Object.values(pick).filter(item => item.content.trim())
-      const cleanRefs = refs.map(item => Object.fromEntries(Object.entries(item).filter(([, value]) => value.trim())))
-      const optional = { excerpts, refs: cleanRefs, locked: lines(draft.locked), openAssumptions: lines(draft.assumptions),
-        ruledOut: splitRows(draft.ruledOut, '|', (option, rejectedBecause) => ({ option, rejectedBecause })),
-        supersedes: splitRows(draft.supersedes, '|', (seq, whatChanged) => ({ targetSeq: Number(seq.replace(/^#/, '')), whatChanged })),
+      const excerpts = Object.values(current.pick).filter(item => item.content.trim())
+      const cleanRefs = current.refs.map(item => Object.fromEntries(Object.entries(item).filter(([, value]) => value.trim())))
+      const optional = { excerpts, refs: cleanRefs, locked: lines(current.locked), openAssumptions: lines(current.assumptions),
+        ruledOut: splitRows(current.ruledOut, '|', (option, rejectedBecause) => ({ option, rejectedBecause })),
+        supersedes: splitRows(current.supersedes, '|', (seq, whatChanged) => ({ targetSeq: Number(seq.replace(/^#/, '')), whatChanged })),
       }
-      const packet = { schemaVersion: 1, conclusion: draft.conclusion,
+      const targetThread = current.kind === 'append' ? writableThreads.find(thread => thread.id === current.threadId) : undefined
+      const allowedSet = current.kind === 'new' ? new Set((data?.users ?? []).map(user => user.id)) :
+        targetThread ? new Set(effectiveRecipientIds(targetThread)) : new Set()
+      const validMembers = current.members.filter(id => id !== currentUserId && allowedSet.has(id))
+      const packet = { schemaVersion: 1, conclusion: current.conclusion,
         ...Object.fromEntries(Object.entries(optional).filter(([, entries]) => entries.length > 0)),
-        ...(draft.ask.trim() ? { ask: [{ text: draft.ask, toUserIds: draft.members }] } : {}),
+        ...(current.ask.trim() ? { ask: [{ text: current.ask, toUserIds: validMembers }] } : {}),
       }
-      const validMembers = users.filter(user => draft.members.includes(user.id)).map(user => user.id)
-      const destination = draft.kind === 'new' ? { kind: 'new', taskId: draft.taskId, title: draft.title, memberIds: validMembers,
-        discussionMode: draft.discussionMode ?? 'private' } :
-        { kind: 'append', threadId: draft.threadId, mentions: validMembers,
-          expectedRecipientIds: effectiveRecipientIds(selectedThread), expectedMembershipRevision: selectedThread.membershipRevision,
-          expectedMountRevision: selectedThread.mountRevision }
+      const destination = current.kind === 'new' ? { kind: 'new', taskId: current.taskId, title: current.title, memberIds: validMembers,
+        discussionMode: current.discussionMode ?? 'private' } :
+        { kind: 'append', threadId: current.threadId, mentions: validMembers,
+          ...(targetThread ? { expectedRecipientIds: effectiveRecipientIds(targetThread),
+            expectedMembershipRevision: targetThread.membershipRevision, expectedMountRevision: targetThread.mountRevision } : {}) }
       const files = current.attachments.map((item, index) => ({ path: item.path,
         replacesFileId: targetFor(item, index) || undefined, note: item.note?.trim() || undefined }))
       return services.call('prepareHandoff', { sessionId, draft: { ...destination, packet, attachments: files } }, signal)
@@ -216,7 +228,10 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
       if (result.outcome === 'conflict') {
         if (result.code === 'audience_changed') {
           setAudienceConflict({ ...result.audienceConflict, createdThreadId: result.createdThreadId })
-          if (result.createdThreadId) patch({ kind: 'append', threadId: result.createdThreadId, members: [] })
+          if (result.createdThreadId) {
+            patch({ kind: 'append', threadId: result.createdThreadId, members: [] })
+            setPreview(prev => prev ? { ...prev, draft: services.draftFor(sessionId) } : prev)
+          }
         } else setConflict({ ...result.conflict, draft })
         services.refresh()
         return
@@ -226,16 +241,21 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     }, () => setPreview(null))
   }
   const back = () => { setPreview(null); setConflict(null); setAudienceConflict(null) }
-  if (preview) return h('section', { className: 'ar-card', 'aria-label': '交接确认' },
-    h('h3', null, '确认交接到「' + preview.title + '」'),
-    pill(preview.discussionMode === 'open' ? '开放讨论' : '私密讨论', preview.discussionMode === 'open' ? 'open' : 'private'),
-    h('p', null, '所属任务：' + (preview.tasks.map(task => task.title).join('、') || '无') + (preview.hasHiddenTasks ? ' · 另有未展示任务' : '')),
-    h('p', null, '直属成员：' + (preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
-    h('p', null, '任务只读可见：' + (preview.viewers?.length ? preview.viewers.map(user => user.displayName).join('、') : preview.taskScopeNotice || '无')),
+  if (preview) return h('section', { className: 'ar-card ar-preview-card', 'aria-label': '交接确认' },
+    h('div', { className: 'ar-preview-head' },
+      h('h3', null, '确认交接到「' + preview.title + '」'),
+      pill(preview.discussionMode === 'open' ? '开放讨论' : '私密讨论', preview.discussionMode === 'open' ? 'open' : 'private')),
+    h('div', { className: 'ar-preview-meta' },
+      h('div', { className: 'ar-preview-row' }, h('span', null, '所属任务'),
+        h('span', null, (preview.tasks.map(task => task.title).join('、') || '无') + (preview.hasHiddenTasks ? ' · 另有未展示任务' : ''))),
+      h('div', { className: 'ar-preview-row' }, h('span', null, '直属成员'),
+        h('span', null, preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
+      h('div', { className: 'ar-preview-row' }, h('span', null, '任务只读可见'),
+        h('span', null, preview.viewers?.length ? preview.viewers.map(user => user.displayName).join('、') : preview.taskScopeNotice || '无'))),
     preview.willAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '确认发送后将自动加入本议题直属成员') : null,
     h('pre', null, preview.conclusion),
-    h('p', null, '摘录 ' + preview.excerptsCount + ' 条，附件 ' + preview.attachments.length + ' 个 · ' +
-      formatBytes(preview.totalAttachmentBytes) + '。确认在 5 分钟内有效。'),
+    h('p', { className: 'ar-meta' }, '摘录 ' + preview.excerptsCount + ' 条 · 附件 ' + preview.attachments.length + ' 个（' +
+      formatBytes(preview.totalAttachmentBytes) + '）· 确认 5 分钟内有效'),
     preview.attachments.map((file, index) => h('div', { key: index, className: 'ar-file' },
       h('strong', null, file.filename), ' · ' + formatBytes(file.sizeBytes) + ' · SHA-256 ' + file.sha256.slice(0, 12),
       h('p', null, file.replacesLabel ? '替换 ' + file.replacesLabel : '新文件', file.note && ' · ' + file.note),
@@ -244,10 +264,10 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     nodeSection('本次摘录', Object.values(pick).filter(item => item.content.trim()).map(item =>
       h('details', null, h('summary', null, item.label + ' · ' + provenance[item.speaker]), h('pre', null, item.content)))),
     nodeSection('未复制路径引用', preview.refs.map(refText)), notice(preview.privacyNotice), notice(job.error, true),
-    audience ? h('div', { role: 'alert' },
-      h('p', null, '议题成员或任务范围已变更，请重新核对接收范围。' + (audience.reason ? ' 原因：' + audience.reason : '')),
+    audience ? h('div', { className: 'ar-alert-box', role: 'alert' },
+      h('p', null, (audienceReasonLabels[audience.reason] ?? '议题成员或任务范围已变更') + '，请重新核对接收范围。'),
       button('重新预览核对', () => prepare(services.draftFor(sessionId)), { disabled: job.busy })) : null,
-    validation ? h('div', { role: 'alert' },
+    validation ? h('div', { className: 'ar-alert-box', role: 'alert' },
       h('p', null, preview.attachments[validation.attachmentIndex].filename + ' 已有更新，请核对后重新预览。'),
       button('基于最新 v' + validation.currentTip.versionNo + ' 重新预览为 v' + (validation.currentTip.versionNo + 1),
         () => retry(validation.currentTip.fileId), { disabled: job.busy }),
@@ -293,11 +313,13 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
           placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }),
         h('div', { className: 'ar-mode-row' }, h('span', null, '讨论模式'), h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
           button('私密讨论', () => edit('discussionMode', 'private'), { 'aria-pressed': draft.discussionMode !== 'open' }),
-          button('开放讨论', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' })),
-          h('span', { className: 'ar-muted' }, draft.discussionMode === 'open' ? '任务可见成员可回复并自动加入。' : '任务上级成员只读可见。'))) :
-        h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
-          h('option', { value: '' }, '选择议题'), writableThreads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)),
-          readOnlyThreads.length ? h('optgroup', { label: '仅任务只读（不可交接）' }, readOnlyThreads.map(thread => h('option', { key: thread.id, value: thread.id, disabled: true }, thread.title))) : null)),
+          button('开放讨论', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' }))),
+        h('p', { className: 'ar-mode-help' }, draft.discussionMode === 'open' ? '开放：任务可见成员可回复并自动加入。' : '私密：任务成员仅只读可见。')) :
+        h(React.Fragment, null,
+          h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
+            h('option', { value: '' }, '选择议题'), writableThreads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)),
+            readOnlyThreads.length ? h('optgroup', { label: '仅任务只读（不可交接）' }, readOnlyThreads.map(thread => h('option', { key: thread.id, value: thread.id, disabled: true }, thread.title))) : null),
+          appendAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '开放讨论 · 确认发送后将自动加入本议题直属成员') : null)),
     h('section', { className: 'ar-attachments' + (dragging ? ' ar-dragging' : ''), 'aria-label': '待发附件' },
       h('div', { className: 'ar-toolbar' }, h('h3', null, '待发附件'),
         pill('已选 ' + attachments.length + ' 件 · ' + (tray.loading ? '校验中' : formatBytes(total)) + ' / 100 MiB', 'size')),
@@ -346,8 +368,9 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
       h('strong', null, draft.kind === 'new' ? '邀请同事' : '提及同事'),
       users.map(user => {
         const active = draft.members.includes(user.id)
-        return button(user.displayName, () => edit('members', active ? draft.members.filter(id => id !== user.id) : [...draft.members, user.id]),
-          { key: user.id, title: '@' + user.username, 'aria-pressed': active, className: 'ar-chip' })
+        const isViewer = draft.kind === 'append' && !directMemberIds.has(user.id)
+        return button(user.displayName + (isViewer ? ' · 任务' : ''), () => edit('members', active ? draft.members.filter(id => id !== user.id) : [...draft.members, user.id]),
+          { key: user.id, title: '@' + user.username + (isViewer ? '（任务可见）' : ''), 'aria-pressed': active, className: 'ar-chip' })
       })) : null,
     h('details', { open: !!draft.ask.trim() }, h('summary', null, '请同事处理（可选）' + (draft.ask.trim() ? ' · 已填写' : '')),
       h('textarea', { rows: 2, value: draft.ask, 'aria-label': '请同事处理', onChange: e => edit('ask', e.target.value) })),

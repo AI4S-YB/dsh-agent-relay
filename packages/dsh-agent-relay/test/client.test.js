@@ -3,6 +3,164 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
+test('incompatible servers stop sync polling and render upgrade guidance', async () => {
+  const source = await Promise.all(['shared', 'center'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const calls = []
+  const React = { useCallback: callback => callback, useSyncExternalStore: (subscribe, read) => { subscribe(() => {}); return read() },
+    useRef: current => ({ current }), useState: value => [value, () => {}], useEffect() {} }
+  const mounted = { getSnapshot: () => 'session', subscribe: () => () => {} }
+  const services = runInNewContext(source[0] + '\n;createClientServices', {
+    AbortController, AbortSignal, React, clearTimeout, setTimeout: () => 0, document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: { addEventListener() {}, removeEventListener() {} }, h() {},
+  })({ sidebarRight: { mounted }, sessions: { list: mounted }, effect() {}, on() {},
+    connection: { rpc: { call: async (_base, method) => {
+      calls.push(method)
+      return { ok: true, value: method === 'status' ? { configured: true, incompatibleServer: true, user: { id: 'u' } } : {} }
+    } } } })
+  services.usePoll('session')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['agentRelay/status'])
+
+  const render = (value, extra = {}) => {
+    const h = (type, props, ...children) => ({ type, props, children })
+    const text = node => Array.isArray(node) ? node.map(text).join(' ') : node && typeof node === 'object' ? text(node.children) : String(node ?? '')
+    const ReactView = { ...React, useLayoutEffect() {}, useReducer: () => [0, () => {}], useState: initial => [initial, () => {}] }
+    const output = runInNewContext(source.join('\n') + '\n;({ CenterAccount: typeof CenterAccount === "function" ? CenterAccount : undefined })', {
+      AbortController, AbortSignal, React: ReactView, clearTimeout, setTimeout: () => 0, document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+      window: { addEventListener() {}, removeEventListener() {} }, h,
+    }).CenterAccount
+    return text(output({ services: { usePoll: () => value, useVersion: () => 0, useDraft: () => ({ attachments: [], refs: [] }),
+      useDismissedProgress: () => 0, useSessions: () => ({ ids: [], byId: {} }), call: async () => ({}), refresh() {}, refreshPolls() {}, ...extra },
+      ctx: {}, sessionId: 'session', useTabInfo: () => ({ tab: { visible: true } }), summary: value }))
+  }
+  assert.match(render({ incompatibleServer: true }), /服务端版本过低，请先将 Agent Relay 服务端升级到 0\.4\.0\+（支持 v2 协议）/)
+})
+
+test('SettingsForm shows the v2 server upgrade message', async () => {
+  const source = await Promise.all(['shared', 'settings'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const h = (type, props, ...children) => ({ type, props, children })
+  const text = node => Array.isArray(node) ? node.map(text).join(' ') : node && typeof node === 'object' ? text(node.children) : String(node ?? '')
+  const React = { useRef: current => ({ current }), useState: value => [value, () => {}], useEffect() {} }
+  const SettingsForm = runInNewContext(source.join('\n') + '\nSettingsForm', { React, h }).bind(null)
+  const output = SettingsForm({ initial: { config: { serverUrl: 'http://relay', filesRoot: '/tmp/files', pollIntervalSeconds: 15 },
+    fingerprint: 'fingerprint', editable: true, credential: { bound: true, writable: true },
+    identity: 'server_upgrade_required', health: 'ok' }, services: {}, refresh() {} })
+  assert.match(text(output), /服务可达，但服务端版本过低（不支持 v2 协议），请先升级服务端。/)
+})
+
+test('ThreadDetail enforces viewer capabilities, admin status controls, owner mode controls, and viewer mention names', async () => {
+  const source = await Promise.all(['shared', 'center'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const nodes = []
+  const h = (type, props, ...children) => {
+    if (typeof type === 'function') return type(props)
+    const node = { type, props, children }
+    nodes.push(node)
+    return node
+  }
+  const React = { useRef: current => ({ current }), useState: value => [value, () => {}], useEffect() {},
+    useCallback: callback => callback }
+  const viewer = { id: 'usr_viewer', displayName: 'Smoke B', username: 'smoke_b' }
+  const baseThread = { id: 'thread', title: 'Read only', status: 'open', discussionMode: 'private', membershipRevision: 1, mountRevision: 1,
+    latestSeq: 1, members: [{ userId: 'usr_owner', role: 'owner', user: { id: 'usr_owner', displayName: 'Smoke A', username: 'smoke_a' } }],
+    viewers: [viewer], tasks: [{ taskId: 'task', title: 'Child', path: [{ id: 'task', title: 'Child' }] }], hasHiddenTasks: false,
+    capabilities: { canView: true, canReply: false, canAppendHandoff: false, canUpload: false, canReplaceFile: false,
+      canManageMembers: false, canManageMounts: false, canEditTitle: false, canChangeStatus: false, canTransferOwner: false, canChangeMode: false },
+    liveState: { activeLocked: [], activeOpenAssumptions: [], ruledOut: [], latestConclusion: 'Conclusion', latestHandoffSeq: 1 },
+  }
+  const render = thread => {
+    nodes.length = 0
+    let useRequestCalls = 0
+    const context = runInNewContext(source.join('\n') + `\nuseRequest = (_load, key) => key === 'thread' ? { data: { thread: ${JSON.stringify(thread)}, nodes: [{ id: 'node', kind: 'handoff', seq: 1, author: ${JSON.stringify(thread.members[0].user)}, createdAt: '2024-01-01T00:00:00.000Z', mentions: ['usr_viewer'], packet: { conclusion: 'Hello' }, files: [] }], syncedSeq: 1, readerId: 'usr_viewer', files: [] } } : { data: [] }\n;({ ThreadDetail, NodeStream })`, {
+      React, h, AbortController, AbortSignal, document: { hidden: true }, crypto: { getRandomValues() {} },
+    })
+    const detail = context.ThreadDetail({ services: { call: async () => ({}), useSessions: () => ({ ids: [], byId: {} }), files: async () => [], saved: new Map(),
+      refresh() {}, useVersion: () => useRequestCalls++ }, ctx: { sessions: { create: async () => 'new' }, uiWorkspace: { openSession() {} } },
+      sessionId: 'session', inputActions: {}, threadId: 'thread', accountId: 'usr_viewer', users: [viewer], revision: 0,
+      visible: true, onRead() {}, onChanged() {}, onBack() {}, onReplace() {} })
+    const text = value => Array.isArray(value) ? value.map(text).join(' ') : value && typeof value === 'object' ? text(value.children) : String(value ?? '')
+    return { detail, text }
+  }
+  const readOnly = render(baseThread)
+  assert.match(readOnly.text(readOnly.detail), /仅只读|当前通过任务只读可见/)
+  assert.doesNotMatch(readOnly.text(readOnly.detail), /轻回复|发新版/)
+  assert.match(readOnly.text(readOnly.detail), /Smoke B/)
+  assert.doesNotMatch(readOnly.text(readOnly.detail), /usr_viewer/)
+
+  const admin = render({ ...baseThread, capabilities: { ...baseThread.capabilities, canReply: true, canChangeStatus: true } })
+  assert.match(admin.text(admin.detail), /结束议题/)
+  assert.equal(nodes.some(node => node.props?.className === 'ar-mode-row'), false)
+  const owner = render({ ...baseThread, capabilities: { ...baseThread.capabilities, canReply: true, canChangeMode: true } })
+  assert.match(owner.text(owner.detail), /讨论模式.*私密讨论.*开放讨论/)
+})
+
+test('Pack prunes stale viewer members and keeps audience conflict recovery on created threads', async () => {
+  const source = await Promise.all(['shared', 'center', 'pack'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  let draft = { kind: 'append', threadId: 'thread', title: '', taskId: '', discussionMode: 'private', conclusion: 'Draft', members: ['viewer', 'member'], attachments: [], refs: [], locked: '', assumptions: '', ruledOut: '', supersedes: '', ask: '', pick: {} }
+  const thread = { id: 'thread', title: 'Thread', status: 'open', discussionMode: 'private', membershipRevision: 1, mountRevision: 1,
+    members: [{ userId: 'member', user: { id: 'member', displayName: 'Member', username: 'member' } }], viewers: [{ id: 'viewer', displayName: 'Viewer', username: 'viewer' }],
+    capabilities: { canAppendHandoff: true }, tasks: [], hasHiddenTasks: false }
+  const createdThread = { ...thread, id: 'created' }
+  const calls = []
+  const services = { useDraft: () => draft, useVersion: () => 0, useSessions: () => ({ ids: [], byId: {} }), files: async () => [], saved: new Map(), discard() {}, enqueue() {},
+    draftFor: () => draft, editDraft(_id, changes) { draft = changes ? { ...draft, ...changes } : draft }, refresh() {},
+    call: async (method, request) => { calls.push([method, request]); return method === 'prepareHandoff' ? { confirmationCode: 'code', preview: {
+      title: 'Thread', discussionMode: 'private', tasks: [], hasHiddenTasks: false, recipients: [], viewers: [], taskScopeNotice: 'none',
+      conclusion: 'Draft', excerptsCount: 0, attachments: [], refs: [], totalAttachmentBytes: 0,
+    } } : { outcome: 'conflict', code: 'audience_changed', createdThreadId: 'created', audienceConflict: { reason: 'members' } } },
+  }
+  let state = []
+  let index = 0
+  const React = { useState(initial) { const slot = index++; if (!(slot in state)) state[slot] = initial; return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value }] },
+    useRef: current => ({ current }), useEffect(callback) { callback() } }
+  const buttons = []
+  const forms = []
+  const h = (type, props, ...children) => {
+    if (typeof type === 'function') return type(props)
+    const node = { type, props, children }
+    if (type === 'button') buttons.push(node)
+    if (type === 'form') forms.push(node)
+    return node
+  }
+  const render = () => { index = 0; buttons.length = 0; forms.length = 0; return runInNewContext(source.join('\n') + '\nuseRequest = () => ({ data: { files: [], turns: [] } }); Pack', { React, h, AbortController, AbortSignal, clearTimeout, setTimeout: () => 0, btoa: () => '' }).call(null, { services, sessionId: 'session', currentUserId: 'self', data: { threads: [thread, createdThread], tasks: [{ id: 'task', parentTaskId: null, title: 'Task' }], users: [] } }) }
+  render()
+  assert.deepEqual(draft.members, ['member'])
+  draft = { ...draft, kind: 'new', taskId: 'task', title: 'New', members: [], conclusion: 'Draft' }
+  render()
+  forms.at(-1).props.onSubmit({ preventDefault() {} })
+  await new Promise(resolve => setImmediate(resolve))
+  render()
+  buttons.find(button => button.children[0] === '确认发送').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  render()
+  assert.match(buttons.map(button => button.children[0]).join(' '), /重新预览核对/)
+  assert.deepEqual([draft.kind, draft.threadId], ['append', 'created'])
+  buttons.find(button => button.children[0] === '重新预览核对').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.at(-1)[1].draft.kind, 'append')
+  assert.equal(calls.at(-1)[1].draft.threadId, 'created')
+})
+
+test('toolView renders automatic open-discussion membership', async () => {
+  const source = await Promise.all(['shared', 'entry'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const h = (type, props, ...children) => ({ type, props, children })
+  const text = node => Array.isArray(node) ? node.map(text).join(' ') : node && typeof node === 'object' ? text(node.children) : String(node ?? '')
+  const React = { useRef: current => ({ current }), useState: value => [value, () => {}], useEffect() {} }
+  const toolView = (() => {
+    let component
+    const mounted = { getSnapshot: () => undefined, subscribe: () => () => {} }
+    const ctx = {
+      sidebarRight: { mounted, openTab() {} }, sidebarRightTabs: { register() {} },
+      sessions: { list: mounted },
+      connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+      slots: { inject(name, register) { if (name === 'tool.call.toolview') register() }, register(spec, value) { if (spec.key === 'relay_send_handoff') component = value } },
+      effect(callback) { callback() }, on() {}, inject(_names, callback) { callback({}) },
+    }
+    runInNewContext(source.join('\n') + '\nClient.apply(ctx)', { React, h, ctx, AbortController, AbortSignal, clearTimeout, setTimeout: () => 0,
+      document: { hidden: true, addEventListener() {}, removeEventListener() {} }, window: { addEventListener() {}, removeEventListener() {} } })
+    return component
+  })()
+  assert.match(text(toolView({ phase: 'result', block: { meta: { title: 'Open', seq: 2, threadId: 'thread', autoJoined: true } } })), /已自动加入议题/)
+})
 test('client keeps draft trays separate and only acknowledges successful composer insertions', async () => {
   const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
   const calls = []
