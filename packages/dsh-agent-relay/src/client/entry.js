@@ -71,7 +71,8 @@ const Client = {
         }
         return h('article', { className: 'ar-card' }, styles, h('h3', null, label),
           notice(phase !== 'result' ? '处理中…' : failed ? '操作失败。请核对连接、权限或附件。' :
-            record?.title ? '「' + record.title + '」 #' + record.seq + (record.attachments === undefined ? '' : ' · 附件 ' + record.attachments + ' 个') : '操作完成。', failed),
+          record?.title ? '「' + record.title + '」 #' + record.seq + (record.attachments === undefined ? '' : ' · 附件 ' + record.attachments + ' 个') +
+              (record.autoJoined === true ? ' · 已自动加入议题' : '') : '操作完成。', failed),
           record?.threadId ? button('在消息中心查看', () => services.open(sessionId, record.threadId)) : null)
       }
     }

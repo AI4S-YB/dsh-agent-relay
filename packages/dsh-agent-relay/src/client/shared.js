@@ -8,7 +8,9 @@ const errors = {
   private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
   invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',
   credential_missing: '请在插件配置中绑定个人令牌。', authorization_required: '令牌已失效或没有权限。',
-  forbidden: '只有议题发起人可以更改议题状态。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
+  forbidden: '当前账号没有执行该操作的权限。', server_upgrade_required: '服务端版本过低，请先将 Agent Relay 服务端升级到 0.4.0+（支持 v2 协议）。',
+  read_only_thread: '当前议题仅只读可见，暂不可执行该操作。', invalid_task: '所属任务不可见或已失效。', not_found: '议题或任务不存在，或当前账号已失去访问权限。',
+  last_thread_mount: '议题至少需要保留一个任务范围。', task_mount_antichain_conflict: '任务范围存在包含关系冲突。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
   owner_required: '需要本机所有者权限。', session_not_accessible: '请打开可访问的会话。',
   server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
   configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
@@ -160,7 +162,8 @@ const styles = h('style', null, `
   .ar-file{padding-block:8px;border-bottom:1px solid var(--ar-border)}
   .ar-file .ar-meta{margin-block:4px}
   .ar-file .ar-pill-file,.ar-file .ar-size{color:inherit;font-size:12px}
-  .ar-panel .ar-file button{min-width:44px;min-height:44px;padding-inline:7px}
+  .ar-panel .ar-file button{min-height:28px;min-width:auto;padding:3px 9px;font-size:12px}
+  @media (pointer:coarse){.ar-panel .ar-file button{min-width:44px;min-height:44px}}
   .ar-node-file{padding-block:5px;border-top:1px solid var(--ar-border);border-bottom:0}
   .ar-node-file > .ar-row{margin-block-end:3px}
   .ar-section{margin-block:6px}
@@ -216,6 +219,18 @@ const styles = h('style', null, `
     .ar-pack .ar-workspace button,.ar-pack .ar-file-head button,.ar-tree-row,.ar-tree-tools label{min-height:44px}
     .ar-pack .ar-file-head button{min-width:44px}
   }
+  .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
+  .ar-pill-task,.ar-pill-open,.ar-pill-private,.ar-pill-readonly,.ar-pill-viewer,.ar-pill-member{border-radius:999px;padding:1px 7px}
+  .ar-pill-task{color:var(--ar-accent-ink,#17573e);background:var(--ar-accent-soft,color-mix(in srgb,currentColor 8%,transparent));border:1px solid color-mix(in srgb,currentColor 20%,transparent);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ar-pill-open{color:light-dark(#0f766e,#7ee7d8);background:color-mix(in srgb,currentColor 12%,transparent)}
+  .ar-pill-private{background:color-mix(in srgb,currentColor 7%,transparent)}
+  .ar-pill-readonly{color:light-dark(#5b6570,#c2cbd4);background:color-mix(in srgb,currentColor 10%,transparent)}
+  .ar-pill-member{background:color-mix(in srgb,currentColor 7%,transparent)}
+  .ar-pill-viewer{border:1px dashed var(--ar-border);background:transparent;color:var(--ar-muted)}
+  .ar-viewers-disclosure{display:inline-block}
+  .ar-autojoin-hint,.ar-readonly-notice{padding:6px 8px;border-inline-start:2px solid var(--ar-brand,#1f5c43);background:color-mix(in srgb,var(--ar-brand,#1f5c43) 8%,transparent);color:var(--ar-muted)}
+  .ar-mode-row,.ar-task-mounts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .ar-task-mounts{margin-block:2px}
   .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
   @media (pointer:coarse){
     .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
@@ -295,6 +310,42 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
     notice(job.error, true))
 }
 
+function orderTasksDfs(tasks) {
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const children = new Map()
+  const roots = []
+  for (const task of tasks) {
+    if (task.parentTaskId === null || !byId.has(task.parentTaskId)) roots.push(task)
+    else (children.get(task.parentTaskId) ?? (children.set(task.parentTaskId, []), children.get(task.parentTaskId))).push(task)
+  }
+  const ordered = []
+  const visited = new Set()
+  function visit(task, depth) {
+    if (visited.has(task.id)) return
+    visited.add(task.id)
+    ordered.push({ task, depth, label: depth === 0 ? task.title : '　'.repeat(depth - 1) + '└ ' + task.title })
+    for (const child of children.get(task.id) ?? []) visit(child, depth + 1)
+  }
+  for (const task of roots) visit(task, 0)
+  for (const task of tasks) visit(task, 0)
+  return ordered
+}
+
+function visibleSubtreeIds(tasks, rootTaskId) {
+  const byParent = new Map()
+  for (const task of tasks) (byParent.get(task.parentTaskId) ?? (byParent.set(task.parentTaskId, []), byParent.get(task.parentTaskId))).push(task.id)
+  const visible = new Set([rootTaskId])
+  const pending = [rootTaskId]
+  while (pending.length) for (const id of byParent.get(pending.pop()) ?? []) if (!visible.has(id)) {
+    visible.add(id)
+    pending.push(id)
+  }
+  return visible
+}
+
+function effectiveRecipientIds(thread) {
+  return [...new Set([...thread.members.map(member => member.userId), ...(thread.viewers ?? []).map(viewer => viewer.id)])].sort()
+}
 function createClientServices(ctx) {
   const lifetime = new AbortController()
   let version = 0
@@ -331,7 +382,7 @@ function createClientServices(ctx) {
     for (const listener of progressListeners) listener()
   }
   const draftListeners = new Set()
-  const initial = { kind: 'new', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
+  const initial = { kind: 'new', taskId: '', discussionMode: 'private', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
     locked: '', assumptions: '', ruledOut: '', supersedes: '', ask: '', pick: {} }
   const draftFor = id => drafts.get(id) ?? initial
   function subscribeDraft(listener) {
@@ -500,6 +551,10 @@ function createClientServices(ctx) {
       if (!status || (status.configured && !status.user)) status = await call('status', { sessionId }, abort.signal)
       abort.signal.throwIfAborted()
       state.status = status
+      if (status.incompatibleServer === true) {
+        if (!abort.signal.aborted) state.value = status
+        return
+      }
       const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
       if (!abort.signal.aborted) state.value = { ...state.status, ...summary }
     } catch (error) {
@@ -510,7 +565,7 @@ function createClientServices(ctx) {
       state.pending = null
       for (const listener of state.listeners) listener()
       clearTimeout(state.timer)
-      if (!lifetime.signal.aborted && state.listeners.size && !document.hidden) state.timer = setTimeout(() => poll(sessionId, state),
+      if (!lifetime.signal.aborted && state.listeners.size && !document.hidden && !state.status?.incompatibleServer) state.timer = setTimeout(() => poll(sessionId, state),
         1000 * (state.status?.pollIntervalSeconds ?? 15))
     }
   }

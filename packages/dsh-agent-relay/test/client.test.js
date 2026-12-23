@@ -381,3 +381,30 @@ test('Pack toggles files, refs, local chunks and colleagues without loading coll
   assert.equal(calls.at(-1).method, 'agentRelay/discardBrowserFile')
   assert.equal(draft().attachments.length, 0)
 })
+
+test('client task helpers keep hidden parents visible and stop cycles', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const helpers = runInNewContext(source + '\n;({ orderTasksDfs, visibleSubtreeIds, effectiveRecipientIds })', { h() {} })
+  const tasks = [
+    { id: 'child', parentTaskId: 'missing', title: 'Child' },
+    { id: 'root', parentTaskId: null, title: 'Root' },
+    { id: 'loop-a', parentTaskId: 'loop-b', title: 'A' },
+    { id: 'loop-b', parentTaskId: 'loop-a', title: 'B' },
+  ]
+  const ordered = helpers.orderTasksDfs(tasks)
+  assert.deepEqual(Array.from(ordered, row => row.task.id), ['child', 'root', 'loop-a', 'loop-b'])
+  assert.equal(ordered.find(row => row.task.id === 'loop-b').depth, 1)
+  assert.deepEqual(Array.from(helpers.visibleSubtreeIds(tasks, 'loop-a')).sort(), ['loop-a', 'loop-b'])
+  assert.deepEqual(Array.from(helpers.effectiveRecipientIds({ members: [{ userId: 'z' }, { userId: 'a' }], viewers: [{ id: 'z' }, { id: 'b' }] })), ['a', 'b', 'z'])
+})
+
+test('client call preserves conflict RPC values', async () => {
+  const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
+  const { createClientServices } = runInNewContext(source + '\n;({ createClientServices })', {
+    AbortController, AbortSignal, React: { useSyncExternalStore() {} }, document: { hidden: true }, window: {}, h() {},
+  })
+  const services = createClientServices({ sidebarRight: { mounted: {} }, sessions: {}, effect() {}, on() {},
+    connection: { rpc: { call: async () => ({ ok: true, value: { outcome: 'conflict', code: 'audience_changed' } }) } } })
+  assert.deepEqual(await services.call('commitHandoff', { sessionId: 's' }, AbortSignal.timeout(1000)),
+    { outcome: 'conflict', code: 'audience_changed' })
+})

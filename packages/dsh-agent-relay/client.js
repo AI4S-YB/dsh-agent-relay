@@ -16,7 +16,9 @@ window.__ModuleLoader__.load({
       private_root_in_workspace: '请将插件的私有文件目录设置在当前工作区外。',
       invalid_attachment: '目标版本不可用，请检查议题和文件。', version_conflict: '已有新版本，请重新预览。',
       credential_missing: '请在插件配置中绑定个人令牌。', authorization_required: '令牌已失效或没有权限。',
-      forbidden: '只有议题发起人可以更改议题状态。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
+      forbidden: '当前账号没有执行该操作的权限。', server_upgrade_required: '服务端版本过低，请先将 Agent Relay 服务端升级到 0.4.0+（支持 v2 协议）。',
+      read_only_thread: '当前议题仅只读可见，暂不可执行该操作。', invalid_task: '所属任务不可见或已失效。', not_found: '议题或任务不存在，或当前账号已失去访问权限。',
+      last_thread_mount: '议题至少需要保留一个任务范围。', task_mount_antichain_conflict: '任务范围存在包含关系冲突。', thread_archived: '议题已归档。请由发起人重新开启后再发送。',
       owner_required: '需要本机所有者权限。', session_not_accessible: '请打开可访问的会话。',
       server_unavailable: '消息中心暂不可达。', confirmation_expired: '确认已过期。请重新预览。',
       configuration_conflict: '配置已更新。请刷新后重试。', attachment_unreadable: '附件路径不可读或文件已变化。',
@@ -168,7 +170,8 @@ window.__ModuleLoader__.load({
       .ar-file{padding-block:8px;border-bottom:1px solid var(--ar-border)}
       .ar-file .ar-meta{margin-block:4px}
       .ar-file .ar-pill-file,.ar-file .ar-size{color:inherit;font-size:12px}
-      .ar-panel .ar-file button{min-width:44px;min-height:44px;padding-inline:7px}
+      .ar-panel .ar-file button{min-height:28px;min-width:auto;padding:3px 9px;font-size:12px}
+      @media (pointer:coarse){.ar-panel .ar-file button{min-width:44px;min-height:44px}}
       .ar-node-file{padding-block:5px;border-top:1px solid var(--ar-border);border-bottom:0}
       .ar-node-file > .ar-row{margin-block-end:3px}
       .ar-section{margin-block:6px}
@@ -224,6 +227,18 @@ window.__ModuleLoader__.load({
         .ar-pack .ar-workspace button,.ar-pack .ar-file-head button,.ar-tree-row,.ar-tree-tools label{min-height:44px}
         .ar-pack .ar-file-head button{min-width:44px}
       }
+      .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
+      .ar-pill-task,.ar-pill-open,.ar-pill-private,.ar-pill-readonly,.ar-pill-viewer,.ar-pill-member{border-radius:999px;padding:1px 7px}
+      .ar-pill-task{color:var(--ar-accent-ink,#17573e);background:var(--ar-accent-soft,color-mix(in srgb,currentColor 8%,transparent));border:1px solid color-mix(in srgb,currentColor 20%,transparent);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .ar-pill-open{color:light-dark(#0f766e,#7ee7d8);background:color-mix(in srgb,currentColor 12%,transparent)}
+      .ar-pill-private{background:color-mix(in srgb,currentColor 7%,transparent)}
+      .ar-pill-readonly{color:light-dark(#5b6570,#c2cbd4);background:color-mix(in srgb,currentColor 10%,transparent)}
+      .ar-pill-member{background:color-mix(in srgb,currentColor 7%,transparent)}
+      .ar-pill-viewer{border:1px dashed var(--ar-border);background:transparent;color:var(--ar-muted)}
+      .ar-viewers-disclosure{display:inline-block}
+      .ar-autojoin-hint,.ar-readonly-notice{padding:6px 8px;border-inline-start:2px solid var(--ar-brand,#1f5c43);background:color-mix(in srgb,var(--ar-brand,#1f5c43) 8%,transparent);color:var(--ar-muted)}
+      .ar-mode-row,.ar-task-mounts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .ar-task-mounts{margin-block:2px}
       .ar-note-form{display:grid;justify-items:end;gap:5px;margin-top:8px}
       @media (pointer:coarse){
         .ar-panel button,.ar-panel .ar-segments button,.ar-panel select,.ar-panel input:not([type=checkbox]),
@@ -303,6 +318,42 @@ window.__ModuleLoader__.load({
         notice(job.error, true))
     }
 
+    function orderTasksDfs(tasks) {
+      const byId = new Map(tasks.map(task => [task.id, task]))
+      const children = new Map()
+      const roots = []
+      for (const task of tasks) {
+        if (task.parentTaskId === null || !byId.has(task.parentTaskId)) roots.push(task)
+        else (children.get(task.parentTaskId) ?? (children.set(task.parentTaskId, []), children.get(task.parentTaskId))).push(task)
+      }
+      const ordered = []
+      const visited = new Set()
+      function visit(task, depth) {
+        if (visited.has(task.id)) return
+        visited.add(task.id)
+        ordered.push({ task, depth, label: depth === 0 ? task.title : '　'.repeat(depth - 1) + '└ ' + task.title })
+        for (const child of children.get(task.id) ?? []) visit(child, depth + 1)
+      }
+      for (const task of roots) visit(task, 0)
+      for (const task of tasks) visit(task, 0)
+      return ordered
+    }
+
+    function visibleSubtreeIds(tasks, rootTaskId) {
+      const byParent = new Map()
+      for (const task of tasks) (byParent.get(task.parentTaskId) ?? (byParent.set(task.parentTaskId, []), byParent.get(task.parentTaskId))).push(task.id)
+      const visible = new Set([rootTaskId])
+      const pending = [rootTaskId]
+      while (pending.length) for (const id of byParent.get(pending.pop()) ?? []) if (!visible.has(id)) {
+        visible.add(id)
+        pending.push(id)
+      }
+      return visible
+    }
+
+    function effectiveRecipientIds(thread) {
+      return [...new Set([...thread.members.map(member => member.userId), ...(thread.viewers ?? []).map(viewer => viewer.id)])].sort()
+    }
     function createClientServices(ctx) {
       const lifetime = new AbortController()
       let version = 0
@@ -339,7 +390,7 @@ window.__ModuleLoader__.load({
         for (const listener of progressListeners) listener()
       }
       const draftListeners = new Set()
-      const initial = { kind: 'new', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
+      const initial = { kind: 'new', taskId: '', discussionMode: 'private', title: '', threadId: '', conclusion: '', members: [], attachments: [], refs: [],
         locked: '', assumptions: '', ruledOut: '', supersedes: '', ask: '', pick: {} }
       const draftFor = id => drafts.get(id) ?? initial
       function subscribeDraft(listener) {
@@ -508,6 +559,10 @@ window.__ModuleLoader__.load({
           if (!status || (status.configured && !status.user)) status = await call('status', { sessionId }, abort.signal)
           abort.signal.throwIfAborted()
           state.status = status
+          if (status.incompatibleServer === true) {
+            if (!abort.signal.aborted) state.value = status
+            return
+          }
           const summary = status.configured ? await call('pollSync', { sessionId }, abort.signal) : undefined
           if (!abort.signal.aborted) state.value = { ...state.status, ...summary }
         } catch (error) {
@@ -518,7 +573,7 @@ window.__ModuleLoader__.load({
           state.pending = null
           for (const listener of state.listeners) listener()
           clearTimeout(state.timer)
-          if (!lifetime.signal.aborted && state.listeners.size && !document.hidden) state.timer = setTimeout(() => poll(sessionId, state),
+          if (!lifetime.signal.aborted && state.listeners.size && !document.hidden && !state.status?.incompatibleServer) state.timer = setTimeout(() => poll(sessionId, state),
             1000 * (state.status?.pollIntervalSeconds ?? 15))
         }
       }
@@ -633,7 +688,8 @@ window.__ModuleLoader__.load({
       const job = useJob()
       const changed = JSON.stringify(initial.config) !== JSON.stringify(config)
       const connection = probe.user ? '已连接 · ' + probe.user.displayName + ' @' + probe.user.username :
-        probe.identity === 'skipped_unsaved_origin' ? (probe.health === 'ok' ? '新地址可达。保存后可验证身份。' : '新地址不可达。') :
+        probe.identity === 'server_upgrade_required' ? '服务可达，但服务端版本过低（不支持 v2 协议），请先升级服务端。' :
+          probe.identity === 'skipped_unsaved_origin' ? (probe.health === 'ok' ? '新地址可达。保存后可验证身份。' : '新地址不可达。') :
           probe.health === 'ok' ? (probe.identity === 'unauthorized' ? '服务可达。令牌无效。' : '服务可达。尚未验证账号。') : '服务不可达。'
       const edit = (key, value) => setConfig(previous => ({ ...previous, [key]: value }))
       return h(React.Fragment, null,
@@ -746,7 +802,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ar-tree' }, h(WorkspaceRows, { tree, result }))) : null)
     }
 
-    function Pack({ services, sessionId, currentUserId, data, onSent }) {
+    function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, onSent }) {
       const job = useJob()
       const importer = useJob()
       const [dragging, setDragging] = React.useState(false)
@@ -755,6 +811,7 @@ window.__ModuleLoader__.load({
       const history = useRequest(signal => services.call('getSessionTurns', { sessionId }, signal), expanded ? sessionId : null, 0)
       const [confirmation, setPreview] = React.useState(null)
       const [conflict, setConflict] = React.useState(null)
+      const [audienceConflict, setAudienceConflict] = React.useState(null)
       const [path, setPath] = React.useState('')
       const [reference, setReference] = React.useState('')
       const patch = changes => services.editDraft(sessionId, changes)
@@ -779,16 +836,44 @@ window.__ModuleLoader__.load({
       }, [generated, draft.auto, draft.conclusion])
       const preview = confirmation?.draft === draft ? confirmation.preview : undefined
       const validation = conflict?.draft === draft ? conflict : undefined
-      const changeDestination = changes => patch({ ...changes, members: [], nextReplacement: undefined,
-        attachments: attachments.map(({ replacesFileId, ...item }) => item) })
+      const audience = audienceConflict
+
+      const changeDestination = changes => {
+        patch({ ...changes, members: [], nextReplacement: undefined, preview: undefined,
+          attachments: attachments.map(({ replacesFileId, ...item }) => item) })
+        setPreview(null)
+        setConflict(null)
+        setAudienceConflict(null)
+      }
       const update = (key, index, changes) => edit(key, draft[key].map((item, i) => i === index ? { ...item, ...changes } : item))
       const remove = (key, index) => {
         if (key === 'attachments') services.discard(sessionId, attachments[index].stageId)
         edit(key, draft[key].filter((_, i) => i !== index))
       }
-      const threads = data?.threads.filter(item => item.status !== 'archived') ?? []
-      const users = data?.users.filter(user => user.id !== currentUserId && (draft.kind === 'new' ||
-        threads.find(thread => thread.id === draft.threadId)?.members.some(member => member.userId === user.id))) ?? []
+      const allThreads = data?.threads.filter(item => item.status !== 'archived') ?? []
+      const writableThreads = allThreads.filter(thread => thread.capabilities.canAppendHandoff)
+      const readOnlyThreads = allThreads.filter(thread => !thread.capabilities.canAppendHandoff)
+      const orderedTasks = orderTasksDfs(data?.tasks ?? [])
+      const selectedThread = writableThreads.find(thread => thread.id === draft.threadId) ?? allThreads.find(thread => thread.id === draft.threadId)
+      const validUsers = draft.kind === 'new' ? (data?.users ?? []).filter(user => user.id !== currentUserId) :
+        (selectedThread?.members ?? []).map(member => data?.users?.find(user => user.id === member.userId) ?? member.user)
+          .concat(selectedThread?.discussionMode === 'open' ? (selectedThread.viewers ?? []) : [])
+          .filter(user => user && user.id !== currentUserId)
+      const users = [...new Map(validUsers.map(user => [user.id, user])).values()]
+      React.useEffect(() => {
+        if (!data) return
+        const visibleTasks = data.tasks ?? []
+        const validTask = visibleTasks.some(task => task.id === draft.taskId)
+        if (draft.taskId && !validTask) patch({ taskId: '' })
+        else if (draft.kind === 'new' && !draft.taskId) {
+          const fallback = visibleTasks.length === 1 ? visibleTasks[0].id : visibleTasks.some(task => task.id === selectedTaskId) ? selectedTaskId : ''
+          if (fallback) patch({ taskId: fallback })
+        }
+        if (draft.kind === 'append' && draft.threadId && !writableThreads.some(thread => thread.id === draft.threadId)) patch({ threadId: '' })
+        const allowed = new Set(users.map(user => user.id))
+        const members = draft.members.filter(id => allowed.has(id))
+        if (members.length !== draft.members.length) patch({ members })
+      }, [data, draft.kind, draft.taskId, draft.threadId, selectedTaskId, writableThreads.length, users.map(user => user.id).join(',')])
       function excerptPicker(key, text, label, viewLabel, editLabel, source) {
         if (!text.trim()) return h('div', { className: 'ar-row' }, label)
         const selected = pick[key] !== undefined
@@ -806,6 +891,7 @@ window.__ModuleLoader__.load({
       }
       function prepare(current = draft) {
         setConflict(null)
+        setAudienceConflict(null)
         setPreview(null)
         job.run(signal => {
           const excerpts = Object.values(pick).filter(item => item.content.trim())
@@ -818,8 +904,12 @@ window.__ModuleLoader__.load({
             ...Object.fromEntries(Object.entries(optional).filter(([, entries]) => entries.length > 0)),
             ...(draft.ask.trim() ? { ask: [{ text: draft.ask, toUserIds: draft.members }] } : {}),
           }
-          const destination = draft.kind === 'new' ? { kind: 'new', title: draft.title, memberIds: draft.members } :
-            { kind: 'append', threadId: draft.threadId, mentions: draft.members }
+          const validMembers = users.filter(user => draft.members.includes(user.id)).map(user => user.id)
+          const destination = draft.kind === 'new' ? { kind: 'new', taskId: draft.taskId, title: draft.title, memberIds: validMembers,
+            discussionMode: draft.discussionMode ?? 'private' } :
+            { kind: 'append', threadId: draft.threadId, mentions: validMembers,
+              expectedRecipientIds: effectiveRecipientIds(selectedThread), expectedMembershipRevision: selectedThread.membershipRevision,
+              expectedMountRevision: selectedThread.mountRevision }
           const files = current.attachments.map((item, index) => ({ path: item.path,
             replacesFileId: targetFor(item, index) || undefined, note: item.note?.trim() || undefined }))
           return services.call('prepareHandoff', { sessionId, draft: { ...destination, packet, attachments: files } }, signal)
@@ -837,7 +927,10 @@ window.__ModuleLoader__.load({
         const { confirmationCode } = confirmation
         job.run(signal => services.call('commitHandoff', { sessionId, confirmationCode }, signal), result => {
           if (result.outcome === 'conflict') {
-            setConflict({ ...result.conflict, draft })
+            if (result.code === 'audience_changed') {
+              setAudienceConflict({ ...result.audienceConflict, createdThreadId: result.createdThreadId })
+              if (result.createdThreadId) patch({ kind: 'append', threadId: result.createdThreadId, members: [] })
+            } else setConflict({ ...result.conflict, draft })
             services.refresh()
             return
           }
@@ -845,10 +938,14 @@ window.__ModuleLoader__.load({
           onSent(result.thread.id)
         }, () => setPreview(null))
       }
-      const back = () => { setPreview(null); setConflict(null) }
+      const back = () => { setPreview(null); setConflict(null); setAudienceConflict(null) }
       if (preview) return h('section', { className: 'ar-card', 'aria-label': '交接确认' },
         h('h3', null, '确认交接到「' + preview.title + '」'),
-        h('p', null, '同事：' + (preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
+        pill(preview.discussionMode === 'open' ? '开放讨论' : '私密讨论', preview.discussionMode === 'open' ? 'open' : 'private'),
+        h('p', null, '所属任务：' + (preview.tasks.map(task => task.title).join('、') || '无') + (preview.hasHiddenTasks ? ' · 另有未展示任务' : '')),
+        h('p', null, '直属成员：' + (preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
+        h('p', null, '任务只读可见：' + (preview.viewers?.length ? preview.viewers.map(user => user.displayName).join('、') : preview.taskScopeNotice || '无')),
+        preview.willAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '确认发送后将自动加入本议题直属成员') : null,
         h('pre', null, preview.conclusion),
         h('p', null, '摘录 ' + preview.excerptsCount + ' 条，附件 ' + preview.attachments.length + ' 个 · ' +
           formatBytes(preview.totalAttachmentBytes) + '。确认在 5 分钟内有效。'),
@@ -860,12 +957,15 @@ window.__ModuleLoader__.load({
         nodeSection('本次摘录', Object.values(pick).filter(item => item.content.trim()).map(item =>
           h('details', null, h('summary', null, item.label + ' · ' + provenance[item.speaker]), h('pre', null, item.content)))),
         nodeSection('未复制路径引用', preview.refs.map(refText)), notice(preview.privacyNotice), notice(job.error, true),
+        audience ? h('div', { role: 'alert' },
+          h('p', null, '议题成员或任务范围已变更，请重新核对接收范围。' + (audience.reason ? ' 原因：' + audience.reason : '')),
+          button('重新预览核对', () => prepare(services.draftFor(sessionId)), { disabled: job.busy })) : null,
         validation ? h('div', { role: 'alert' },
           h('p', null, preview.attachments[validation.attachmentIndex].filename + ' 已有更新，请核对后重新预览。'),
           button('基于最新 v' + validation.currentTip.versionNo + ' 重新预览为 v' + (validation.currentTip.versionNo + 1),
             () => retry(validation.currentTip.fileId), { disabled: job.busy }),
           button('改为独立新文件重新预览', () => retry(''), { disabled: job.busy })) : null,
-        group(!validation ? button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }) : null,
+        group(!validation && !audience ? button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }) : null,
           button('返回编辑', back, { className: 'ar-btn-ghost', disabled: job.busy })))
       const editText = (key, label, placeholder) => field(label,
         h('textarea', { rows: 2, value: draft[key], placeholder, onChange: e => edit(key, e.target.value), required: key === 'conclusion' }))
@@ -878,7 +978,7 @@ window.__ModuleLoader__.load({
         const target = targetFor(item, index)
         return target && attachments.some((other, i) => i < index && targetFor(other, i) === target)
       })
-      const disabled = job.busy || importer.busy || !data || invalid || duplicate || tray.loading || !!tray.error ||
+      const disabled = job.busy || importer.busy || !data || (draft.kind === 'new' && orderedTasks.length === 0) || invalid || duplicate || tray.loading || !!tray.error ||
         vault.loading || !!vault.error || !!draft.nextReplacement || !!pending
       const onFiles = files => {
         if (files.length && !job.busy) importer.run(signal => services.importFiles(sessionId, files, signal))
@@ -898,10 +998,19 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ar-segments', role: 'group', 'aria-label': '发送到' },
             [['append', '追加到议题'], ['new', '新建议题']].map(([kind, label]) =>
               button(label, () => { if (draft.kind !== kind) changeDestination({ kind }) }, { key: kind, 'aria-pressed': draft.kind === kind }))),
-          draft.kind === 'new' ? h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
-            placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }) :
+          draft.kind === 'new' && data && orderedTasks.length === 0 ? notice('当前账号尚未加入任何任务，请先在 Web 端创建或加入任务后再新建议题。', true) : null,
+          draft.kind === 'new' ? h(React.Fragment, null,
+            h('select', { required: true, value: draft.taskId, 'aria-label': '所属任务', onChange: e => edit('taskId', e.target.value) },
+              h('option', { value: '' }, '选择所属任务'), orderedTasks.map(({ task, label }) => h('option', { key: task.id, value: task.id }, label))),
+            h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
+              placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }),
+            h('div', { className: 'ar-mode-row' }, h('span', null, '讨论模式'), h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
+              button('私密讨论', () => edit('discussionMode', 'private'), { 'aria-pressed': draft.discussionMode !== 'open' }),
+              button('开放讨论', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' })),
+              h('span', { className: 'ar-muted' }, draft.discussionMode === 'open' ? '任务可见成员可回复并自动加入。' : '任务上级成员只读可见。'))) :
             h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
-              h('option', { value: '' }, '选择议题'), threads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)))),
+              h('option', { value: '' }, '选择议题'), writableThreads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)),
+              readOnlyThreads.length ? h('optgroup', { label: '仅任务只读（不可交接）' }, readOnlyThreads.map(thread => h('option', { key: thread.id, value: thread.id, disabled: true }, thread.title))) : null)),
         h('section', { className: 'ar-attachments' + (dragging ? ' ar-dragging' : ''), 'aria-label': '待发附件' },
           h('div', { className: 'ar-toolbar' }, h('h3', null, '待发附件'),
             pill('已选 ' + attachments.length + ' 件 · ' + (tray.loading ? '校验中' : formatBytes(total)) + ' / 100 MiB', 'size')),
@@ -1093,9 +1202,12 @@ window.__ModuleLoader__.load({
         h('ul', null, entries.map((entry, index) => h('li', { key: index }, entry)))) : null
     }
 
-    function NodeStream({ nodes, members, files, services, request }) {
+    function NodeStream({ nodes, members, users = [], viewers = [], files, services, request }) {
       const metadata = new Map(files?.map(file => [file.fileId, file]))
-      const names = ids => ids.map(id => '@' + (members.get(id) ?? id)).join('、')
+      const memberUsers = Array.isArray(members) ? members : []
+      const namesById = new Map([...(users ?? []), ...(viewers ?? []), ...memberUsers.map(member => member.user)].filter(Boolean).map(user => [user.id, user.displayName]))
+      if (!Array.isArray(members)) members?.forEach?.((name, id) => namesById.set(id, name))
+      const names = ids => ids.map(id => '@' + (namesById.get(id) ?? id)).join('、')
       if (!nodes.length) return notice('议题暂无动态。')
       return h('div', { className: 'ar-list', 'aria-label': '议题动态' }, nodes.map(node => {
         const { packet } = node
@@ -1131,11 +1243,11 @@ window.__ModuleLoader__.load({
 
     const identityChanged = error => ['authorization_required', 'credential_missing'].includes(error.message)
 
-    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accountId, revision, visible, onRead, onChanged, onBack, onReplace }) {
+    function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accountId, users = [], revision, visible, onRead, onChanged, onBack, onReplace }) {
       const result = useRequest(async signal => {
         try { return await services.call('getThreadDetail', { sessionId, threadId, expectedReaderId: accountId }, signal) }
         catch (error) {
-          if (!signal.aborted && identityChanged(error)) services.refresh(true)
+          if (!signal.aborted && (identityChanged(error) || error.message === 'not_found')) services.refresh(true)
           throw error
         }
       }, threadId, revision, { enabled: visible, retain: true })
@@ -1198,9 +1310,14 @@ window.__ModuleLoader__.load({
       const back = button('← 返回列表', onBack, { className: 'ar-btn-ghost' })
       if (!result.data) return h(React.Fragment, null, back, notice(result.error ?? '正在读取议题…', !!result.error))
       const { thread, nodes, syncedSeq } = result.data
-      const members = new Map(thread.members.map(member => [member.userId, member.user.displayName]))
-      const owner = thread.members.some(member => member.userId === accountId && member.role === 'owner')
+      const members = thread.members
+      const viewers = thread.viewers ?? []
       const archived = thread.status === 'archived'
+      function setMode(discussionMode) {
+        statusJob.run(signal => services.call('setThreadMode', { ...request, accountId, discussionMode }, signal), onChanged,
+          error => { if (identityChanged(error)) services.refresh(true) })
+      }
+      const mode = thread.discussionMode === 'open' ? '开放讨论' : '私密讨论'
       function setStatus(status) {
         statusJob.run(signal => services.call('setThreadStatus', { ...request, accountId, status }, signal), () => {
           setConfirmArchive(false)
@@ -1210,14 +1327,23 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null,
         h('header', { className: 'ar-thread-head' },
           h('div', { className: 'ar-toolbar' }, back,
-            h('div', { className: 'ar-meta' }, pill(statusLabels[thread.status], 'status'),
+            h('div', { className: 'ar-meta' }, pill(mode, thread.discussionMode === 'open' ? 'open' : 'private'),
+              pill(statusLabels[thread.status], 'status'),
               h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
           h('h2', null, thread.title),
-          group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })))),
-        owner ? h('details', { className: 'ar-card' }, h('summary', null, '管理议题'),
-          group(thread.status === 'open' ? button('结束议题', () => setStatus('resolved'), { disabled: busy || result.loading }) :
+          h('div', { className: 'ar-task-mounts' }, thread.tasks.map(mount => pill(mount.path?.map(item => item.title).join(' / ') || mount.title, 'task', { key: mount.taskId })),
+            thread.hasHiddenTasks ? pill('+ 其他任务', 'task') : null),
+          group(...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId })),
+            viewers.length <= 4 ? viewers.map(viewer => pill(viewer.displayName, 'viewer', { key: viewer.id })) :
+              h('details', { className: 'ar-viewers-disclosure' }, h('summary', null, '任务只读可见 (' + viewers.length + ')'),
+                viewers.map(viewer => pill(viewer.displayName, 'viewer', { key: viewer.id }))))),
+        thread.capabilities.canChangeStatus || thread.capabilities.canChangeMode ? h('details', { className: 'ar-card' }, h('summary', null, '管理议题'),
+          thread.capabilities.canChangeMode ? group(h('span', null, '讨论模式'), h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
+            button('私密讨论', () => setMode('private'), { 'aria-pressed': thread.discussionMode === 'private', disabled: busy }),
+            button('开放讨论', () => setMode('open'), { 'aria-pressed': thread.discussionMode === 'open', disabled: busy }))) : null,
+          thread.capabilities.canChangeStatus ? group(thread.status === 'open' ? button('结束议题', () => setStatus('resolved'), { disabled: busy || result.loading }) :
             button('重新开启', () => setStatus('open'), { disabled: busy || result.loading }),
-          archived || confirmArchive ? null : button('归档议题', () => setConfirmArchive(true), { disabled: busy || result.loading })),
+          archived || confirmArchive ? null : button('归档议题', () => setConfirmArchive(true), { disabled: busy || result.loading })) : null,
           confirmArchive && !archived ? h(React.Fragment, null,
             h('p', null, '归档后议题只读。成员仍可查看历史，发起人可重新开启。'),
             group(button('确认归档', () => setStatus('archived'), { disabled: busy || result.loading }),
@@ -1225,7 +1351,8 @@ window.__ModuleLoader__.load({
           notice(statusJob.error, true)) : null,
         archived ? notice('议题已归档，当前只读。') : null,
         readerId && readError ? group(notice(readError, true), button('重试标为已读', onChanged, { disabled: result.loading })) : null,
-        h(CurrentState, { state: thread.liveState, files: result.data.files.length ? files : { data: [] }, services, request, onReplace: thread.status !== 'archived' ? onReplace : null }),
+        h(CurrentState, { state: thread.liveState, files: result.data.files.length ? files : { data: [] }, services, request,
+          onReplace: thread.capabilities.canReplaceFile && thread.status !== 'archived' ? onReplace : null }),
         h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
           h('div', { className: 'ar-row ar-sync-bar' },
             button('带入当前会话并对齐', () => sync('prompt'), { className: 'ar-btn-primary', disabled: busy }),
@@ -1239,16 +1366,30 @@ window.__ModuleLoader__.load({
               button('新开会话带入', start, { className: 'ar-btn-ghost', disabled: busy }))),
           notice(delivery), notice(job.error, true)),
         h(SavedFiles, { services, files: services.saved.get(sessionId)?.filter(file => result.data.files.some(row => row.id === file.fileId)) }),
-        h(NodeStream, { nodes, members, files: files.data, services, request }),
-        thread.status !== 'archived' ? h('form', { className: 'ar-note-form', onSubmit: event => {
-          event.preventDefault()
-          if (busy || !note.trim()) return
-          const idempotencyKey = randomKey()
-          noteJob.run(signal => services.call('postNote', { ...request, bodyText: note, idempotencyKey }, signal),
-            () => { setNote(''); onChanged() })
-        } }, h('textarea', { rows: 2, value: note, onChange: event => setNote(event.target.value), required: true, maxLength: 60000,
-          'aria-label': '轻回复', placeholder: '发一句轻回复（不入 Agent 上下文）…' }),
-        h('button', { className: 'ar-btn-primary', disabled: busy || !note.trim() }, '发送留言'), notice(noteJob.error, true)) : null)
+        h(NodeStream, { nodes, members, users, viewers, files: files.data, services, request }),
+        archived ? notice('议题已归档，当前只读。') : !thread.capabilities.canReply ? h('p', { className: 'ar-readonly-notice', role: 'status' },
+          '当前通过任务只读可见，暂不可回复；如需参与请联系发起人邀请或开启开放讨论。') : group(
+          thread.discussionMode === 'open' && !thread.members.some(member => member.userId === accountId) ?
+            h('p', { className: 'ar-autojoin-hint' }, '开放讨论 · 发送留言后将自动加入本议题直属成员') : null,
+          h('form', { className: 'ar-note-form', onSubmit: event => {
+            event.preventDefault()
+            if (busy || !note.trim()) return
+            const idempotencyKey = randomKey()
+            noteJob.run(signal => services.call('postNote', { ...request, bodyText: note, idempotencyKey,
+              expectedRecipientIds: effectiveRecipientIds(thread), expectedMembershipRevision: thread.membershipRevision,
+              expectedMountRevision: thread.mountRevision }, signal), result => {
+              setNote('')
+              setDelivery(result.autoJoined ? '已发送留言，并自动加入本议题成员。' : '已发送留言。')
+              onChanged()
+            }, error => {
+              if (error.message === 'audience_changed') {
+                onChanged()
+                setDelivery('成员或任务范围已变更，已刷新最新可见范围，请核对后重发。')
+              }
+            })
+          } }, h('textarea', { rows: 2, value: note, onChange: event => setNote(event.target.value), required: true, maxLength: 60000,
+            'aria-label': '轻回复', placeholder: '发一句轻回复（不入 Agent 上下文）…' }),
+          h('button', { className: 'ar-btn-primary', disabled: busy || !note.trim() }, '发送留言'), notice(noteJob.error, true))))
     }
 
     function ThreadCard({ thread, onOpen }) {
@@ -1258,21 +1399,32 @@ window.__ModuleLoader__.load({
           thread.hasUnreadMention ? pill('@我', 'mention') : null,
           thread.unreadCount > 0 ? pill(thread.unreadCount, 'unread', { 'aria-label': '未读 ' + thread.unreadCount + ' 条' }) : null),
         h('span', { className: 'ar-preview ar-muted' }, latest ? '#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview : '暂无节点'),
-        h('span', { className: 'ar-meta' }, h('span', null, thread.members.map(member => member.user.displayName).join('、')),
-          pill(statusLabels[thread.status], 'status'), time(thread.updatedAt)))
+        h('span', { className: 'ar-meta' },
+          thread.tasks?.length ? group(pill(thread.tasks[0].title + (thread.tasks.length > 1 ? ' +' + (thread.tasks.length - 1) : ''), 'task')) :
+            thread.hasHiddenTasks ? pill('任务可见', 'task') : null,
+          thread.discussionMode === 'open' ? pill('开放', 'open') : null,
+          !thread.capabilities.canReply && thread.status !== 'archived' ? pill('仅只读', 'readonly') : null,
+          (thread.showStatus || thread.status !== 'open') ? pill(statusLabels[thread.status], 'status') : null,
+          h('span', null, thread.members.map(member => member.user.displayName).join('、')), time(thread.updatedAt)))
     }
 
     const threadPageSize = 30
 
-    function ThreadList({ result, status, setStatus, query, setQuery, limit, setLimit, onOpen }) {
+    function ThreadList({ result, status, setStatus, query, setQuery, limit, setLimit, taskId, setTaskId, onOpen }) {
       const search = query.trim().toLocaleLowerCase()
+      const tasks = result.data?.tasks ?? []
+      const subtree = taskId ? visibleSubtreeIds(tasks, taskId) : null
       const matches = result.data?.threads.filter(thread => (status === 'all' || thread.status === status) &&
+        (!subtree || thread.tasks.some(mount => subtree.has(mount.taskId))) &&
         thread.title.toLocaleLowerCase().includes(search)) ?? []
       return h(React.Fragment, null,
         h('div', { className: 'ar-thread-filters' },
-          field('搜索议题标题', h('input', { type: 'search', value: query, onChange: event => setQuery(event.target.value) })),
-          field('议题状态', h('select', { value: status, onChange: event => setStatus(event.target.value) },
-            Object.entries({ ...statusLabels, all: '全部状态' }).map(([value, label]) => h('option', { key: value, value }, label))))),
+          field('搜索议题标题', h('input', { type: 'search', value: query, 'aria-label': '搜索议题标题', onChange: event => setQuery(event.target.value) })),
+          h('select', { value: taskId, 'aria-label': '按任务筛选', onChange: event => setTaskId(event.target.value) },
+            h('option', { value: '' }, '全部任务'), orderTasksDfs(tasks).map(({ task, label }) => h('option', { key: task.id, value: task.id }, label))),
+          h('select', { value: status, 'aria-label': '议题状态', onChange: event => setStatus(event.target.value) },
+            Object.entries({ ...statusLabels, all: '全部状态' }).map(([value, label]) => h('option', { key: value, value }, label)))),
+        result.data?.tasksTruncated ? notice('部分任务未完全展示，完整管理请打开 Web ↗') : null,
         h('div', { className: 'ar-list', 'aria-label': '议题列表' },
           notice(result.loading && !result.data && '正在读取议题…'),
           notice(result.data && !matches.length && (search ? '没有匹配的议题。' : '当前状态暂无议题。')),
@@ -1370,6 +1522,7 @@ window.__ModuleLoader__.load({
       const [view, setView] = React.useState('center')
       const [threadId, setThread] = React.useState(null)
       const [listStatus, setListStatus] = React.useState('open')
+      const [listTaskId, setListTaskId] = React.useState('')
       const [listQuery, setListQuery] = React.useState('')
       const [listLimit, setListLimit] = React.useState(threadPageSize)
       const [readRevision, setReadRevision] = React.useState(0)
@@ -1383,7 +1536,8 @@ window.__ModuleLoader__.load({
       const draft = services.useDraft(sessionId)
       const count = trayCount(draft)
       const accountId = summary.user?.id
-      const configured = summary.configured === false ? false : !!accountId || undefined
+      const incompatible = summary.incompatibleServer === true
+      const configured = !incompatible && (summary.configured === false ? false : !!accountId || undefined)
       const release = useRequest(signal => services.call('checkPluginUpdate', { sessionId }, signal),
         configured ? sessionId : null, releaseRevision, { enabled: visible, retain: true })
       const update = release.data?.update
@@ -1397,12 +1551,15 @@ window.__ModuleLoader__.load({
           nextReplacement: attachments.some(item => item.replacesFileId === file.fileId) ? undefined : file })
         setView('pack')
       }
-      const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured ? sessionId : null,
+      const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured && !incompatible ? sessionId : null,
         revision + readRevision, { retain: true })
       const onRead = React.useCallback(() => {
         setReadRevision(value => value + 1)
         services.refreshPolls({ restart: true })
       }, [services])
+      React.useEffect(() => {
+        if (listTaskId && results.data?.tasks && !results.data.tasks.some(task => task.id === listTaskId)) setListTaskId('')
+      }, [results.data?.tasks, listTaskId])
       function viewThread(id) {
         setView('center')
         setThread(id)
@@ -1424,15 +1581,15 @@ window.__ModuleLoader__.load({
         release.error ? group(notice('暂时无法检查插件更新。'),
           button('重试检查更新', () => setReleaseRevision(value => value + 1))) : null,
         h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
-        notice(!configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
+        notice(incompatible ? errors.server_upgrade_required : !configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
         notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
-        configured && view === 'pack' ? h(Pack, { key: sessionId, services, sessionId, currentUserId: summary.user?.id, data: results.data, onSent: id => {
+        configured && view === 'pack' ? h(Pack, { key: sessionId, services, sessionId, currentUserId: summary.user?.id, selectedTaskId: listTaskId, data: results.data, onSent: id => {
           viewThread(id)
           services.refresh()
         } }) : null,
         configured && view === 'center' && threadId ? h(ThreadDetail, { key: threadId, services, ctx, sessionId, inputActions, threadId,
-          accountId, revision, visible, onReplace: replace, onRead, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
-        configured && view === 'center' && !threadId ? h(ThreadList, { result: results, status: listStatus, query: listQuery,
+          accountId, users: results.data?.users ?? [], revision, visible, onReplace: replace, onRead, onChanged: () => services.refresh(), onBack: () => viewThread(null) }) : null,
+        configured && view === 'center' && !threadId ? h(ThreadList, { result: results, status: listStatus, query: listQuery, taskId: listTaskId, setTaskId: value => { setListTaskId(value); setListLimit(threadPageSize) },
           limit: listLimit, setLimit: setListLimit, onOpen: viewThread,
           setStatus: value => { setListStatus(value); setListLimit(threadPageSize) },
           setQuery: value => { setListQuery(value); setListLimit(threadPageSize) } }) : null)
@@ -1512,7 +1669,8 @@ window.__ModuleLoader__.load({
             }
             return h('article', { className: 'ar-card' }, styles, h('h3', null, label),
               notice(phase !== 'result' ? '处理中…' : failed ? '操作失败。请核对连接、权限或附件。' :
-                record?.title ? '「' + record.title + '」 #' + record.seq + (record.attachments === undefined ? '' : ' · 附件 ' + record.attachments + ' 个') : '操作完成。', failed),
+              record?.title ? '「' + record.title + '」 #' + record.seq + (record.attachments === undefined ? '' : ' · 附件 ' + record.attachments + ' 个') +
+                  (record.autoJoined === true ? ' · 已自动加入议题' : '') : '操作完成。', failed),
               record?.threadId ? button('在消息中心查看', () => services.open(sessionId, record.threadId)) : null)
           }
         }

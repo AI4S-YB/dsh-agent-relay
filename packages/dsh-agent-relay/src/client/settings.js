@@ -14,7 +14,8 @@ function SettingsForm({ initial, services, refresh }) {
   const job = useJob()
   const changed = JSON.stringify(initial.config) !== JSON.stringify(config)
   const connection = probe.user ? '已连接 · ' + probe.user.displayName + ' @' + probe.user.username :
-    probe.identity === 'skipped_unsaved_origin' ? (probe.health === 'ok' ? '新地址可达。保存后可验证身份。' : '新地址不可达。') :
+    probe.identity === 'server_upgrade_required' ? '服务可达，但服务端版本过低（不支持 v2 协议），请先升级服务端。' :
+      probe.identity === 'skipped_unsaved_origin' ? (probe.health === 'ok' ? '新地址可达。保存后可验证身份。' : '新地址不可达。') :
       probe.health === 'ok' ? (probe.identity === 'unauthorized' ? '服务可达。令牌无效。' : '服务可达。尚未验证账号。') : '服务不可达。'
   const edit = (key, value) => setConfig(previous => ({ ...previous, [key]: value }))
   return h(React.Fragment, null,

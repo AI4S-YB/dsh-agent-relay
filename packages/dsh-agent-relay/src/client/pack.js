@@ -89,7 +89,7 @@ function FilePicker({ services, sessionId, draft, remove, importing, onFiles }) 
       h('div', { className: 'ar-tree' }, h(WorkspaceRows, { tree, result }))) : null)
 }
 
-function Pack({ services, sessionId, currentUserId, data, onSent }) {
+function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, onSent }) {
   const job = useJob()
   const importer = useJob()
   const [dragging, setDragging] = React.useState(false)
@@ -98,6 +98,7 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
   const history = useRequest(signal => services.call('getSessionTurns', { sessionId }, signal), expanded ? sessionId : null, 0)
   const [confirmation, setPreview] = React.useState(null)
   const [conflict, setConflict] = React.useState(null)
+  const [audienceConflict, setAudienceConflict] = React.useState(null)
   const [path, setPath] = React.useState('')
   const [reference, setReference] = React.useState('')
   const patch = changes => services.editDraft(sessionId, changes)
@@ -122,16 +123,44 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
   }, [generated, draft.auto, draft.conclusion])
   const preview = confirmation?.draft === draft ? confirmation.preview : undefined
   const validation = conflict?.draft === draft ? conflict : undefined
-  const changeDestination = changes => patch({ ...changes, members: [], nextReplacement: undefined,
-    attachments: attachments.map(({ replacesFileId, ...item }) => item) })
+  const audience = audienceConflict
+
+  const changeDestination = changes => {
+    patch({ ...changes, members: [], nextReplacement: undefined, preview: undefined,
+      attachments: attachments.map(({ replacesFileId, ...item }) => item) })
+    setPreview(null)
+    setConflict(null)
+    setAudienceConflict(null)
+  }
   const update = (key, index, changes) => edit(key, draft[key].map((item, i) => i === index ? { ...item, ...changes } : item))
   const remove = (key, index) => {
     if (key === 'attachments') services.discard(sessionId, attachments[index].stageId)
     edit(key, draft[key].filter((_, i) => i !== index))
   }
-  const threads = data?.threads.filter(item => item.status !== 'archived') ?? []
-  const users = data?.users.filter(user => user.id !== currentUserId && (draft.kind === 'new' ||
-    threads.find(thread => thread.id === draft.threadId)?.members.some(member => member.userId === user.id))) ?? []
+  const allThreads = data?.threads.filter(item => item.status !== 'archived') ?? []
+  const writableThreads = allThreads.filter(thread => thread.capabilities.canAppendHandoff)
+  const readOnlyThreads = allThreads.filter(thread => !thread.capabilities.canAppendHandoff)
+  const orderedTasks = orderTasksDfs(data?.tasks ?? [])
+  const selectedThread = writableThreads.find(thread => thread.id === draft.threadId) ?? allThreads.find(thread => thread.id === draft.threadId)
+  const validUsers = draft.kind === 'new' ? (data?.users ?? []).filter(user => user.id !== currentUserId) :
+    (selectedThread?.members ?? []).map(member => data?.users?.find(user => user.id === member.userId) ?? member.user)
+      .concat(selectedThread?.discussionMode === 'open' ? (selectedThread.viewers ?? []) : [])
+      .filter(user => user && user.id !== currentUserId)
+  const users = [...new Map(validUsers.map(user => [user.id, user])).values()]
+  React.useEffect(() => {
+    if (!data) return
+    const visibleTasks = data.tasks ?? []
+    const validTask = visibleTasks.some(task => task.id === draft.taskId)
+    if (draft.taskId && !validTask) patch({ taskId: '' })
+    else if (draft.kind === 'new' && !draft.taskId) {
+      const fallback = visibleTasks.length === 1 ? visibleTasks[0].id : visibleTasks.some(task => task.id === selectedTaskId) ? selectedTaskId : ''
+      if (fallback) patch({ taskId: fallback })
+    }
+    if (draft.kind === 'append' && draft.threadId && !writableThreads.some(thread => thread.id === draft.threadId)) patch({ threadId: '' })
+    const allowed = new Set(users.map(user => user.id))
+    const members = draft.members.filter(id => allowed.has(id))
+    if (members.length !== draft.members.length) patch({ members })
+  }, [data, draft.kind, draft.taskId, draft.threadId, selectedTaskId, writableThreads.length, users.map(user => user.id).join(',')])
   function excerptPicker(key, text, label, viewLabel, editLabel, source) {
     if (!text.trim()) return h('div', { className: 'ar-row' }, label)
     const selected = pick[key] !== undefined
@@ -149,6 +178,7 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
   }
   function prepare(current = draft) {
     setConflict(null)
+    setAudienceConflict(null)
     setPreview(null)
     job.run(signal => {
       const excerpts = Object.values(pick).filter(item => item.content.trim())
@@ -161,8 +191,12 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
         ...Object.fromEntries(Object.entries(optional).filter(([, entries]) => entries.length > 0)),
         ...(draft.ask.trim() ? { ask: [{ text: draft.ask, toUserIds: draft.members }] } : {}),
       }
-      const destination = draft.kind === 'new' ? { kind: 'new', title: draft.title, memberIds: draft.members } :
-        { kind: 'append', threadId: draft.threadId, mentions: draft.members }
+      const validMembers = users.filter(user => draft.members.includes(user.id)).map(user => user.id)
+      const destination = draft.kind === 'new' ? { kind: 'new', taskId: draft.taskId, title: draft.title, memberIds: validMembers,
+        discussionMode: draft.discussionMode ?? 'private' } :
+        { kind: 'append', threadId: draft.threadId, mentions: validMembers,
+          expectedRecipientIds: effectiveRecipientIds(selectedThread), expectedMembershipRevision: selectedThread.membershipRevision,
+          expectedMountRevision: selectedThread.mountRevision }
       const files = current.attachments.map((item, index) => ({ path: item.path,
         replacesFileId: targetFor(item, index) || undefined, note: item.note?.trim() || undefined }))
       return services.call('prepareHandoff', { sessionId, draft: { ...destination, packet, attachments: files } }, signal)
@@ -180,7 +214,10 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
     const { confirmationCode } = confirmation
     job.run(signal => services.call('commitHandoff', { sessionId, confirmationCode }, signal), result => {
       if (result.outcome === 'conflict') {
-        setConflict({ ...result.conflict, draft })
+        if (result.code === 'audience_changed') {
+          setAudienceConflict({ ...result.audienceConflict, createdThreadId: result.createdThreadId })
+          if (result.createdThreadId) patch({ kind: 'append', threadId: result.createdThreadId, members: [] })
+        } else setConflict({ ...result.conflict, draft })
         services.refresh()
         return
       }
@@ -188,10 +225,14 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
       onSent(result.thread.id)
     }, () => setPreview(null))
   }
-  const back = () => { setPreview(null); setConflict(null) }
+  const back = () => { setPreview(null); setConflict(null); setAudienceConflict(null) }
   if (preview) return h('section', { className: 'ar-card', 'aria-label': '交接确认' },
     h('h3', null, '确认交接到「' + preview.title + '」'),
-    h('p', null, '同事：' + (preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
+    pill(preview.discussionMode === 'open' ? '开放讨论' : '私密讨论', preview.discussionMode === 'open' ? 'open' : 'private'),
+    h('p', null, '所属任务：' + (preview.tasks.map(task => task.title).join('、') || '无') + (preview.hasHiddenTasks ? ' · 另有未展示任务' : '')),
+    h('p', null, '直属成员：' + (preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
+    h('p', null, '任务只读可见：' + (preview.viewers?.length ? preview.viewers.map(user => user.displayName).join('、') : preview.taskScopeNotice || '无')),
+    preview.willAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '确认发送后将自动加入本议题直属成员') : null,
     h('pre', null, preview.conclusion),
     h('p', null, '摘录 ' + preview.excerptsCount + ' 条，附件 ' + preview.attachments.length + ' 个 · ' +
       formatBytes(preview.totalAttachmentBytes) + '。确认在 5 分钟内有效。'),
@@ -203,12 +244,15 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
     nodeSection('本次摘录', Object.values(pick).filter(item => item.content.trim()).map(item =>
       h('details', null, h('summary', null, item.label + ' · ' + provenance[item.speaker]), h('pre', null, item.content)))),
     nodeSection('未复制路径引用', preview.refs.map(refText)), notice(preview.privacyNotice), notice(job.error, true),
+    audience ? h('div', { role: 'alert' },
+      h('p', null, '议题成员或任务范围已变更，请重新核对接收范围。' + (audience.reason ? ' 原因：' + audience.reason : '')),
+      button('重新预览核对', () => prepare(services.draftFor(sessionId)), { disabled: job.busy })) : null,
     validation ? h('div', { role: 'alert' },
       h('p', null, preview.attachments[validation.attachmentIndex].filename + ' 已有更新，请核对后重新预览。'),
       button('基于最新 v' + validation.currentTip.versionNo + ' 重新预览为 v' + (validation.currentTip.versionNo + 1),
         () => retry(validation.currentTip.fileId), { disabled: job.busy }),
       button('改为独立新文件重新预览', () => retry(''), { disabled: job.busy })) : null,
-    group(!validation ? button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }) : null,
+    group(!validation && !audience ? button('确认发送', commit, { className: 'ar-btn-primary', disabled: job.busy }) : null,
       button('返回编辑', back, { className: 'ar-btn-ghost', disabled: job.busy })))
   const editText = (key, label, placeholder) => field(label,
     h('textarea', { rows: 2, value: draft[key], placeholder, onChange: e => edit(key, e.target.value), required: key === 'conclusion' }))
@@ -221,7 +265,7 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
     const target = targetFor(item, index)
     return target && attachments.some((other, i) => i < index && targetFor(other, i) === target)
   })
-  const disabled = job.busy || importer.busy || !data || invalid || duplicate || tray.loading || !!tray.error ||
+  const disabled = job.busy || importer.busy || !data || (draft.kind === 'new' && orderedTasks.length === 0) || invalid || duplicate || tray.loading || !!tray.error ||
     vault.loading || !!vault.error || !!draft.nextReplacement || !!pending
   const onFiles = files => {
     if (files.length && !job.busy) importer.run(signal => services.importFiles(sessionId, files, signal))
@@ -241,10 +285,19 @@ function Pack({ services, sessionId, currentUserId, data, onSent }) {
       h('div', { className: 'ar-segments', role: 'group', 'aria-label': '发送到' },
         [['append', '追加到议题'], ['new', '新建议题']].map(([kind, label]) =>
           button(label, () => { if (draft.kind !== kind) changeDestination({ kind }) }, { key: kind, 'aria-pressed': draft.kind === kind }))),
-      draft.kind === 'new' ? h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
-        placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }) :
+      draft.kind === 'new' && data && orderedTasks.length === 0 ? notice('当前账号尚未加入任何任务，请先在 Web 端创建或加入任务后再新建议题。', true) : null,
+      draft.kind === 'new' ? h(React.Fragment, null,
+        h('select', { required: true, value: draft.taskId, 'aria-label': '所属任务', onChange: e => edit('taskId', e.target.value) },
+          h('option', { value: '' }, '选择所属任务'), orderedTasks.map(({ task, label }) => h('option', { key: task.id, value: task.id }, label))),
+        h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
+          placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }),
+        h('div', { className: 'ar-mode-row' }, h('span', null, '讨论模式'), h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
+          button('私密讨论', () => edit('discussionMode', 'private'), { 'aria-pressed': draft.discussionMode !== 'open' }),
+          button('开放讨论', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' })),
+          h('span', { className: 'ar-muted' }, draft.discussionMode === 'open' ? '任务可见成员可回复并自动加入。' : '任务上级成员只读可见。'))) :
         h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
-          h('option', { value: '' }, '选择议题'), threads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)))),
+          h('option', { value: '' }, '选择议题'), writableThreads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)),
+          readOnlyThreads.length ? h('optgroup', { label: '仅任务只读（不可交接）' }, readOnlyThreads.map(thread => h('option', { key: thread.id, value: thread.id, disabled: true }, thread.title))) : null)),
     h('section', { className: 'ar-attachments' + (dragging ? ' ar-dragging' : ''), 'aria-label': '待发附件' },
       h('div', { className: 'ar-toolbar' }, h('h3', null, '待发附件'),
         pill('已选 ' + attachments.length + ' 件 · ' + (tray.loading ? '校验中' : formatBytes(total)) + ' / 100 MiB', 'size')),

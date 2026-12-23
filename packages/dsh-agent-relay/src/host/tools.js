@@ -76,8 +76,10 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
     }, async (args, exec, sessionId) => {
       const status = args.status === 'all' ? undefined : args.status ?? 'open'
       if (status && !['open', 'resolved', 'archived'].includes(status)) throw new RelayError('invalid_input')
+      const includeSubtree = args.includeSubtree
+      if (includeSubtree !== undefined && typeof includeSubtree !== 'boolean') throw new RelayError('invalid_input')
       const { threads, users } = await runtime.session.listThreads({ sessionId,
-        status, taskId: args.taskId === undefined ? undefined : checked(threadId, args.taskId), includeSubtree: args.includeSubtree }, exec.signal)
+        status, taskId: args.taskId === undefined ? undefined : checked(threadId, args.taskId), includeSubtree }, exec.signal)
       return { threads: threads.map(({ id, title, status, discussionMode, capabilities, tasks, hasHiddenTasks, members, viewers, latestSeq }) => ({
         id, title, status, discussionMode, canReply: capabilities.canReply, canAppendHandoff: capabilities.canAppendHandoff,
         tasks: tasks.map(({ taskId, title }) => ({ taskId, title })), hasHiddenTasks,
@@ -111,6 +113,7 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
       output: { schema: valueSchema, render: (_args, { result }) => text(result.envelopeText ?? JSON.stringify(result, null, 2)),
         presentationMeta: (_args, { result }) => result.threadId ? {
           threadId: result.threadId, title: result.title, seq: result.seq, attachments: result.attachments,
+          ...(result.autoJoined ? { autoJoined: true } : {}),
         } : null },
       async execute(args, exec) { return { result: await run(args, exec, session(exec)) } },
     })))
@@ -119,7 +122,8 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
   for (const command of [
     { name: 'relay-status', description: '显示消息中心连接和关联议题。', async run(invocation, sessionId) {
       const status = await runtime.session.status({ sessionId }, invocation.signal)
-      return (status.user ? '已连接 · ' + status.user.displayName : '未连接 · 请检查消息中心配置') +
+      return status.incompatibleServer ? '服务端版本过低 · 请先将 Agent Relay 服务端升级到 0.4.0+（支持 v2 协议）。' :
+        (status.user ? '已连接 · ' + status.user.displayName : '未连接 · 请检查消息中心配置') +
         (status.linkedThread ? '\n「' + status.linkedThread.threadTitle + '」已同步至 #' + status.linkedThread.syncedSeq : '')
     } },
     { name: 'relay-sync', description: '同步已关联或指定议题，并在当前会话中排队对齐。', input: { hint: '[议题 ID]' },
