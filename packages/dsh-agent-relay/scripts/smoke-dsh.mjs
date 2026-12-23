@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID, createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -78,7 +79,32 @@ async function seed(origin, username) {
   return { user: (await login.json()).user, token: (await response.json()).plaintext }
 }
 
-async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion) {
+async function relayRequest(origin, token, path, { method = 'GET', body } = {}) {
+  const response = await fetch(origin + path, { method, signal: timeout(), headers: {
+    Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID(),
+  }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+  assert.ok(response.ok, method + ' ' + path + ' failed with ' + response.status)
+  return response.status === 204 ? undefined : response.json()
+}
+async function createTask(origin, token, input) {
+  return (await relayRequest(origin, token, '/api/v2/tasks', { method: 'POST', body: input })).task
+}
+async function addTaskMember(origin, token, taskId, userId, role = 'member') {
+  return (await relayRequest(origin, token, '/api/v2/tasks/' + taskId + '/members', { method: 'POST', body: { userId, role } })).members
+}
+async function createV2Thread(origin, token, input) {
+  return (await relayRequest(origin, token, '/api/v2/threads', { method: 'POST', body: input })).thread
+}
+async function appendV2Node(origin, token, thread, packet, kind = 'handoff') {
+  const current = (await relayRequest(origin, token, '/api/v2/threads/' + thread.id)).thread
+  const direct = current.members.map(member => member.userId)
+  const recipients = [...new Set([...direct, ...(current.viewers ?? []).map(viewer => viewer.id)])].sort()
+  const body = { kind, ...(kind === 'note' ? { bodyText: packet } : { packet }), expectedMemberIds: direct,
+    expectedRecipientIds: recipients, expectedMembershipRevision: current.membershipRevision, expectedMountRevision: current.mountRevision }
+  const result = await relayRequest(origin, token, '/api/v2/threads/' + thread.id + '/nodes', { method: 'POST', body })
+  return { ...result, thread: current }
+}
+async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion, privateThread, openThread, mutateAudience, screenshotDirectory) {
   const { 1: socketUrl } = await wait(chrome, /DevTools listening on (ws:\/\/[^\s]+)/)
   const debug = new URL(socketUrl)
   const page = await fetch('http://' + debug.host + '/json/new?about:blank', { method: 'PUT', signal: timeout() }).then(response => response.json())
@@ -191,7 +217,6 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
       return
     }
     await until('open the message center from the footer icon', () => evaluate('!!' + select(panel)))
-    const screenshotDirectory = process.env.RELAY_SMOKE_SCREENSHOT_DIR
     if (screenshotDirectory) {
       const clip = await evaluate(`(() => {
         const footer = document.querySelector('.ar-inbox-footer').getBoundingClientRect()
@@ -383,7 +408,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         const actual = await evaluate(select(panel) + '?.getBoundingClientRect().width')
         if (actual >= 320 && actual <= 420) break
       }
-      for (const [number, theme] of [['06', 'light'], ['07', 'dark']]) {
+      for (const [number, theme] of [['12', 'light'], ['13', 'dark']]) {
         await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
         await until('DSH ' + theme + ' theme', () => evaluate(`getComputedStyle(${select(panel)}).colorScheme.includes('${theme}')`))
         await delay(300)
@@ -400,7 +425,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         })()`), 'Narrow sidebar fits and keeps preview sticky')
         const { data } = await send('Page.captureScreenshot', { format: 'png', clip })
         console.log('Captured ' + theme + ' sidebar at ' + clip.width + ' CSS px')
-        await writeFile(join(screenshots, number + '-pack-v032-' + theme + '.png'), Buffer.from(data, 'base64'))
+        await writeFile(join(screenshots, number + '-pack-v040-' + theme + '.png'), Buffer.from(data, 'base64'))
       }
       await send('Emulation.clearDeviceMetricsOverride')
     }
@@ -444,6 +469,74 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
         input.dispatchEvent(new Event('input', { bubbles: true }))
       })()`)
     }
+    async function narrowPanel() {
+      for (const width of [810, 780, 740, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 1160, deviceScaleFactor: 1, mobile: false })
+        await delay(150)
+        const actual = await evaluate(select(panel) + '?.getBoundingClientRect().width')
+        if (actual >= 320 && actual <= 420) return
+      }
+      assert.fail('No 320–420 CSS px sidebar width')
+    }
+    async function capturePair(number) {
+      if (!screenshotDirectory) return
+      await narrowPanel()
+      for (const theme of ['light', 'dark']) {
+        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+        await until('DSH ' + theme + ' theme', () => evaluate(`getComputedStyle(${select(panel)}).colorScheme.includes('${theme}')`))
+        const clip = await evaluate(`(() => {
+          const panel = ${select(panel)}
+          panel.scrollTop = 0
+          const rect = panel.getBoundingClientRect()
+          return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1.5 }
+        })()`)
+        assert.ok(clip.width >= 320 && clip.width <= 420, 'Sidebar width: ' + clip.width)
+        assert.equal(await evaluate(`(() => { const panel = ${select(panel)}; return panel.scrollWidth <= panel.clientWidth })()`), true,
+          'Sidebar overflows at ' + number + '-' + theme)
+        const { data } = await send('Page.captureScreenshot', { format: 'png', clip })
+        await mkdir(screenshotDirectory, { recursive: true })
+        await writeFile(join(screenshotDirectory, number + '-v040-' + theme + '.png'), Buffer.from(data, 'base64'))
+      }
+    }
+    await searchFor('Smoke')
+    await until('show Smoke v040 threads', () => evaluate(cardCount + ' >= 3'))
+    await until('hide parent task from all Smoke DOM', () => evaluate(`!document.body.innerText.includes(${JSON.stringify('Hidden Parent Task B')}) &&
+      ![...document.querySelectorAll('option')].some(option => option.textContent.includes(${JSON.stringify('Hidden Parent Task B')}))`))
+    await capturePair('08-list')
+    await click('open private viewer thread', `button.classList.contains('ar-thread-card') && button.innerText.includes(${JSON.stringify(privateThread.title)})`, select(panel))
+    await until('render private read-only viewer detail', () => evaluate(`${select(panel)}?.innerText.includes('仅只读') &&
+      ${select(panel)}?.innerText.includes('带入当前会话并对齐') && !${select(panel + ' .ar-note-form')} && !${select(panel)}?.innerText.includes('发新版')`))
+    await capturePair('10-detail')
+    await click('return from private viewer detail', "button.textContent.trim() === '← 返回列表'", select(panel))
+    await until('return to Smoke thread list', () => evaluate('!!' + select(search)))
+    await searchFor('Smoke')
+    await click('open open viewer thread', `button.classList.contains('ar-thread-card') && button.innerText.includes(${JSON.stringify(openThread.title)})`, select(panel))
+    await until('render open viewer reply hint', () => evaluate(`${select(panel)}?.innerText.includes('开放') &&
+      ${select(panel)}?.innerText.includes('开放讨论 · 发送留言后将自动加入本议题直属成员')`))
+    await capturePair('10-detail')
+    await evaluate(`(() => {
+      const area = ${select(panel + ' textarea[aria-label="轻回复"]')}
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Smoke B open reply')
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await click('send open viewer reply', "button.textContent.trim() === '发送留言'", select(panel))
+    await until('auto-join open viewer', () => evaluate(`${select(panel)}?.innerText.includes('已发送留言，并自动加入本议题成员。') && ${select(panel)}?.innerText.includes('Smoke B')`))
+    await click('return after open reply', "button.textContent.trim() === '← 返回列表'", select(panel))
+    await until('return after open reply', () => evaluate('!!' + select(search)))
+    await panelClick('打包发出')
+    await panelClick('追加到议题')
+    await change('.ar-destination select', openThread.id)
+    await change('.ar-pack textarea[aria-label="结论"]', 'Audience conflict draft')
+    await panelClick('预览交接')
+    await until('open audience conflict preview', () => evaluate('!!' + select(panel + ' [aria-label="交接确认"]')))
+    await mutateAudience()
+    await panelClick('确认发送')
+    await until('show audience conflict alert', () => evaluate(`${select(panel + ' .ar-alert-box[role="alert"]')}?.innerText.includes('重新预览核对')`))
+    await click('refresh audience conflict preview', "button.textContent.trim() === '重新预览核对'", select(panel))
+    await until('refresh audience conflict preview', () => evaluate(`${select(panel + ' [aria-label="交接确认"]')}?.innerText.includes('Audience conflict draft')`))
+    await click('return to list after audience conflict', "button.textContent.trim() === '返回编辑'", select(panel))
+    await panelClick('消息中心')
+    await until('restore thread list after audience conflict', () => evaluate('!!' + select(search)))
     async function filterBy(value) {
       await until('show thread status filter', () => evaluate('!!' + select(filter)))
       await evaluate(`(() => {
@@ -547,10 +640,29 @@ await withScratch('relay-web-smoke-', async temporary => {
     const owner = await seed(origin, 'smoke_a')
     const colleague = await seed(origin, 'smoke_b')
     const recipient = await seed(origin, 'smoke_c')
+    const hiddenParent = await createTask(origin, recipient.token, { title: 'Hidden Parent Task B' })
+    const childTask = await createTask(origin, recipient.token, { parentTaskId: hiddenParent.id, title: 'Visible Child Task C' })
+    await addTaskMember(origin, recipient.token, childTask.id, owner.user.id)
+    await addTaskMember(origin, recipient.token, childTask.id, colleague.user.id)
+    const mutationTask = await createTask(origin, owner.token, { title: 'Mutation Task D' })
     const installPath = previous ? resolve(previous) : tarball.path
     const previousVersion = previous ? JSON.parse(execFileSync('tar', ['-xOzf', installPath, 'package/package.json'],
       { encoding: 'utf8' })).version : undefined
-    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', installPath, '--ignore-scripts'])
+    let runtimeInstallPath = installPath
+    const runtimeVersion = execFileSync('dsh', ['--version'], { encoding: 'utf8' }).trim().match(/\d+\.\d+\.\S+/u)?.[0]
+    if (runtimeVersion && runtimeVersion !== dshVersion) {
+      const compatibilityRoot = join(temporary, 'compatibility-package')
+      await mkdir(compatibilityRoot)
+      execFileSync('tar', ['-xzf', installPath, '-C', compatibilityRoot])
+      const manifestPath = join(compatibilityRoot, 'package', 'package.json')
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+      manifest.engines = { ...manifest.engines, dsh: runtimeVersion }
+      await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+      runtimeInstallPath = join(temporary, 'local-dsh-agent-relay-' + version + '-compatible.tgz')
+      execFileSync('tar', ['-czf', runtimeInstallPath, '-C', compatibilityRoot, 'package'])
+      console.log('PASS DSH runtime ' + runtimeVersion + ' differs from target ' + dshVersion + '; isolated compatibility tarball used')
+    }
+    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', runtimeInstallPath, '--ignore-scripts'])
     const installed = await Promise.race([install.result, delay(180_000, { code: 'timeout' }, { signal: exitAbort.signal, ref: false })])
     assert.equal(installed.code, 0, 'DSH plugin add failed: ' + install.logs.split('\n').slice(-12).map(safe).join('\n'))
     console.log('PASS isolated tarball install SHA-256 ' + createHash('sha256').update(await readFile(installPath)).digest('hex'))
@@ -589,6 +701,24 @@ await withScratch('relay-web-smoke-', async temporary => {
     assert.equal(credential.user.id, owner.user.id)
     assert.equal((await call('getConfig')).fingerprint, changed.fingerprint)
     assert.equal((await call('testConnection')).identity, 'ok')
+    const oldServerRequests = []
+    const oldServer = createServer((request, response) => {
+      oldServerRequests.push(request.url)
+      response.writeHead(request.url === '/healthz' ? 200 : 404, { 'Content-Type': 'text/html' })
+      response.end(request.url === '/healthz' ? '{"ok":true}' : '<html>old server</html>')
+    })
+    oldServer.listen(0, '127.0.0.1')
+    await once(oldServer, 'listening')
+    const oldOrigin = 'http://127.0.0.1:' + oldServer.address().port
+    const oldConfig = await call('getConfig')
+    const oldChanged = await call('saveConfig', { config: { ...oldConfig.config, serverUrl: oldOrigin }, expectedFingerprint: oldConfig.fingerprint })
+    const oldProbe = await call('testConnection')
+    assert.equal(oldProbe.identity, 'server_upgrade_required')
+    assert.equal(oldServerRequests.filter(path => path?.startsWith('/api/v2/sync/')).length, 0)
+    const restored = await call('getConfig')
+    await call('saveConfig', { config: { ...restored.config, serverUrl: origin, filesRoot }, expectedFingerprint: restored.fingerprint })
+    oldServer.close()
+    console.log('PASS v1-only origin renders server_upgrade_required and sends zero v2 sync requests')
     assert.equal((await gateway('getConfig', { sessionId: 'invalid' })).error.code, 'gateway/input-invalid')
     console.log('PASS root RPCs, credential persistence, origin isolation and strict root codec')
 
@@ -614,7 +744,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     const file = join(temporary, 'relay fixture.txt')
     const content = fixtureContent
     await writeFile(file, content)
-    const draft = { kind: 'new', title: 'Relay smoke', memberIds: [colleague.user.id, recipient.user.id],
+    const draft = { kind: 'new', taskId: childTask.id, title: 'Relay smoke', memberIds: [colleague.user.id, recipient.user.id],
       packet: { schemaVersion: 1, conclusion: 'Confirmed by smoke', locked: ['Original boundary'],
         ask: [{ toUserIds: [colleague.user.id], text: 'Review the boundary' }],
         excerpts: [{ speaker: 'agent', label: 'External analysis', content: 'Unchecked reasoning' }] }, attachmentPaths: [file] }
@@ -647,19 +777,30 @@ await withScratch('relay-web-smoke-', async temporary => {
     console.log('PASS two skills, session RPCs, invalid session, strict session codec, single use and verified file sync')
 
     async function appendHandoff(seq, conclusion) {
-      const response = await fetch(origin + '/api/v1/threads/' + receipt.thread.id + '/nodes', {
-        method: 'POST', signal: timeout(),
-        headers: { Authorization: 'Bearer ' + owner.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
-        body: JSON.stringify({ kind: 'handoff', packet: { schemaVersion: 1, conclusion,
-          ...(seq === 2 ? { supersedes: [{ targetSeq: 1, whatChanged: 'Correct the original boundary' }] } : {}) } }),
-      })
-      assert.equal(response.status, 201)
-      assert.equal((await response.json()).node.seq, seq)
+      const current = (await relayRequest(origin, owner.token, '/api/v2/threads/' + receipt.thread.id)).thread
+      const direct = current.members.map(member => member.userId)
+      const recipients = [...new Set([...direct, ...(current.viewers ?? []).map(viewer => viewer.id)])].sort()
+      const response = await relayRequest(origin, owner.token, '/api/v2/threads/' + receipt.thread.id + '/nodes', { method: 'POST', body: {
+        kind: 'handoff', packet: { schemaVersion: 1, conclusion,
+          ...(seq === 2 ? { supersedes: [{ targetSeq: 1, whatChanged: 'Correct the original boundary' }] } : {}) },
+        expectedMemberIds: direct, expectedRecipientIds: recipients,
+        expectedMembershipRevision: current.membershipRevision, expectedMountRevision: current.mountRevision,
+      } })
+      assert.equal(response.node.seq, seq)
     }
     await appendHandoff(2, draftConclusion)
     const { linked } = await call('pollSync', b)
     assert.deepEqual([linked.syncedSeq, linked.latestSeq, linked.behindCount], [1, 2, 1])
-
+    const privateThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke private viewer', memberIds: [recipient.user.id], discussionMode: 'private' })
+    await appendV2Node(origin, owner.token, privateThread, { schemaVersion: 1, conclusion: 'Private viewer boundary' })
+    const openThread = await createV2Thread(origin, owner.token, { taskId: childTask.id, title: 'Smoke open viewer', memberIds: [recipient.user.id], discussionMode: 'open' })
+    await appendV2Node(origin, owner.token, openThread, { schemaVersion: 1, conclusion: 'Open viewer boundary' })
+    let audienceMutated = false
+    const mutateAudience = async () => {
+      if (audienceMutated) return
+      audienceMutated = true
+      await relayRequest(origin, owner.token, '/api/v2/threads/' + openThread.id + '/tasks', { method: 'POST', body: { taskId: mutationTask.id } })
+    }
     const chrome = process.env.RELAY_SMOKE_CHROME ?? (process.platform === 'darwin' ?
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'chromium')
     const browser = launch(chrome, ['--headless', '--window-size=1420,1200', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--use-mock-keychain', '--no-proxy-server',
@@ -671,14 +812,13 @@ await withScratch('relay-web-smoke-', async temporary => {
     }
     async function seedThreadList() {
       for (let index = 1; index <= 35; index++) {
-        const response = await fetch(origin + '/api/v1/threads', { method: 'POST', signal: timeout(),
-          headers: { Authorization: 'Bearer ' + colleague.token, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
-          body: JSON.stringify({ title: '列表样例 ' + String(index).padStart(2, '0') }) })
-        assert.equal(response.status, 201)
-        await response.text()
+        const seeded = await createV2Thread(origin, colleague.token, { taskId: childTask.id, title: '列表样例 ' + String(index).padStart(2, '0') })
+        assert.equal(seeded.tasks[0].taskId, childTask.id)
       }
     }
-    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion)
+    const screenshotDirectory = process.env.RELAY_SMOKE_SCREENSHOT_DIR
+    const newSessionId = await browserSmoke(browser, launchUrl, receipt.thread, filesRoot, sessionId, appendHandoff, localPath, workspacePath, inspectEdited, seedThreadList, version, previousVersion,
+      privateThread, openThread, mutateAudience, screenshotDirectory)
     if (previous) return
     const files = await call('getThreadFiles', { ...b, threadId: receipt.thread.id })
     assert.equal(files.items.find(file => file.filename === 'relay fixture.txt').versionNo, 2)
