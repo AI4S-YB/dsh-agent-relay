@@ -3,7 +3,7 @@ name: agent-relay
 services:
   agent-relay:
     container_name: agent-relay
-    image: agent-relay:0.3.5
+    image: agent-relay:0.4.0
     restart: unless-stopped
     user: "1000:1000"
     ports:
@@ -18,7 +18,8 @@ services:
       SQLITE_PATH: /data/relay.sqlite
       STORAGE_ROOT: /data/files
       WEB_DIST_DIR: /app/packages/web/dist
-      AUTH_MODE: local
+      AUTH_MODE: "${AUTH_MODE:-local}"
+      ALLOW_LOCAL_AUTH_IN_PRODUCTION: "${ALLOW_LOCAL_AUTH_IN_PRODUCTION:-true}"
       LOCAL_ALLOW_SELF_REGISTER: "true"
       COOKIE_SECURE: "false"
       DEV_AUTH_BYPASS: "false"

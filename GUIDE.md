@@ -1,6 +1,6 @@
-# Agent Relay v0.3.8 使用指引
+# Agent Relay v0.4.0 使用指引
 
-用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.3.8`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
+用 Web 消息中心和 DSH 插件 `@local/dsh-agent-relay@0.4.0`，把最新文件、结论、红线、已排除方案和精选过程原话交给同事及其 Agent，保留原话与版本来历，让各自的完整会话保持私有。
 
 ## 一、核心概念（30 秒看懂）
 
@@ -24,7 +24,7 @@
    离线安装或 Git 不可用时，下载 Release 的 `.tgz` 并用实际绝对路径安装。
 
    ```sh
-   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.8.tgz --ignore-scripts
+   dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.4.0.tgz --ignore-scripts
    ```
 
    维护者在仓库根目录用 pnpm `12.4.2` 安装依赖、构建和打包。
@@ -32,22 +32,22 @@
    ```sh
    pnpm install --no-frozen-lockfile
    pnpm --filter @local/dsh-agent-relay build
-   pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.8"
+   pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.4.0"
    ```
 
    在仓库根目录运行下面的命令，即可试用源码打出的包。
 
    ```sh
-   dsh plugin --profile web add "$PWD/.local/release/0.3.8/local-dsh-agent-relay-0.3.8.tgz" --ignore-scripts
+   dsh plugin --profile web add "$PWD/.local/release/0.4.0/local-dsh-agent-relay-0.4.0.tgz" --ignore-scripts
    ```
 
 3. **配置地址并绑定令牌。** 在 DSH 的 Relay 插件配置中填写「服务地址」和「主机文件目录」（`filesRoot`，默认 `~/agent-relay-files`，须在工作区外）。先点「测试连接」确认服务可达，再点「保存配置」。将个人令牌粘贴到 `AGENT_RELAY_TOKEN`，点「验证并绑定令牌」。测试未保存的新地址时只检查 `/healthz`，绑定成功后可确认连接账号。令牌由 DSH 凭据库保存。
 
 从 `0.3.3` 起，打开内嵌消息中心时会检查插件更新。通过 Git 安装 `0.3.5` 或更高版本后，面板顶部出现兼容新版时可点「立即更新」，由 DSH 安装并热重载。若面板提示重启，请重启 DSH。发布说明和 `.tgz` 下载仍可使用。`0.3.4` 及更早版本需先手动升级。
 
-维护者先将同次打包产出的 `.tgz` 和 `dsh-agent-relay-update.json` 上传到 GitHub Release 草稿，再发布为正式版。标签使用 `v` 加插件版本，例如 `v0.3.8`。Relay 服务每小时查询一次最新正式版，核对标签、包名和 GitHub 提供的 SHA-256，并读取标签指向的提交。发布后固定标签和资产。私有仓库在 Relay 服务端设置只读 `RELAY_PLUGIN_RELEASE_TOKEN`，下载者使用自己的 GitHub 仓库权限。更新检查按精确的 DSH 版本匹配。
+维护者先将同次打包产出的 `.tgz` 和 `dsh-agent-relay-update.json` 上传到 GitHub Release 草稿，再发布为正式版。标签使用 `v` 加插件版本，例如 `v0.4.0`。Relay 服务每小时查询一次最新正式版，核对标签、包名和 GitHub 提供的 SHA-256，并读取标签指向的提交。发布后固定标签和资产。私有仓库在 Relay 服务端设置只读 `RELAY_PLUGIN_RELEASE_TOKEN`，下载者使用自己的 GitHub 仓库权限。更新检查按精确的 DSH 版本匹配。
 
-安装前可用 `shasum -a 256 /path/to/local-dsh-agent-relay-0.3.8.tgz` 核对下载文件的摘要，期望值见同一 Release 的版本清单。
+安装前可用 `shasum -a 256 /path/to/local-dsh-agent-relay-0.4.0.tgz` 核对下载文件的摘要，期望值见同一 Release 的版本清单。
 
 <details>
 <summary>管理员的 Docker 部署和数据备份速查</summary>
@@ -55,7 +55,7 @@
 1. 在仓库根目录构建镜像。镜像标签与仓库 Compose 模板一致，DSH 插件独立安装。
 
    ```sh
-   docker build -t agent-relay:0.3.5 .
+   docker build -t agent-relay:0.4.0 .
    ```
 
 2. 将 Compose 模板另存为 `deploy/compose.local.yaml`。按部署机器修改端口绑定地址和网络子网，确保挂载目录 `deploy/data/` 可由容器的 `1000:1000` 写入。启动服务，检查 `/healthz` 是否返回 `{"ok":true}`。将示例中的 `<relay-host>` 换成实际可访问地址。
@@ -144,8 +144,8 @@
 
 | 用途 | 命令 |
 | --- | --- |
-| 构建、检查、打包 | `pnpm --filter @local/dsh-agent-relay build`、`pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.3.8"` |
-| 离线安装 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.3.8.tgz --ignore-scripts` |
+| 构建、检查、打包 | `pnpm --filter @local/dsh-agent-relay build`、`pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.4.0"` |
+| 离线安装 | `dsh plugin --profile web add /path/to/local-dsh-agent-relay-0.4.0.tgz --ignore-scripts` |
 | 查看 DSH 和插件版本 | `dsh --version`、`dsh plugin --profile web list @local/dsh-agent-relay` |
 | 检查服务 | `curl -f 'http://<relay-host>:8090/healthz'` |
 | 本地研发 | `pnpm typecheck`、`pnpm build`、`pnpm test`。构建后可运行 `pnpm --filter @local/dsh-agent-relay smoke:dsh`。 |
