@@ -52,7 +52,7 @@ export async function validate() {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
   assert.equal(manifest.name, packageId)
   assert.match(manifest.version, /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/)
-  assert.equal(manifest.engines.dsh, '0.3.0-rc.1')
+  assert.equal(manifest.engines.dsh, '0.3.0-rc.3')
   for (const name of ['dsh-credentials', 'dsh-tools']) {
     assert.equal(manifest.dependencies['@deepseek-ai/' + name], manifest.engines.dsh)
   }

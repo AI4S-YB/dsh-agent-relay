@@ -23,14 +23,14 @@ const signal = () => AbortSignal.timeout(15_000)
 const close = server => new Promise(resolve => server.close(resolve))
 
 test('release offers only a newer stable plugin for the running DSH', () => {
-  const release = { version: '0.4.1', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64) }
-  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0-rc.1').version, '0.4.1')
-  assert.equal(compatibleUpdate(release, '0.4.1', '0.3.0-rc.1'), null)
+  const release = { version: '0.4.1', dshVersion: '0.3.0-rc.3', sha256: 'a'.repeat(64) }
+  assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0-rc.3').version, '0.4.1')
+  assert.equal(compatibleUpdate(release, '0.4.1', '0.3.0-rc.3'), null)
   assert.equal(compatibleUpdate(release, '0.3.3', '0.3.0'), null)
 })
 
 test('Git release updates preserve each pinned Relay transport and keep a tarball fallback', () => {
-  const release = { version: '0.3.10', dshVersion: '0.3.0-rc.1', sha256: 'a'.repeat(64), commit: 'b'.repeat(40) }
+  const release = { version: '0.3.10', dshVersion: '0.3.0-rc.3', sha256: 'a'.repeat(64), commit: 'b'.repeat(40) }
   const prior = 'c'.repeat(40)
   const path = 'packages/dsh-agent-relay'
   const next = '#' + release.commit + '&path:' + path
@@ -105,7 +105,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
        const workspace = join(dir, 'workspace')
        await mkdir(workspace)
        const installAnchor = join(dir, 'dsh-package.json')
-       await writeFile(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.1' }))
+       await writeFile(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.3' }))
       let accepted = true
        let reads = 0
        let rebindOnRead = false
@@ -139,7 +139,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
            return Response.json({ error: { code: 'not_found' } }, { status: 404 })
          }
          if (path.endsWith('/plugin-release?capabilities=git')) {
-           return Response.json({ release: { version: '0.4.1', dshVersion: '0.3.0-rc.1',
+           return Response.json({ release: { version: '0.4.1', dshVersion: '0.3.0-rc.3',
              sha256: 'a'.repeat(64), commit: releaseCommit } })
          }
         if (expire && path.endsWith('/nodes') && options.method === 'POST') {

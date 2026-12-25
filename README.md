@@ -33,7 +33,7 @@ pnpm start:server
 
 ## DSH 插件
 
-插件适用 DSH `0.3.0-rc.1`。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
+插件适用 DSH `0.3.0-rc.3`。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
 
 ```sh
 dsh plugin --profile web add 'github:AI4S-YB/dsh-agent-relay#<commit>&path:packages/dsh-agent-relay' --ignore-scripts

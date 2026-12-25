@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "dsh": "0.3.0-rc.1"
+    "dsh": "0.3.0-rc.3"
   },
   "exports": {
     ".": "./index.js",
@@ -18,12 +18,12 @@
     "skills"
   ],
   "dependencies": {
-    "@deepseek-ai/dsh-credentials": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-credentials": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1"
+    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.3"
   },
   "scripts": {
     "typecheck": "node scripts/check.mjs",
