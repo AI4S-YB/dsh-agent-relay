@@ -4,7 +4,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 
 ## 文档
 
-- [安装与使用指引（v0.4.0）](./GUIDE.md)
+- [安装与使用指引（v0.4.1）](./GUIDE.md)
 - 设计文档（v0.3）：[DESIGN.md](./DESIGN.md)
 
 ## 本地运行
@@ -33,7 +33,7 @@ pnpm start:server
 
 ## DSH 插件
 
-插件适用 DSH `0.3.0-rc.3`。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
+插件适用 DSH `>=0.3.0-rc.1 <0.4.0-0`（已在 `0.3.0-rc.3` 上验证）。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
 
 ```sh
 dsh plugin --profile web add 'github:AI4S-YB/dsh-agent-relay#<commit>&path:packages/dsh-agent-relay' --ignore-scripts
@@ -45,8 +45,8 @@ SSH 环境可使用 `git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git#<commi
 
 ```sh
 pnpm --filter @local/dsh-agent-relay build
-pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.4.0"
-dsh plugin --profile web add "$PWD/.local/release/0.4.0/local-dsh-agent-relay-0.4.0.tgz" --ignore-scripts
+pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.4.1"
+dsh plugin --profile web add "$PWD/.local/release/0.4.1/local-dsh-agent-relay-0.4.1.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。
@@ -86,5 +86,5 @@ dsh plugin --profile web add "$PWD/.local/release/0.4.0/local-dsh-agent-relay-0.
 - `GET /api/v1/threads/:id/files` 默认列出每个系列最新版。传 `artifactId` 读历史，或用 `view=all` 读所有版本。每页 `limit` 为 1 至 200，默认 50。续页沿用查询条件，传回 `snapshotSeq` 和 `cursor=nextCursor`。备注文件仅供人查看。交接可附加 `packet.refs` 外部路径描述，服务不会访问路径。DSH 插件 0.3.0 支持预览并发送这些引用。
 - `POST /api/v1/threads/:id/read` 接受 `{ lastReadSeq }`。`GET /api/v1/sync/summary?threadIds=...` 返回收到请求用户的全局未读总数，`threadIds` 仅筛选响应中的各议题摘要。
 - `GET /api/v1/sync/session-summary?threadId=...&sinceSeq=...` 在同一个快照中返回未读汇总和指定议题中待同步的他人交接条数及最新预览。
-- `GET /api/v1/plugin-release` 返回 Relay 服务验证并缓存的 GitHub 正式发布元数据，供插件核对版本和 DSH 兼容性。支持 Git 更新的客户端加 `?capabilities=git` 请求已解析的提交 SHA。私有仓库查询使用服务端环境变量 `RELAY_PLUGIN_RELEASE_TOKEN`。
+- `GET /api/v1/plugin-release` 返回 Relay 服务验证并缓存的 GitHub 正式发布元数据，供插件核对版本和 DSH 兼容性。客户端用 `?capabilities=git,range` 请求提交 SHA 和 DSH 兼容范围。旧服务端返回 `400 invalid` 时，插件改用 `?capabilities=git`。私有仓库查询使用服务端环境变量 `RELAY_PLUGIN_RELEASE_TOKEN`。
 - 共享包导出 REST 请求与响应的 Zod schema。调用 `renderRelayContextEnvelope` 或 `renderHandoffMarkdown` 时，传入 `thread`、`nodes`、`mode` 及 `fromSeq` / `toSeq`，并可用 `localFilePaths` 提供已下载附件的本地路径。

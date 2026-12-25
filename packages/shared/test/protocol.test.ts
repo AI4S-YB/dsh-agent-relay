@@ -2,11 +2,34 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   appendNodeSchema, attachmentContentDisposition, emptyThreadLiveState, handoffPacketV1Schema, parseFilenameHeader,
-  reduceThreadLiveState, renderHandoffMarkdown, renderRelayContextEnvelope, safeFilename,
+  pluginReleaseQuerySchema, pluginReleaseSchema, reduceThreadLiveState, renderHandoffMarkdown, renderRelayContextEnvelope, safeFilename,
 } from '../src/index.js'
 import type { FileReference, HandoffPacketV1, NodeFile, RelayRenderInput, ThreadNode } from '../src/index.js'
 
 const digest = 'a'.repeat(64)
+
+test('release manifests accept optional, bounded DSH comparator ranges', () => {
+  const manifest = { version: '0.4.1', dshVersion: '0.3.0-rc.3', sha256: digest }
+  assert.deepEqual(pluginReleaseSchema.parse(manifest), manifest)
+  for (const dshRange of ['>=0.3.0-rc.1 <0.4.0-0', '0.3.0', ' =0.3.0 || >0.3.1 <=0.3.9 ', '0.3.0' + ' '.repeat(95)]) {
+    assert.deepEqual(pluginReleaseSchema.parse({ ...manifest, dshRange }), { ...manifest, dshRange })
+  }
+  for (const dshRange of ['', '   ', '0.3', '^0.3.0', '0.3.0 ||', '|| 0.3.0', '0.3.0 || || 0.3.1',
+    '>= 0.3.0', '0.3.0+build', '0.3.0-', '0.3.0;echo', '0.3.0' + ' '.repeat(96), null]) {
+    assert.equal(pluginReleaseSchema.safeParse({ ...manifest, dshRange }).success, false)
+  }
+})
+
+test('release queries accept each known capability at most once', () => {
+  assert.deepEqual(pluginReleaseQuerySchema.parse({}), {})
+  for (const capabilities of ['git', 'range', 'git,range', 'range,git']) {
+    assert.deepEqual(pluginReleaseQuerySchema.parse({ capabilities }), { capabilities })
+  }
+  for (const capabilities of ['', 'git,', ',range', 'git,,range', 'git,git', 'range,git,range', 'git, range', 'bogus']) {
+    assert.equal(pluginReleaseQuerySchema.safeParse({ capabilities }).success, false)
+  }
+})
+
 const at = '2026-12-11T06:00:00.000Z'
 const v1: HandoffPacketV1 = {
   schemaVersion: 1, conclusion: 'Original <plan> & scope',

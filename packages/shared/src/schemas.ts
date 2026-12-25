@@ -157,15 +157,24 @@ export const sessionSyncQuerySchema = z.strictObject({ threadId: id, sinceSeq: q
 export const sessionSyncSummarySchema = syncSummarySchema.extend({
   pending: z.strictObject({ count: cursor, latestNode: nodeSummarySchema.nullable() }),
 })
+const dshComparator = /^(?:[<>]=?|=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+export const dshRangeSchema = z.string().max(100).refine(range =>
+  range.split('||').every(branch => branch.trim().split(/\s+/).every(token => dshComparator.test(token))))
 export const pluginReleaseSchema = z.strictObject({
   version: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/),
   dshVersion: z.string().max(100).regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/),
+  dshRange: dshRangeSchema.optional(),
   sha256,
 })
 export const pluginCommitSchema = z.string().regex(/^[0-9a-f]{40}$/)
 export const pluginGitReleaseSchema = pluginReleaseSchema.extend({ commit: pluginCommitSchema.optional() })
 export type PluginGitRelease = z.infer<typeof pluginGitReleaseSchema>
-export const pluginReleaseQuerySchema = z.strictObject({ capabilities: z.literal('git').optional() })
+export const pluginReleaseQuerySchema = z.strictObject({
+  capabilities: z.string().refine(value => {
+    const tokens = value.split(',')
+    return new Set(tokens).size === tokens.length && tokens.every(token => token === 'git' || token === 'range')
+  }).optional(),
+})
 export const errorResponseSchema = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
 })

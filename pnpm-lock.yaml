@@ -179,13 +179,13 @@ importers:
   packages/dsh-agent-relay:
     dependencies:
       '@deepseek-ai/dsh-credentials':
-        specifier: 0.3.0-rc.3
+        specifier: '>=0.3.0-rc.1 <0.4.0-0'
         version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-launch-environment@0.3.0-rc.3(@deepseek-ai/cordis@4.2.1))
       '@deepseek-ai/dsh-tools':
-        specifier: 0.3.0-rc.3
+        specifier: '>=0.3.0-rc.1 <0.4.0-0'
         version: 0.3.0-rc.3(4d29ea3b186a2b7d1d8913f52aec08c5)
       '@deepseek-ai/dsh-typert-protocol':
-        specifier: 0.3.0-rc.3
+        specifier: '>=0.3.0-rc.1 <0.4.0-0'
         version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.3(@deepseek-ai/cordis@4.2.1))
       zod:
         specifier: ^4.6.7

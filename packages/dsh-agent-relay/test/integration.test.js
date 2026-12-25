@@ -11,16 +11,48 @@ import { createApp } from '../../server/dist/app.js'
 import { readConfig } from '../../server/dist/config.js'
 import { renderRelayContextEnvelope, v2ThreadDetailResponseSchema } from '../../shared/dist/index.js'
 import { sessionKey } from '../src/host/links.js'
-import { compatibleUpdate } from '../src/host/plugin-release.js'
+import { compatibleUpdate, pluginReleaseSchema, satisfiesDshRange } from '../src/host/plugin-release.js'
 import { registerBusinessTools } from '../src/host/tools.js'
 import { createRuntime } from '../src/host/runtime.js'
 import { downloadChunkSize, rpc } from '../src/host/contracts.js'
-import { withScratch } from '../scripts/check.mjs'
+import { supportedDshRange, withScratch } from '../scripts/check.mjs'
 
 const require = createRequire(new URL('../../server/package.json', import.meta.url))
 const { serve } = await import(pathToFileURL(require.resolve('@hono/node-server')))
 const signal = () => AbortSignal.timeout(15_000)
 const close = server => new Promise(resolve => server.close(resolve))
+
+test('DSH range includes prereleases between the two boundaries', () => {
+  const release = { version: '0.4.1', dshVersion: '0.3.0-rc.3', dshRange: supportedDshRange, sha256: 'a'.repeat(64) }
+  assert.deepEqual(pluginReleaseSchema.parse({ release }), { release })
+  for (const running of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0', '0.3.5', '0.3.99', '0.3.1-alpha']) {
+    assert.equal(satisfiesDshRange(running, supportedDshRange), true, running)
+    assert.equal(compatibleUpdate(release, '0.4.0', running)?.version, release.version)
+  }
+  for (const running of ['0.2.9', '0.3.0-rc.0', '0.3.0-alpha.1', '0.4.0-0', '0.4.0-alpha.1', '0.4.0-rc.1',
+    '0.4.0', '1.0.0', '', 'invalid', '0.3.0-', '0.3.0-rc.01', '0.3.0-rc..1', '0.03.0', null]) {
+    assert.equal(satisfiesDshRange(running, supportedDshRange), false, running)
+    assert.equal(compatibleUpdate(release, '0.4.0', running), null)
+  }
+  assert.equal(compatibleUpdate({ ...release, dshRange: '>0.3.0' }, '0.4.0', release.dshVersion), null)
+})
+
+test('DSH ranges compare prerelease identifiers and reject malformed branches', () => {
+  for (const [running, range] of [
+    ['0.3.0-rc.10', '>0.3.0-rc.2 <0.3.0'],
+    ['0.3.0-rc.1', '>0.3.0-rc <=0.3.0-rc.1'],
+    ['0.3.0-rc.a', '>0.3.0-rc.99'],
+    ['0.3.0-01alpha', '>0.3.0-99'],
+    ['0.3.0-rc.9007199254740993', '>0.3.0-rc.9007199254740992'],
+    ['0.3.0', '0.2.0 || =0.3.0'],
+    ['0.3.0', '0.3.0'],
+    ['0.3.0-rc.2', '>=0.3.0-rc.2\t<0.3.0-rc.10'],
+  ]) assert.equal(satisfiesDshRange(running, range), true, range)
+  for (const range of ['', ' ', null, '0.3.0 ||', '0.3.0 || invalid', '0.3.0 || 0.3.0-01', '>= 0.3.0',
+    '0.3.0 || 0.3.0-alpha..1', '0.3.0 || 00.3.0', '0.3.0' + ' '.repeat(96), '>=0.3.0 <0.3.0']) {
+    assert.equal(satisfiesDshRange('0.3.0', range), false, range)
+  }
+})
 
 test('release offers only a newer stable plugin for the running DSH', () => {
   const release = { version: '0.4.1', dshVersion: '0.3.0-rc.3', sha256: 'a'.repeat(64) }
@@ -114,6 +146,8 @@ test('real Relay REST integration covers confirmations, file verification, full/
       let expire = false
        let remote = false
        let legacy = false
+      const releaseQueries = []
+      let rangeError = 'invalid'
       let releaseCommit
       let pluginManager
       const creds = { resolve: async () => token && { value: token }, describe: async () => ({ configured: !!token, writable: true }),
@@ -135,13 +169,19 @@ test('real Relay REST integration covers confirmations, file verification, full/
              return Promise.reject(new TypeError('simulated connection reset'))
            }
          }
-         if (legacy && (path.includes('/sync/session-summary?') || path.endsWith('/plugin-release?capabilities=git'))) {
-           return Response.json({ error: { code: 'not_found' } }, { status: 404 })
-         }
-         if (path.endsWith('/plugin-release?capabilities=git')) {
-           return Response.json({ release: { version: '0.4.1', dshVersion: '0.3.0-rc.3',
-             sha256: 'a'.repeat(64), commit: releaseCommit } })
-         }
+        if (legacy && (path.includes('/sync/session-summary?') || path.includes('/plugin-release?'))) {
+          return Response.json({ error: { code: 'not_found' } }, { status: 404 })
+        }
+        if (path.includes('/plugin-release?')) {
+          const capabilities = new URL(path).searchParams.get('capabilities')
+          releaseQueries.push(capabilities)
+          if (capabilities === 'git,range' && rangeError) {
+            return Response.json({ error: { code: rangeError } }, { status: 400 })
+          }
+          return Response.json({ release: { version: '0.4.2', dshVersion: '0.3.0-rc.3',
+            ...(capabilities === 'git,range' ? { dshRange: supportedDshRange } : {}),
+            sha256: 'a'.repeat(64), commit: releaseCommit } })
+        }
         if (expire && path.endsWith('/nodes') && options.method === 'POST') {
           return Response.json({ error: { code: 'stage_expired' } }, { status: 410 })
         }
@@ -169,7 +209,14 @@ test('real Relay REST integration covers confirmations, file verification, full/
        const source = { sessionId: 'source' }
        const target = { sessionId: 'target' }
       const priorRelease = (await call('checkPluginUpdate', source)).update
-      assert.equal(priorRelease.version, '0.4.1')
+      assert.deepEqual(releaseQueries.splice(0), ['git,range', 'git'])
+      assert.equal(priorRelease.version, '0.4.2')
+      rangeError = 'release_unavailable'
+      await assert.rejects(call('checkPluginUpdate', source), { code: rangeError })
+      assert.deepEqual(releaseQueries.splice(0), ['git,range'])
+      rangeError = undefined
+      assert.deepEqual((await call('checkPluginUpdate', source)).update, priorRelease)
+      assert.deepEqual(releaseQueries.splice(0), ['git,range'])
       assert.equal(priorRelease.installSpec, undefined)
       releaseCommit = 'c'.repeat(40)
       const name = '@local/dsh-agent-relay'

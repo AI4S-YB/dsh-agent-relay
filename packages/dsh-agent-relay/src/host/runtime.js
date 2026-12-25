@@ -488,7 +488,11 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     },
     async checkPluginUpdate(_request, signal) {
       try {
-        const { release } = await api.json('/api/v1/plugin-release?capabilities=git', pluginReleaseSchema, { signal })
+        const query = capabilities => api.json('/api/v1/plugin-release?capabilities=' + capabilities, pluginReleaseSchema, { signal })
+        const { release } = await query('git,range').catch(error => {
+          if (!(error instanceof RelayError) || error.code !== 'invalid') throw error
+          return query('git')
+        })
         const running = runningDshVersion(ctx.get('profileContext')?.installAnchor)
         let source
         if (release?.commit) {

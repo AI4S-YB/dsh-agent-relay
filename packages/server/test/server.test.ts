@@ -40,7 +40,8 @@ const annotatedTag = 'b'.repeat(40)
 const assetLocation = 'https://release-assets.githubusercontent.com/mock'
 const githubRepository = 'https://api.github.com/repos/AI4S-YB/dsh-agent-relay'
 
-function releaseFetcher(ref: 'commit' | 'tag' | 'failed' | 'invalid' = 'commit', digest = releaseManifest.sha256) {
+function releaseFetcher(ref: 'commit' | 'tag' | 'failed' | 'invalid' = 'commit', digest = releaseManifest.sha256,
+  manifest: typeof releaseManifest & { dshRange?: string } = releaseManifest) {
   const requests: Array<{ url: string; auth: string | null; signal?: AbortSignal | null }> = []
   const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
@@ -52,7 +53,7 @@ function releaseFetcher(ref: 'commit' | 'tag' | 'failed' | 'invalid' = 'commit',
           { id: 2, name: 'local-dsh-agent-relay-0.3.4.tgz', size: 100, digest: `sha256:${digest}` },
         ] })
       case githubRepository + '/releases/assets/1': return Response.redirect(assetLocation)
-      case assetLocation: return Response.json(releaseManifest)
+      case assetLocation: return Response.json(manifest)
       case githubRepository + '/git/ref/tags/v0.3.4':
         if (ref === 'failed') return new Response(null, { status: 502 })
         if (ref === 'tag') return Response.json({ object: { type: 'tag', sha: annotatedTag } })
@@ -148,12 +149,13 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, web = false)
 }
 
 test('plugin release endpoint negotiates Git metadata and preserves strict legacy clients', async t => {
-  const { fetcher, requests } = releaseFetcher()
+  const manifest = { ...releaseManifest, dshRange: '>=0.3.0-rc.1 <0.4.0-0' }
+  const { fetcher, requests } = releaseFetcher('commit', manifest.sha256, manifest)
   t.mock.method(globalThis, 'fetch', fetcher)
   const f = await fixture(t)
   const route = api + '/plugin-release'
-  const legacy = z.strictObject({ release: pluginReleaseSchema.nullable() })
-  const git = z.strictObject({ release: pluginGitReleaseSchema.nullable() })
+  const legacy = z.strictObject({ release: pluginReleaseSchema.omit({ dshRange: true }).nullable() })
+  const git = z.strictObject({ release: pluginGitReleaseSchema.omit({ dshRange: true }).nullable() })
   const request = (query = '') => f.request(route + query, { headers: dev() })
   const plain = await request()
   assert.equal(plain.status, 200)
@@ -161,7 +163,15 @@ test('plugin release endpoint negotiates Git metadata and preserves strict legac
   const extended = await request('?capabilities=git')
   assert.equal(extended.status, 200)
   assert.deepEqual(git.parse(await extended.json()), { release: { ...releaseManifest, commit: releaseCommit } })
-  assert.equal((await request('?capabilities=other')).status, 400)
+  const range = await request('?capabilities=range')
+  assert.equal(range.status, 200)
+  assert.deepEqual(await range.json(), { release: manifest })
+  for (const capabilities of ['git,range', 'range,git']) {
+    const both = await request('?capabilities=' + capabilities)
+    assert.equal(both.status, 200)
+    assert.deepEqual(await both.json(), { release: { ...manifest, commit: releaseCommit } })
+  }
+  assert.equal((await request('?capabilities=bogus')).status, 400)
   assert.equal((await request('?unexpected=git')).status, 400)
   assert.equal(requests.length, 4)
 })
@@ -170,7 +180,7 @@ test('plugin release endpoint still serves the tarball when the Git ref lookup f
   const { fetcher, requests } = releaseFetcher('failed')
   t.mock.method(globalThis, 'fetch', fetcher)
   const f = await fixture(t)
-  for (const query of ['?capabilities=git', '']) {
+  for (const query of ['?capabilities=git', '?capabilities=git,range', '']) {
     const response = await f.request(api + '/plugin-release' + query, { headers: dev() })
     assert.equal(response.status, 200)
     assert.deepEqual(await response.json(), { release: releaseManifest })

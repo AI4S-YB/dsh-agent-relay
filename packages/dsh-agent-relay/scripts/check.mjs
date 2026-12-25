@@ -10,6 +10,8 @@ import { clientFile, renderClient } from './build-client.mjs'
 const directory = fileURLToPath(new URL('../', import.meta.url))
 const scratch = fileURLToPath(new URL('../.local/tmp/', import.meta.url))
 export const packageId = '@local/dsh-agent-relay'
+export const targetDshVersion = '0.3.0-rc.3'
+export const supportedDshRange = '>=0.3.0-rc.1 <0.4.0-0'
 export const skills = ['relay-pack', 'relay-consume']
 const expectedPatch = [
   '- insert:', '    - id: agent-relay', "      name: '@local/dsh-agent-relay'", '    - id: agent-relay-skills',
@@ -45,18 +47,18 @@ export async function pack(destination) {
   assert.equal(extract('cordis.patch.yml'), expectedPatch)
   assert.ok(extract('src/host/protocol.js').includes('renderRelayContextEnvelope'))
   for (const skill of skills) assert.match(extract('skills/' + skill + '/SKILL.md'), new RegExp('^---\nname: ' + skill + '\n'))
-  return { path, sha256, version: manifest.version, dshVersion: manifest.engines.dsh }
+  return { path, sha256, version: manifest.version, dshVersion: targetDshVersion, dshRange: manifest.engines.dsh }
 }
 
 export async function validate() {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
   assert.equal(manifest.name, packageId)
   assert.match(manifest.version, /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/)
-  assert.equal(manifest.engines.dsh, '0.3.0-rc.3')
+  assert.equal(manifest.engines.dsh, supportedDshRange)
   for (const name of ['dsh-credentials', 'dsh-tools']) {
-    assert.equal(manifest.dependencies['@deepseek-ai/' + name], manifest.engines.dsh)
+    assert.equal(manifest.dependencies['@deepseek-ai/' + name], supportedDshRange)
   }
-  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], manifest.engines.dsh)
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], supportedDshRange)
   assert.equal(manifest.private, true)
   assert.equal(manifest.type, 'module')
   assert.deepEqual(manifest.exports, { '.': './index.js', './client': './client.js' })

@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { sessionKey } from '../src/host/links.js'
+import { satisfiesDshRange } from '../src/host/plugin-release.js'
 import { pack, skills, validate, withScratch } from './check.mjs'
 
 const repository = new URL('../../../', import.meta.url)
@@ -650,9 +651,9 @@ await withScratch('relay-web-smoke-', async temporary => {
   }
   try {
     const tarball = await pack(temporary)
-    const { version, sha256, dshVersion } = tarball
+    const { version, sha256, dshVersion, dshRange } = tarball
     const previous = process.env.RELAY_SMOKE_PREVIOUS_TARBALL
-    const releaseFixture = 'data:text/javascript,' + encodeURIComponent('(' + installReleaseFixture + ')(' + JSON.stringify({ version, sha256, dshVersion }) + ')')
+    const releaseFixture = 'data:text/javascript,' + encodeURIComponent('(' + installReleaseFixture + ')(' + JSON.stringify({ version, sha256, dshVersion, dshRange }) + ')')
     const relay = launch(process.execPath, ['--import', releaseFixture, 'packages/server/dist/main.js'], {
       HOST: '127.0.0.1', PORT: '0', SQLITE_PATH: ':memory:', STORAGE_ROOT: join(temporary, 'storage'),
       AUTH_MODE: 'local', LOCAL_TEAM_PASSCODE: '', LOCAL_ALLOW_SELF_REGISTER: 'true', LOCAL_USERS: 'smoke_a:Smoke A,smoke_b:Smoke B,smoke_c:Smoke C',
@@ -671,21 +672,12 @@ await withScratch('relay-web-smoke-', async temporary => {
     const installPath = previous ? resolve(previous) : tarball.path
     const previousVersion = previous ? JSON.parse(execFileSync('tar', ['-xOzf', installPath, 'package/package.json'],
       { encoding: 'utf8' })).version : undefined
-    let runtimeInstallPath = installPath
-    const runtimeVersion = execFileSync('dsh', ['--version'], { encoding: 'utf8' }).trim().match(/\d+\.\d+\.\S+/u)?.[0]
-    if (runtimeVersion && runtimeVersion !== dshVersion) {
-      const compatibilityRoot = join(temporary, 'compatibility-package')
-      await mkdir(compatibilityRoot)
-      execFileSync('tar', ['-xzf', installPath, '-C', compatibilityRoot])
-      const manifestPath = join(compatibilityRoot, 'package', 'package.json')
-      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
-      manifest.engines = { ...manifest.engines, dsh: runtimeVersion }
-      await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
-      runtimeInstallPath = join(temporary, 'local-dsh-agent-relay-' + version + '-compatible.tgz')
-      execFileSync('tar', ['-czf', runtimeInstallPath, '-C', compatibilityRoot, 'package'])
-      console.log('PASS DSH runtime ' + runtimeVersion + ' differs from target ' + dshVersion + '; isolated compatibility tarball used')
-    }
-    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', runtimeInstallPath, '--ignore-scripts'])
+    const runtimeVersion = execFileSync('dsh', ['--version'], {
+      encoding: 'utf8', cwd: launchDirectory, env: { ...env, DSH_HOME: home },
+    }).trim().match(/\d+\.\d+\.\d+(?:-[\w.-]+)?/u)?.[0]
+    assert.ok(satisfiesDshRange(runtimeVersion, dshRange), 'DSH runtime outside supported range')
+    console.log('PASS DSH runtime ' + runtimeVersion + ' satisfies ' + dshRange)
+    const install = launch('dsh', ['plugin', '--profile', 'web', 'add', installPath, '--ignore-scripts'])
     const installed = await Promise.race([install.result, delay(180_000, { code: 'timeout' }, { signal: exitAbort.signal, ref: false })])
     assert.equal(installed.code, 0, 'DSH plugin add failed: ' + install.logs.split('\n').slice(-12).map(safe).join('\n'))
     console.log('PASS isolated tarball install SHA-256 ' + createHash('sha256').update(await readFile(installPath)).digest('hex'))
@@ -873,7 +865,7 @@ await withScratch('relay-web-smoke-', async temporary => {
     const alternate = again.downloadedFiles.find(file => file.fileId === current.fileId)
     assert.equal(await readFile(alternate.conflictSavedAs, 'utf8'), 'B edit')
     assert.equal(await readFile(current.localPath, 'utf8'), 'C edit')
-    assert.doesNotMatch(web.logs, /skip.*incompatible|incompatible.*skip/i)
+    assert.doesNotMatch(install.logs + '\n' + web.logs, /skip.*incompatible|incompatible.*skip|incompatible with dsh/i)
     console.log('PASS zero incompatible bundle skips')
     console.log('PASS C sync only latest files, preserve C edit and gate draft acknowledgement')
     console.log('PASS live DSH browser clicked footer and thread, rendered boundary, nodes, picker and handoff quote, and created, linked and opened a new session with zero uncaught exceptions')

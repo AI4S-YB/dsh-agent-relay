@@ -327,9 +327,14 @@ export function createApp(config: Config, options: {
     app.get('/api/v1/plugin-release', async c => {
       const { capabilities } = parse(pluginReleaseQuerySchema, c.req.query())
       const release = await pluginRelease()
-      if (capabilities === 'git' || !release) return c.json({ release })
-      const { version, dshVersion, sha256 } = release
-      return c.json({ release: { version, dshVersion, sha256 } })
+      if (!release) return c.json({ release: null })
+      const requested = new Set(capabilities?.split(','))
+      const { version, dshVersion, sha256, commit, dshRange } = release
+      return c.json({ release: {
+        version, dshVersion, sha256,
+        ...(requested.has('git') && commit ? { commit } : {}),
+        ...(requested.has('range') && dshRange ? { dshRange } : {}),
+      } })
     })
     if (config.webDistDir) {
       app.all('/api/*', () => { throw notFound() }); app.all('/auth/*', () => { throw notFound() })
