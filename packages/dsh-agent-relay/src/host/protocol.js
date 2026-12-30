@@ -123,6 +123,7 @@ export const v2TaskSummarySchema = z.strictObject({
   effectiveRole: taskRoleSchema, localRole: taskRoleSchema.nullable(), memberCount: cursor, threadCount: cursor,
   createdBy: id, createdAt: timestamp, updatedAt: timestamp,
 })
+export const taskAudienceSchema = z.object({ members: z.array(z.object({ userId: id })) })
 export const v2TasksListResponseSchema = z.strictObject({ tasks: z.array(v2TaskSummarySchema), truncated: z.boolean() })
 export const v2ThreadCapabilitiesSchema = z.strictObject({
   canView: z.boolean(), canReply: z.boolean(), canAppendHandoff: z.boolean(), canUpload: z.boolean(),
@@ -324,3 +325,16 @@ export function safeFilename(input) {
   }
   return shortened.replace(/[.\s]+$/gu, '') || 'attachment'
 }
+
+export const inboxItemSchema = z.strictObject({
+  threadId: id, threadTitle: text, nodeSeq: seq, askIndex: z.number().int().nonnegative(),
+  latestHandoffSeq: seq, requesterName: text, promptText: text,
+  targets: z.array(z.strictObject({
+    id, userId: id, displayName: text, status: z.enum(['open','blocked','responded','withdrawn']),
+    replyNodeSeq: seq.nullable(), resolvedAt: z.string().nullable(),
+  })),
+})
+export const v2InboxResponseSchema = z.strictObject({
+  waitingCount: z.number().int().nonnegative(), sentOpenCount: z.number().int().nonnegative(), items: z.array(inboxItemSchema),
+})
+export const withdrawalSchema = z.strictObject({ withdrawnCount: cursor })

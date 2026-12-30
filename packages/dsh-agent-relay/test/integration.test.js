@@ -22,19 +22,20 @@ const { serve } = await import(pathToFileURL(require.resolve('@hono/node-server'
 const signal = () => AbortSignal.timeout(15_000)
 const close = server => new Promise(resolve => server.close(resolve))
 
-test('DSH range includes prereleases between the two boundaries', () => {
-  const release = { version: '0.4.1', dshVersion: '0.3.0-rc.3', dshRange: supportedDshRange, sha256: 'a'.repeat(64) }
+test('DSH range covers supported 0.3 and 0.4 releases', () => {
+  const release = { version: '0.4.1', dshVersion: '0.4.0-rc.1', dshRange: supportedDshRange, sha256: 'a'.repeat(64) }
   assert.deepEqual(pluginReleaseSchema.parse({ release }), { release })
-  for (const running of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0', '0.3.5', '0.3.99', '0.3.1-alpha']) {
+  for (const running of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0', '0.3.5', '0.3.99', '0.3.1-alpha',
+    '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0', '0.4.1', '0.4.99']) {
     assert.equal(satisfiesDshRange(running, supportedDshRange), true, running)
     assert.equal(compatibleUpdate(release, '0.4.0', running)?.version, release.version)
   }
-  for (const running of ['0.2.9', '0.3.0-rc.0', '0.3.0-alpha.1', '0.4.0-0', '0.4.0-alpha.1', '0.4.0-rc.1',
-    '0.4.0', '1.0.0', '', 'invalid', '0.3.0-', '0.3.0-rc.01', '0.3.0-rc..1', '0.03.0', null]) {
+  for (const running of ['0.2.9', '0.3.0-rc.0', '0.3.0-alpha.1', '0.4.0-0', '0.4.0-alpha.1', '0.5.0-0',
+    '0.5.0', '1.0.0', '', 'invalid', '0.3.0-', '0.3.0-rc.01', '0.3.0-rc..1', '0.03.0', null]) {
     assert.equal(satisfiesDshRange(running, supportedDshRange), false, running)
     assert.equal(compatibleUpdate(release, '0.4.0', running), null)
   }
-  assert.equal(compatibleUpdate({ ...release, dshRange: '>0.3.0' }, '0.4.0', release.dshVersion), null)
+  assert.equal(compatibleUpdate({ ...release, dshRange: '>0.4.0' }, '0.4.0', release.dshVersion), null)
 })
 
 test('DSH ranges compare prerelease identifiers and reject malformed branches', () => {
@@ -178,7 +179,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
           if (capabilities === 'git,range' && rangeError) {
             return Response.json({ error: { code: rangeError } }, { status: 400 })
           }
-          return Response.json({ release: { version: '0.4.2', dshVersion: '0.3.0-rc.3',
+          return Response.json({ release: { version: '0.5.1', dshVersion: '0.3.0-rc.3',
             ...(capabilities === 'git,range' ? { dshRange: supportedDshRange } : {}),
             sha256: 'a'.repeat(64), commit: releaseCommit } })
         }
@@ -210,7 +211,7 @@ test('real Relay REST integration covers confirmations, file verification, full/
        const target = { sessionId: 'target' }
       const priorRelease = (await call('checkPluginUpdate', source)).update
       assert.deepEqual(releaseQueries.splice(0), ['git,range', 'git'])
-      assert.equal(priorRelease.version, '0.4.2')
+      assert.equal(priorRelease.version, '0.5.1')
       rangeError = 'release_unavailable'
       await assert.rejects(call('checkPluginUpdate', source), { code: rangeError })
       assert.deepEqual(releaseQueries.splice(0), ['git,range'])
@@ -636,6 +637,22 @@ test('v2 host enforces viewer capabilities, open auto-join, and task-admin statu
     assert.equal(changed.thread.status, 'resolved')
     await assert.rejects(admin.runtime.session.setThreadMode({ threadId: managed.id, accountId: userC.user.id, discussionMode: 'open' }, AbortSignal.timeout(5_000)), { code: 'forbidden' })
     const owner = makeRuntime(userA.token, 'owner')
+    const ask = await request('/api/v2/threads/' + openThread.id + '/nodes', userA.token, {
+      kind: 'handoff', packet: { schemaVersion: 1, conclusion: 'Review', ask: [{ text: 'First' }, { text: 'Second' }] },
+      requestTargets: [0,1].map(askIndex => ({ askIndex, userIds: [userB.user.id] })),
+    }, 'POST', 'host-inbox')
+    assert.equal(ask.status, 201)
+    const waiting = () => viewer.runtime.session.getInbox({ tab: 'waiting' }, signal())
+    const inbox = await waiting()
+    assert.equal(inbox.waitingCount, 2)
+    const [one,two] = inbox.items
+    await viewer.runtime.session.postNote({ threadId: one.threadId, bodyText: 'done', replyToSeq: one.nodeSeq,
+      resolveTargetIds: [one.targets[0].id] }, signal())
+    assert.equal((await waiting()).waitingCount, 1)
+    assert.equal((await owner.runtime.session.withdraw(two, signal())).withdrawnCount, 1)
+    assert.equal((await waiting()).waitingCount, 0)
+    const sent = await owner.runtime.session.getInbox({ tab: 'sent' }, signal())
+    assert.deepEqual(sent.items.map(i => i.targets[0].status).sort(), ['responded','withdrawn'])
     const opened = await owner.runtime.session.setThreadMode({ threadId: managed.id, accountId: userA.user.id, discussionMode: 'open' }, AbortSignal.timeout(5_000))
     assert.equal(opened.thread.discussionMode, 'open')
     await owner.runtime.session.setThreadStatus({ threadId: managed.id, accountId: userA.user.id, status: 'archived' }, AbortSignal.timeout(5_000))

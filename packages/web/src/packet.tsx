@@ -23,8 +23,19 @@ function Rows({ name, label, children }: { name: string; label: string; children
 export function PacketFields({ users, nodes = [], conclusion, onConclusion }: {
   users: User[]; nodes?: ThreadNode[]; conclusion: string; onConclusion: (value: string) => void
 }) {
+  const [picked, setPicked] = useState<number[]>([])
   const earlier = nodes.filter(node => node.kind === 'handoff')
+  const latest = earlier.reduce((n,item) => Math.max(n,item.seq),0)
+  const notes = nodes.filter(node => node.kind === 'note' && node.seq > latest)
   return <div className="stack">
+    {!!notes.length && <details><summary>自上次交接以来有 {notes.length} 条轻回复，勾选可带入本次交接摘录</summary>
+      {notes.map(note => note.kind === 'note' && <div key={note.id}>
+        <label><input type="checkbox" name="note-pick" value={note.seq} checked={picked.includes(note.seq)}
+          onChange={e => setPicked(e.target.checked ? [...picked,note.seq] : picked.filter(n => n !== note.seq))} />
+          同事轻回复 #{note.seq} ({note.author.displayName}) · {note.bodyText}</label>
+        {picked.includes(note.seq) && <textarea required name={'note-edit-' + note.seq} defaultValue={note.bodyText} />}
+      </div>)}
+    </details>}
     <label>当前结论<textarea name="conclusion" value={conclusion} onChange={event => onConclusion(event.target.value)} rows={3} required placeholder="交接给同事的阶段性结论" /></label>
     <Rows name="refs" label="外部路径引用（/work/... 等大数据目录，不上传）">{id => <>
       <label>路径<input name={`ref-path-${id}`} placeholder="/work/..." /></label>
@@ -32,12 +43,14 @@ export function PacketFields({ users, nodes = [], conclusion, onConclusion }: {
       <label>标签（可选）<input name={`ref-label-${id}`} /></label>
       <label>说明（可选）<input name={`ref-note-${id}`} /></label>
     </>}</Rows>
-    <Rows name="ask" label="请同事判断或推进">{id => <>
+    <p className="muted">通知对象 · 请求中指派的同事会收到 @ 提及。</p>
+    <Rows name="ask" label="处理对象 · 请同事判断或推进">{id => <>
       <label>请求<textarea name={`ask-text-${id}`} rows={2} /></label>
       <fieldset><legend>接收人（可选）</legend><MemberPicker users={users} name={`ask-to-${id}`} /></fieldset>
+      <label><input type="checkbox" name={`track-${id}`} />请接收人回复结单</label>
     </>}</Rows>
     <details className="field-section"><summary>已定边界</summary><label>每行一条<textarea name="locked" rows={3} /></label></details>
-    <details className="field-section"><summary>待核实 / 可推翻假设</summary><label>每行一条<textarea name="assumptions" rows={3} /></label></details>
+    <details className="field-section"><summary>待核实 / 可推翻假设</summary><label>每行一条<textarea name="assumptions" rows={3} /></label><label><input type="checkbox" name="clearAssumptions" />留空时清除已有假设</label></details>
     <Rows name="ruled" label="已排除方案">{id => <>
       <label>方案<input name={`ruled-option-${id}`} /></label>
       <label>排除理由<textarea name={`ruled-reason-${id}`} rows={2} /></label>
@@ -56,7 +69,7 @@ export function PacketFields({ users, nodes = [], conclusion, onConclusion }: {
       <label>标签<input name={`excerpt-label-${id}`} /></label>
       <label>原话内容<textarea name={`excerpt-content-${id}`} rows={3} /></label>
       <label>轮次（可选）<input name={`excerpt-turn-${id}`} type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" /></label>
-      <label className="choice"><input name={`excerpt-redacted-${id}`} type="checkbox" />已脱敏</label>
+      <label className="choice"><input name={`excerpt-redacted-${id}`} type="checkbox" />已删节</label>
     </>}</Rows>
   </div>
 }
@@ -72,7 +85,7 @@ export function choices(data: FormData, name: string): string[] {
   return data.getAll(name).filter(value => typeof value === 'string')
 }
 
-export function packetFrom(data: FormData): HandoffPacketV1 {
+export function packetFrom(data: FormData, nodes: ThreadNode[] = []): HandoffPacketV1 {
   const text = (name: string) => field(data, name).trim()
   const lines = (name: string) => text(name).split('\n').map(line => line.trim()).filter(Boolean)
   const conclusion = text('conclusion')
@@ -109,6 +122,12 @@ export function packetFrom(data: FormData): HandoffPacketV1 {
     else if (targetSeq || whatChanged) throw new DraftError('请为修正选择前序节点并填写修改内容。')
   }
   const excerpts: NonNullable<HandoffPacketV1['excerpts']> = []
+  for (const seq of choices(data, 'note-pick')) {
+    const note = nodes.find(n => n.seq === Number(seq))
+    if (note?.kind !== 'note') continue
+    const content = field(data, 'note-edit-' + seq)
+    excerpts.push({ speaker: 'external', label: `同事轻回复 #${seq} (${note.author.displayName})`, content, redacted: content !== note.bodyText })
+  }
   for (const id of choices(data, 'excerpts-rows')) {
     const label = text(`excerpt-label-${id}`)
     const content = field(data, `excerpt-content-${id}`)
@@ -126,6 +145,6 @@ export function packetFrom(data: FormData): HandoffPacketV1 {
   return {
     schemaVersion: 1, conclusion, ask, locked: lines('locked'), ruledOut, supersedes, excerpts,
     ...(refs.length && { refs }),
-    ...(openAssumptions.length > 0 && { openAssumptions }),
+    ...((openAssumptions.length > 0 || data.has('clearAssumptions')) && { openAssumptions }),
   }
 }

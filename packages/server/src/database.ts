@@ -14,7 +14,7 @@ export function openDatabase(path: string): RelayDatabase {
     db.pragma('journal_mode = WAL')
     db.pragma('foreign_keys = ON')
     let version = db.pragma('user_version', { simple: true }) as number
-    if (version > 3) throw new Error('Unsupported database version ' + version)
+    if (version > 4) throw new Error('Unsupported database version ' + version)
     if (version < 2) {
       db.transaction(() => {
         db.exec(schema)
@@ -25,7 +25,9 @@ export function openDatabase(path: string): RelayDatabase {
     }
     if (version === 2) {
       db.transaction(() => migrateV3(db)).immediate()
+      version = 3
     }
+    if (version === 3) db.transaction(() => migrateV4(db)).immediate()
     return db
   } catch (error) {
     db.close()
@@ -61,6 +63,65 @@ function migrationCollisionError(db: RelayDatabase): Error | undefined {
     crossNamespace.length > 0 ? `Username/email collisions: ${JSON.stringify(crossNamespace)}` : '',
   ].filter(Boolean).join('; ')
   return new Error('Cannot migrate database to v3: ' + details)
+}
+
+function migrateV4(db: RelayDatabase) {
+  db.exec(`ALTER TABLE api_tokens
+  ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'
+  CHECK (scope IN ('full', 'cli_draft'));
+
+ALTER TABLE node_files
+  ADD COLUMN draft_only INTEGER NOT NULL DEFAULT 0
+  CHECK (draft_only IN (0, 1));
+
+-- 2) Private drafts (existing-thread append, owner-only, 24h TTL)
+CREATE TABLE IF NOT EXISTS private_drafts (
+  id TEXT PRIMARY KEY,                              -- drf_<uuid>
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  owner_id TEXT NOT NULL REFERENCES users(id),
+  base_latest_handoff_seq INTEGER NOT NULL CHECK (base_latest_handoff_seq >= 0),
+  payload_json TEXT NOT NULL,                       -- validated draft packet + optional mentions/requestTargets/replaces
+  staged_file_id TEXT REFERENCES node_files(id),    -- optional single draft_only=1 staged file (P0)
+  revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,                                 -- non-null once published via appendNode
+  published_node_id TEXT REFERENCES thread_nodes(id)
+);
+CREATE INDEX IF NOT EXISTS private_drafts_by_owner
+  ON private_drafts(owner_id, consumed_at, expires_at);
+CREATE INDEX IF NOT EXISTS private_drafts_by_expiry
+  ON private_drafts(expires_at) WHERE consumed_at IS NULL;
+
+-- 3) Flat per-recipient request targets (no parent thread_requests table)
+CREATE TABLE IF NOT EXISTS request_targets (
+  id TEXT PRIMARY KEY,                              -- rqt_<uuid>
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  node_seq INTEGER NOT NULL CHECK (node_seq > 0),
+  ask_index INTEGER NOT NULL CHECK (ask_index >= 0),
+  requester_id TEXT NOT NULL REFERENCES users(id),
+  user_id TEXT NOT NULL REFERENCES users(id),
+  prompt_text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open'
+    CHECK (status IN ('open', 'responded', 'withdrawn')),
+  reply_node_seq INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT,
+  UNIQUE (thread_id, node_seq, ask_index, user_id),
+  FOREIGN KEY (thread_id, node_seq) REFERENCES thread_nodes(thread_id, seq),
+  FOREIGN KEY (thread_id, reply_node_seq) REFERENCES thread_nodes(thread_id, seq)
+);
+CREATE INDEX IF NOT EXISTS request_targets_by_user
+  ON request_targets(user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS request_targets_by_requester
+  ON request_targets(requester_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS request_targets_by_thread_node
+  ON request_targets(thread_id, node_seq, ask_index);
+`)
+  if ((db.pragma('foreign_key_check') as unknown[]).length) throw new Error('Foreign key violation after migration')
+  db.pragma('user_version = 4')
 }
 
 function migrateV3(db: RelayDatabase): void {

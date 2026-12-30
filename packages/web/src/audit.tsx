@@ -4,6 +4,7 @@ import { api, message } from './api.js'
 import { Feedback, Time } from './ui.js'
 
 const actionLabels: Record<AuditActionV2, string> = {
+  'request.responded': '回复结单', 'request.withdrawn': '撤回请求',
   'user.created': '创建账号',
   'user.updated': '更新账号',
   'user.disabled': '停用账号',
@@ -19,7 +20,7 @@ const actionLabels: Record<AuditActionV2, string> = {
   'thread.updated': '更新议题',
   'thread.mode_changed': '切换讨论模式',
   'thread.member_added': '添加议题成员',
-  'thread.member_auto_joined': '开放讨论自动加入',
+  'thread.member_auto_joined': '任务成员可参与自动加入',
   'thread.member_removed': '移除议题成员',
   'thread.owner_transferred': '转让议题 Owner',
   'thread.task_attached': '新增任务挂载',

@@ -18,7 +18,7 @@ import {
   normalizeUsername, ScryptSemaphore, verifyDummyPassword, verifyPassword,
 } from './security.js'
 
-export type AuthContext = { user: V2MeUser; kind: 'cookie' | 'bearer' | 'dev'; sessionId?: string }
+export type AuthContext = { user: V2MeUser; kind: 'cookie' | 'bearer' | 'dev'; sessionId?: string; tokenScope?: 'full' | 'cli_draft' }
 export type RelayEnv = { Variables: { user: User; auth: AuthContext } }
 type RelayContext = Context<RelayEnv>
 
@@ -32,7 +32,7 @@ export interface AuthProvider {
 export const cookieName = 'agent_relay_session'
 const sessionLifetime = 7 * 24 * 60 * 60
 const userColumns = 'id, username, display_name AS displayName, email, created_at AS createdAt'
-const tokenColumns = `id, name, last_used_at AS lastUsedAt, expires_at AS expiresAt,
+const tokenColumns = `scope, id, name, last_used_at AS lastUsedAt, expires_at AS expiresAt,
   revoked_at AS revokedAt, created_at AS createdAt`
 const secret = (prefix: string) => prefix + randomBytes(32).toString('base64url')
 
@@ -165,15 +165,15 @@ export function createAuthProvider(db: RelayDatabase, config: Config): AuthProvi
       const match = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(authorization)
       if (!match) return undefined
       const at = new Date().toISOString()
-      const used = db.prepare<[string, string, string, string], { userId: string }>(`
+      const used = db.prepare<[string, string, string, string], { userId: string; scope: 'full' | 'cli_draft' }>(`
         UPDATE api_tokens SET last_used_at = MAX(COALESCE(last_used_at, ?), ?)
         WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
           AND EXISTS (SELECT 1 FROM users WHERE users.id = api_tokens.user_id AND users.disabled_at IS NULL)
-        RETURNING user_id AS userId
+        RETURNING user_id AS userId, scope
       `).get(at, at, sha256(match[1]), at)
       if (!used) return undefined
       const user = v2MeUser(db, used.userId)
-      return user ? { user, kind: 'bearer' } : undefined
+      return user ? { user, kind: 'bearer', tokenScope: used.scope } : undefined
     }
     const cookie = getCookie(c, cookieName)
     if (cookie) {
@@ -365,12 +365,12 @@ export function mountIdentityRoutes(app: Hono<RelayEnv>, db: RelayDatabase, conf
       idempotentProtocol(database, 'v2', key, scope, actorId, request, status, action, replay))
     const result = run(db, idempotencyKey(c, protocol === 'v2'), 'create-token', userId, raw, 201, () => {
       const createdAt = new Date().toISOString()
-      const expiresAt = body.expiresAt ? new Date(body.expiresAt).toISOString() : null
+      const expiresAt = body.expiresAt ? new Date(body.expiresAt).toISOString() : body.scope === 'cli_draft' ? new Date(Date.now() + 30 * 86400000).toISOString() : null
       if (expiresAt !== null && expiresAt <= createdAt) throw invalid('expiresAt must be in the future')
       const plaintext = secret('art_')
-      const token: ApiToken = { id: `tok_${randomUUID()}`, name: body.name, lastUsedAt: null, expiresAt, revokedAt: null, createdAt }
-      db.prepare('INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(token.id, userId, token.name, sha256(plaintext), expiresAt, createdAt)
+      const token: ApiToken = { scope: body.scope ?? 'full', id: `tok_${randomUUID()}`, name: body.name, lastUsedAt: null, expiresAt, revokedAt: null, createdAt }
+      db.prepare('INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at, created_at, scope) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(token.id, userId, token.name, sha256(plaintext), expiresAt, createdAt, token.scope)
       return { token, plaintext }
     }, ({ token }) => ({ token }))
     return c.json(result.body, result.status)

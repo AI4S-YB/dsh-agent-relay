@@ -23,6 +23,8 @@ export const AUDIT_ACTIONS = [
   'thread.task_attached',
   'thread.task_detached',
   'thread.task_moved',
+  'request.responded',
+  'request.withdrawn',
   'thread.mode_changed',
   'thread.member_auto_joined',
 ] as const

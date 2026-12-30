@@ -6,9 +6,9 @@ import { browserStaging, listWorkspaceDir, cachedFile, readCachedChunk, saveFile
 import { readTurns } from './history.js'
 import { atomicWrite, createLinks, privateDirectory, serialize, sessionKey } from './links.js'
 import { compatibleUpdate, installedVersion, pluginReleaseSchema, runningDshVersion } from './plugin-release.js'
-import { fileResponseSchema, markReadSchema, v2NodeResponseSchema, renderHandoffMarkdown,
+import { v2InboxResponseSchema, withdrawalSchema, fileResponseSchema, markReadSchema, v2NodeResponseSchema, renderHandoffMarkdown,
   renderRelayContextEnvelope, sessionSyncSummarySchema, syncSummarySchema, v2ThreadDetailResponseSchema, v2ThreadResponseSchema,
-  v2ThreadsResponseSchema, v2TasksListResponseSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema,
+  v2ThreadsResponseSchema, v2TasksListResponseSchema, taskAudienceSchema, usersResponseSchema, threadFilesResponseSchema, versionConflictTipSchema,
   audienceConflictDetailsSchema } from './protocol.js'
 import { createSettings } from './settings.js'
 
@@ -114,10 +114,14 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       expectedMemberIds = [...new Set([...memberIds, account.id])].sort()
       if (draft.expectedMemberIds && sortedIds(draft.expectedMemberIds) !== sortedIds(expectedMemberIds)) throw new RelayError('audience_changed')
       recipients = memberIds.filter(id => id !== account.id).map(id => activeUsers.get(id)).filter(Boolean)
-      viewers = []
+      const { members } = await api.json('/api/v2/tasks/' + encodeURIComponent(task.id), taskAudienceSchema, { signal })
+      const inherited = draft.expectedRecipientIds ?? members.map(member => member.userId).filter(id => activeUsers.has(id))
+      expectedRecipientIds = [...new Set([...expectedMemberIds, ...inherited])].sort()
+      viewers = expectedRecipientIds.filter(id => !expectedMemberIds.includes(id)).map(id => activeUsers.get(id)).filter(Boolean)
+      if (viewers.length + expectedMemberIds.length !== expectedRecipientIds.length) throw new RelayError('audience_changed')
       tasks = [{ taskId: task.id, title: task.title }]
-      taskScopeNotice = '所属任务「' + task.title + '」及其上级任务成员也将只读可见' +
-        (discussionMode === 'open' ? '，并在开放讨论中可回复并自动加入' : '') + '。'
+      taskScopeNotice = '所属任务「' + task.title + '」及其上级任务成员也可查看与下载' +
+        (discussionMode === 'open' ? '，首次发言将自动加入直属成员' : '') + '。'
     } else {
       existing = source
       if (existing.thread.status === 'archived') throw new RelayError('thread_archived')
@@ -219,9 +223,13 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
         const created = draft.kind === 'new' ? await retryWrite(() => api.json(threadsPath, v2ThreadResponseSchema, {
           signal, token, method: 'POST', key: inline ? key : key + '-thread', json: {
             taskId: draft.taskId, title: draft.title, ...(draft.memberIds ? { memberIds: draft.memberIds } : {}),
-            discussionMode: plan.discussionMode, ...(inline ? { initialNode: base } : {}),
+            discussionMode: plan.discussionMode, expectedRecipientIds: plan.expectedRecipientIds, ...(inline ? { initialNode: base } : {}),
           },
-        }), signal) : undefined
+        }), signal).catch(error => {
+          const audience = audienceConflictDetailsSchema.safeParse(error.details)
+          if (error.code === 'audience_changed' && audience.success) error.audienceConflict = audience.data
+          throw error
+        }) : undefined
         const id = created?.thread.id ?? draft.threadId
         const path = pathFor(id)
         const uploadedFiles = []
@@ -437,6 +445,13 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
     async listTasks(_request, signal) {
       return listTasks(signal)
     },
+    async getInbox({ tab }, signal) {
+      return api.json('/api/v2/inbox?tab=' + tab, v2InboxResponseSchema, { signal })
+    },
+    async withdraw({ threadId, nodeSeq, askIndex }, signal) {
+      return api.json(pathFor(threadId) + '/nodes/' + nodeSeq + '/asks/' + askIndex + '/withdraw',
+        withdrawalSchema, { signal, method: 'POST', key: randomUUID(), json: {} })
+    },
     async listThreads({ sessionId, status, taskId, includeSubtree }, signal) {
       const query = new URLSearchParams()
       if (status) query.set('status', status)
@@ -538,7 +553,7 @@ export function createRuntime(ctx, raw, reference, fetcher = fetch) {
       const token = await settings.resolveToken()
       if (!token) throw new RelayError('credential_missing')
       const result = await retryWrite(() => api.json(pathFor(request.threadId) + '/nodes', v2NodeResponseSchema,
-        { signal, token, method: 'POST', key, json: { kind: 'note', bodyText, replyToSeq,
+        { signal, token, method: 'POST', key, json: { kind: 'note', bodyText, replyToSeq, resolveTargetIds: request.resolveTargetIds,
           ...(expectedRecipientIds ? { expectedRecipientIds } : {}),
           ...(expectedMembershipRevision !== undefined ? { expectedMembershipRevision } : {}),
           ...(expectedMountRevision !== undefined ? { expectedMountRevision } : {}) } }), signal)

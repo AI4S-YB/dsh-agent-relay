@@ -14,7 +14,8 @@ interface StoredResult {
 
 export function idempotentProtocol<T, S extends ContentfulStatusCode>(
   db: RelayDatabase, protocol: IdempotencyProtocol, key: string | undefined, scope: string, actorId: string, request: unknown,
-  status: S, action: () => T, forReplay: (body: T) => T = body => body,
+  status: S, action: () => T, forReplay: (body: T) => unknown = body => body,
+  restore: (receipt: unknown) => T = receipt => receipt as T,
 ): { body: T; status: S; replayed: boolean } {
   return db.transaction(() => {
     const requestHash = key === undefined ? '' : hashRequest(request)
@@ -32,7 +33,7 @@ export function idempotentProtocol<T, S extends ContentfulStatusCode>(
           const { error } = JSON.parse(stored.responseJson)
           throw new ApiError(410, error.code, error.message)
         }
-        return { body: JSON.parse(stored.responseJson) as T, status: stored.httpStatus as S, replayed: true }
+        return { body: restore(JSON.parse(stored.responseJson)), status: stored.httpStatus as S, replayed: true }
       }
     }
     const body = action()

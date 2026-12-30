@@ -214,7 +214,7 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accoun
     statusJob.run(signal => services.call('setThreadMode', { ...request, accountId, discussionMode }, signal), onChanged,
       error => { if (identityChanged(error)) services.refresh(true) })
   }
-  const mode = thread.discussionMode === 'open' ? '开放讨论' : '私密讨论'
+  const mode = thread.discussionMode === 'open' ? '任务成员可参与' : '仅成员可发言'
   function setStatus(status) {
     statusJob.run(signal => services.call('setThreadStatus', { ...request, accountId, status }, signal), () => {
       setConfirmArchive(false)
@@ -229,23 +229,24 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accoun
           pill(statusLabels[thread.status], 'status'),
           h('span', null, '已同步 #' + syncedSeq + ' / #' + thread.latestSeq))),
       h('h2', null, thread.title),
+      h('p', { className: 'ar-muted' }, thread.discussionMode === 'open' ? '任务可见成员首次发言将自动加入直属成员' : '任务可见成员可只读查看与下载'),
       hasTasks ? h('div', { className: 'ar-task-mounts' },
         thread.tasks.map(mount => pill(mount.path?.map(item => item.title).join(' / ') || mount.title, 'task', { key: mount.taskId })),
         thread.hasHiddenTasks ? pill('+ 其他任务', 'task') : null) : null,
       h('div', { className: 'ar-audience-strip' },
         ...thread.members.map(member => pill(member.user.displayName, 'member', { key: member.userId, title: member.role === 'owner' ? '发起人' : undefined })),
         viewers.length > 0 && viewers.length <= 4 ? h(React.Fragment, null,
-          h('span', { className: 'ar-audience-label' }, '任务只读'),
+          h('span', { className: 'ar-audience-label' }, '任务继承可见'),
           ...viewers.map(viewer => pill(viewer.displayName, 'viewer', { key: viewer.id }))) :
           viewers.length > 4 ? h('details', { className: 'ar-viewers-disclosure' },
-            h('summary', null, '任务只读可见 (' + viewers.length + ')'),
+            h('summary', null, '任务继承可见 (' + viewers.length + ')'),
             h('div', { className: 'ar-viewers-list' }, viewers.map(viewer => pill(viewer.displayName, 'viewer', { key: viewer.id })))) : null)),
     thread.capabilities.canChangeStatus || thread.capabilities.canChangeMode ? h('details', { className: 'ar-card ar-manage-card' }, h('summary', null, '管理议题'),
       h('div', { className: 'ar-manage-body' },
         thread.capabilities.canChangeMode ? h('div', { className: 'ar-mode-row' }, h('span', null, '讨论模式'),
           h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
-            button('私密讨论', () => setMode('private'), { 'aria-pressed': thread.discussionMode === 'private', disabled: busy }),
-            button('开放讨论', () => setMode('open'), { 'aria-pressed': thread.discussionMode === 'open', disabled: busy }))) : null,
+            button('仅成员可发言', () => setMode('private'), { 'aria-pressed': thread.discussionMode === 'private', disabled: busy }),
+            button('任务成员可参与', () => setMode('open'), { 'aria-pressed': thread.discussionMode === 'open', disabled: busy }))) : null,
         thread.capabilities.canChangeStatus ? group(thread.status === 'open' ? button('结束议题', () => setStatus('resolved'), { disabled: busy || result.loading }) :
           button('重新开启', () => setStatus('open'), { disabled: busy || result.loading }),
         archived || confirmArchive ? null : button('归档议题', () => setConfirmArchive(true), { disabled: busy || result.loading })) : null,
@@ -259,6 +260,7 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accoun
     h(CurrentState, { state: thread.liveState, files: result.data.files.length ? files : { data: [] }, services, request,
       onReplace: thread.capabilities.canReplaceFile && thread.status !== 'archived' ? onReplace : null }),
     h('section', { className: 'ar-sync', 'aria-label': '带入会话' },
+      h('div', { className: 'ar-meta' }, syncPreview(result.data)),
       h('div', { className: 'ar-row ar-sync-bar' },
         button('带入当前会话并对齐', () => sync('prompt'), { className: 'ar-btn-primary', disabled: busy }),
         button('放入输入框', () => sync('draft'), { disabled: busy || !inputActions })),
@@ -273,9 +275,9 @@ function ThreadDetail({ services, ctx, sessionId, inputActions, threadId, accoun
     h(SavedFiles, { services, files: services.saved.get(sessionId)?.filter(file => result.data.files.some(row => row.id === file.fileId)) }),
     h(NodeStream, { nodes, members, users, viewers, files: files.data, services, request }),
     archived ? null : !thread.capabilities.canReply ? h('p', { className: 'ar-readonly-notice', role: 'status' },
-      '当前通过任务只读可见，暂不可回复；如需参与请联系发起人邀请或开启开放讨论。') : h('div', { className: 'ar-reply-box' },
+      '当前通过任务只读可见，暂不可回复；如需参与请联系发起人邀请或开启任务成员可参与。') : h('div', { className: 'ar-reply-box' },
       thread.discussionMode === 'open' && !thread.members.some(member => member.userId === accountId) ?
-        h('p', { className: 'ar-autojoin-hint' }, '开放讨论 · 发送留言后将自动加入本议题直属成员') : null,
+        h('p', { className: 'ar-autojoin-hint' }, '任务成员可参与 · 发送留言后将自动加入本议题直属成员') : null,
       h('form', { className: 'ar-note-form', onSubmit: event => {
         event.preventDefault()
         if (busy || !note.trim()) return
@@ -310,7 +312,7 @@ function ThreadCard({ thread, showStatus = false, onOpen }) {
     h('span', { className: 'ar-preview ar-muted' }, latest ? '#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview : '暂无节点'),
     h('span', { className: 'ar-meta' },
       taskLabel ? pill(taskLabel, 'task') : null,
-      thread.discussionMode === 'open' ? pill('开放', 'open') : null,
+      thread.discussionMode === 'open' ? pill('任务成员可参与', 'open') : null,
       !thread.capabilities.canReply && thread.status !== 'archived' ? pill('仅只读', 'readonly') : null,
       (showStatus || thread.status !== 'open') ? pill(statusLabels[thread.status], 'status') : null,
       h('span', null, thread.members.map(member => member.user.displayName).join('、')), time(thread.updatedAt)))
@@ -460,6 +462,9 @@ function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, sum
       nextReplacement: attachments.some(item => item.replacesFileId === file.fileId) ? undefined : file })
     setView('pack')
   }
+  const [tab,setTab] = React.useState('waiting')
+  const inbox = useRequest(signal => services.call('getInbox', { sessionId, tab }, signal),
+    configured ? JSON.stringify([sessionId, accountId, tab]) : null, revision + readRevision, { retain: true })
   const results = useRequest(signal => services.call('listThreads', { sessionId }, signal), configured && !incompatible ? sessionId : null,
     revision + readRevision, { retain: true })
   const onRead = React.useCallback(() => {
@@ -484,6 +489,7 @@ function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, sum
   return h('section', { ref: panelRef, className: 'ar-panel', 'aria-label': '消息中心' }, styles,
     h('nav', { className: 'ar-topbar', 'aria-label': '消息中心导航' },
       h('div', { className: 'ar-segments' }, button('消息中心', () => viewThread(null), { 'aria-pressed': view === 'center' }),
+        button('收件箱 ' + (inbox.data?.waitingCount ?? ''), () => { setView('inbox'); setReadRevision(n => n+1) }, { 'aria-pressed': view === 'inbox' }),
         button('打包发出' + (count ? ' (' + count + ')' : ''), () => setView('pack'), { 'aria-pressed': view === 'pack' })),
       base ? h('a', { href: base, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '打开完整 Web' }, 'Web ↗') : null),
     update ? h(PluginUpdateBanner, { key: update.version, services, update, installedVersion: release.data.installedVersion }) : null,
@@ -492,6 +498,7 @@ function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, sum
     h(DeltaBanner, { services, sessionId, inputActions, summary, onView: viewThread }),
     notice(incompatible ? errors.server_upgrade_required : !configured && (summary.error || (configured === false ? '请先在插件配置中绑定令牌。' : '正在检查连接…')), !!summary.error),
     notice(results.error, true), results.error ? button('重试', () => services.refresh(true)) : null,
+    configured && view === 'inbox' ? h(Inbox, { services, sessionId, inbox, tab, setTab, viewThread, reload: onRead }) : null,
     configured && view === 'pack' ? h(Pack, { key: sessionId, services, sessionId, currentUserId: summary.user?.id, selectedTaskId: listTaskId, data: results.data, onSent: id => {
       viewThread(id)
       services.refresh()
@@ -502,4 +509,37 @@ function CenterAccount({ services, ctx, sessionId, inputActions, useTabInfo, sum
       limit: listLimit, setLimit: setListLimit, onOpen: viewThread,
       setStatus: value => { setListStatus(value); setListLimit(threadPageSize) },
       setQuery: value => { setListQuery(value); setListLimit(threadPageSize) } }) : null)
+}
+
+function Inbox({ services, sessionId, inbox, tab, setTab, viewThread, reload }) {
+  const job = useJob()
+  const [feedback,setFeedback] = React.useState('')
+  const sent = tab === 'sent'
+  function act(method, threadId, args) {
+    setFeedback('')
+    job.run(signal => services.call(method, { sessionId, threadId, ...args }, signal), value => {
+      if (method === 'syncToSession') {
+        services.showSaved(sessionId, value.downloadedFiles)
+        setFeedback('已带入当前会话，请求仍待处理。')
+      } else reload()
+    })
+  }
+  return h('section', { className: 'ar-list' },
+    group(...['待我处理 (Waiting)','我发出的 (Sent)'].map((label,i) =>
+      button(label, () => setTab(i ? 'sent' : 'waiting'), { key: label, 'aria-pressed': sent === !!i, disabled: job.busy }))),
+    notice(job.error || inbox.error, true), notice(feedback), notice(inbox.data?.items.length === 0 && '暂无请求'),
+    inbox.data?.items.map(({ threadId, threadTitle, requesterName, nodeSeq, askIndex, promptText, targets }) =>
+      h('article', { key: targets[0].id, className: 'ar-card' },
+        h('strong', null, threadTitle + ' #' + nodeSeq + ' · ' + requesterName), h('p', null, promptText),
+        button('打开议题', () => viewThread(threadId)),
+        sent ? group(...targets.map(t => h('span', { key: t.id, className: 'ar-tag' }, t.displayName + ' · ' +
+          ({ open:'待处理', responded:'已回复 #' + t.replyNodeSeq, blocked:'权限受限', withdrawn:'已撤回' })[t.status])),
+          targets.some(t => ['open','blocked'].includes(t.status)) ? button('撤回', () =>
+            act('withdraw',threadId,{ nodeSeq,askIndex }), { disabled: job.busy }) : null)
+        : group(button('带入当前会话', () => act('syncToSession',threadId,{ mode:'full',deliver:'prompt' }), { disabled: job.busy }),
+          h('form', { onSubmit: e => {
+            e.preventDefault()
+            act('postNote',threadId,{ bodyText:e.currentTarget.elements.reply.value, replyToSeq:nodeSeq, resolveTargetIds:[targets[0].id] })
+          } }, h('input', { name:'reply', required:true, 'aria-label':'轻回复' }),
+          h('button', { type:'submit', disabled:job.busy }, '快速轻回复结单'))))))
 }

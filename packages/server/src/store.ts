@@ -1,3 +1,5 @@
+import { applyRequests } from './inbox.js'
+import { checkAppend, readDraft } from './drafts.js'
 import { randomUUID } from 'node:crypto'
 import { emptyThreadLiveState, reduceThreadLiveState } from '@local/agent-relay-shared'
 import type {
@@ -261,8 +263,18 @@ export class RelayStore {
       this.db.prepare(`INSERT INTO thread_read_state (thread_id, user_id, last_read_seq, source, first_seen_at, updated_at)
         VALUES (?, ?, 0, 'thread_member', ?, ?)`).run(id, memberId, at, at)
     }
+    if (input.expectedRecipientIds) {
+      const expected = new Set(input.expectedRecipientIds)
+      const currentRecipientIds = [...activeAudienceUserIds(this.db, id)].sort()
+      if (expected.size !== currentRecipientIds.length || currentRecipientIds.some(id => !expected.has(id))) {
+        throw new ApiError(409, 'audience_changed', 'Thread audience changed', {
+          reason: 'recipients', currentMembershipRevision: 1, currentMountRevision: 1,
+          currentMemberIds: [...new Set([userId, ...input.memberIds ?? []])].sort(), currentRecipientIds,
+        })
+      }
+    }
     audit(this.db, { actorId: userId, action: 'thread.created', objectType: 'thread', objectId: id, metadata: { taskId: input.taskId, discussionMode } })
-    if (input.initialNode) this.appendNode(id, userId, input.initialNode)
+    if (input.initialNode) this.appendNodeV2(id, userId, input.initialNode)
     return this.threadV2(id, userId)
   }
 
@@ -488,11 +500,11 @@ export class RelayStore {
     return this.appendNodeInternal(threadId, userId, input).node
   }
 
-  appendNodeV2(threadId: string, userId: string, input: AppendNodeV2): { node: ThreadNode; autoJoined: boolean } {
-    return this.appendNodeInternal(threadId, userId, input)
+  appendNodeV2(threadId: string, userId: string, input: AppendNodeV2, cookie = false): { node: ThreadNode; autoJoined: boolean } {
+    return this.db.transaction(() => this.appendNodeInternal(threadId, userId, input, cookie)).immediate()
   }
 
-  private appendNodeInternal(threadId: string, userId: string, input: AppendNodeRequest | AppendNodeV2): { node: ThreadNode; autoJoined: boolean } {
+  private appendNodeInternal(threadId: string, userId: string, input: AppendNodeRequest | AppendNodeV2, cookie = false): { node: ThreadNode; autoJoined: boolean } {
     const authz = requireThreadAuthz(this.db, userId, threadId)
     if (authz.status === 'archived') throw archived()
     if (!authz.capabilities.canReply) throw forbidden('Thread reply capability required')
@@ -531,6 +543,20 @@ export class RelayStore {
       }
     }
     const attachments: NodeAttachmentInput[] = input.attachments ?? input.fileIds?.map(fileId => ({ fileId })) ?? []
+    const draftId = 'consumeDraftId' in input ? input.consumeDraftId : undefined
+    if (draftId && 'consumeDraftId' in input) {
+      if (!cookie) throw forbidden('Web confirmation required')
+      checkAppend(this.db, userId, threadId, 'handoff')
+      const draft = readDraft(this.db, userId, draftId)
+      if (draft.threadId !== threadId) throw notFound()
+      if (draft.revision !== input.expectedDraftRevision) throw new ApiError(409, 'draft_stale', 'Revision changed')
+      if (!input.expectedRecipientIds || input.expectedMembershipRevision === undefined || input.expectedMountRevision === undefined)
+        audienceConflict('recipients', 'Audience confirmation required')
+      if (JSON.parse(thread.liveStateJson).latestHandoffSeq !== input.expectedLatestHandoffSeq)
+        throw new ApiError(409, 'handoff_stale', 'Handoff changed')
+      if (attachments.length !== draft.files.length || draft.files.some(file =>
+        !attachments.some(a => a.fileId === file.fileId && a.replacesFileId === file.replacesFileId))) throw claimConflict()
+    }
     if (new Set(attachments.map(item => item.fileId)).size !== attachments.length) throw invalidAttachment('Duplicate attachment')
     const seq = thread.latestSeq + 1
     if (input.replyToSeq !== undefined && input.replyToSeq > thread.latestSeq) throw invalid('replyToSeq must reference an earlier node')
@@ -575,10 +601,11 @@ export class RelayStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, threadId, seq, input.kind, userId, input.replyToSeq ?? null, JSON.stringify(mentions),
         input.bodyText ?? '', packet === null ? null : JSON.stringify(packet), at)
+    applyRequests(this.db, userId, threadId, seq, input, at)
     const updatedArtifacts = new Set<string>()
     const published = attachments.map(({ fileId, replacesFileId, note }) => {
-      const stage = this.db.prepare<[string, string, string], { expires: string | null; claimed: string | null }>(`
-        SELECT expires_at AS expires, gc_claimed_at AS claimed FROM node_files
+      const stage = this.db.prepare<[string, string, string], { draftOnly: number; expires: string | null; claimed: string | null }>(`
+        SELECT draft_only AS draftOnly, expires_at AS expires, gc_claimed_at AS claimed FROM node_files
         WHERE id = ? AND thread_id = ? AND uploaded_by = ? AND node_id IS NULL
       `).get(fileId, threadId, userId)
       if (!stage) {
@@ -586,6 +613,7 @@ export class RelayStore {
           .get(fileId, threadId, userId)) throw expired(fileId)
         throw claimConflict()
       }
+      if (stage.draftOnly && !draftId) throw forbidden('Web confirmation required')
       if (stage.claimed !== null || (stage.expires !== null && stage.expires <= at)) throw expired(fileId)
       let artifactId = fileId
       let versionNo = 1
@@ -609,7 +637,7 @@ export class RelayStore {
       }
       updatedArtifacts.add(artifactId)
       const result = this.db.prepare(`
-        UPDATE node_files SET node_id = ?, artifact_id = ?, version_no = ?, replaces_file_id = ?, note = ?, expires_at = NULL
+        UPDATE node_files SET node_id = ?, draft_only = 0, artifact_id = ?, version_no = ?, replaces_file_id = ?, note = ?, expires_at = NULL
         WHERE id = ? AND thread_id = ? AND uploaded_by = ? AND node_id IS NULL AND gc_claimed_at IS NULL
       `).run(id, artifactId, versionNo, replacesFileId ?? null, note ?? null, fileId, threadId, userId)
       if (result.changes !== 1) throw claimConflict()
@@ -631,6 +659,9 @@ export class RelayStore {
       this.db.prepare('UPDATE threads SET live_state_json = ? WHERE id = ?').run(JSON.stringify(liveState), threadId)
     }
     this.db.prepare('UPDATE threads SET latest_seq = ?, updated_at = ? WHERE id = ?').run(seq, at, threadId)
+    if (draftId && this.db.prepare(`UPDATE private_drafts SET consumed_at=?, updated_at=?, published_node_id=?, payload_json='{}'
+      WHERE id=? AND consumed_at IS NULL`).run(at, at, id, draftId).changes !== 1)
+      throw new ApiError(409, 'draft_already_consumed', 'Already published')
     return { node: this.nodeDto(this.nodeRows(threadId, seq - 1)[0], files), autoJoined }
   }
 
@@ -663,18 +694,26 @@ export class RelayStore {
     if (expiredStage) throw expired()
   }
 
-  insertFile(file: NodeFile, storageKey: string, protocol: 'v1' | 'v2' = 'v1'): NodeFile {
+  insertFile(file: NodeFile, storageKey: string, protocol: 'v1' | 'v2' = 'v1', draftOnly = false): NodeFile {
     this.checkUpload(file.threadId, file.uploadedBy, file.sizeBytes, protocol)
-    const expires = new Date(Date.now() + this.config.stageTtlMs).toISOString()
-    this.db.prepare(`INSERT INTO node_files (id, thread_id, filename, storage_key, mime_type, sha256, size_bytes, uploaded_by, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(file.id, file.threadId, file.filename, storageKey, file.mimeType, file.sha256, file.sizeBytes, file.uploadedBy, file.createdAt, expires)
+    const ttl = draftOnly ? Math.min(this.config.stageTtlMs, 86400000) : this.config.stageTtlMs
+    const expires = new Date(Date.now() + ttl).toISOString()
+    this.db.prepare(`INSERT INTO node_files (id, thread_id, filename, storage_key, mime_type, sha256, size_bytes, uploaded_by, created_at, expires_at, draft_only)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(file.id, file.threadId, file.filename, storageKey, file.mimeType, file.sha256, file.sizeBytes, file.uploadedBy, file.createdAt, expires, Number(draftOnly))
     return file
   }
 
   async cleanupExpiredStages(storage: StorageDriver, now: Date) {
     const at = now.toISOString()
     const claimed = this.db.transaction(() => {
+      // A stage may have been claimed early or had its expiry shortened.
+      this.db.prepare(`UPDATE private_drafts SET expires_at=? WHERE consumed_at IS NULL AND EXISTS (
+        SELECT 1 FROM json_each(COALESCE(json_extract(payload_json,'$.attachments'),json_array(json_extract(payload_json,'$.attachment')))) a
+        LEFT JOIN node_files f ON f.id=json_extract(a.value,'$.fileId')
+        WHERE a.value IS NOT NULL AND (f.id IS NULL OR f.gc_claimed_at IS NOT NULL OR f.expires_at<=?))`).run(at, at)
+      this.db.prepare("UPDATE private_drafts SET payload_json='{}' WHERE consumed_at IS NULL AND expires_at<=?").run(at)
+      this.db.prepare('DELETE FROM private_drafts WHERE consumed_at IS NULL AND expires_at<=?').run(at)
       this.db.prepare(`UPDATE node_files SET gc_claimed_at = ?
         WHERE node_id IS NULL AND gc_claimed_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`).run(at, at)
       const rows = this.db.prepare<[], { id: string; storageKey: string }>(`

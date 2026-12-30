@@ -58,10 +58,11 @@ export const authModeSchema = z.strictObject({
 export const localLoginSchema = z.strictObject({ username: usernameSchema, displayName: text.optional(), passcode: z.string().optional() })
 export const okResponseSchema = z.strictObject({ ok: z.literal(true) })
 export const apiTokenSchema = z.strictObject({
+  scope: z.enum(['full', 'cli_draft']).optional(),
   id, name: text, lastUsedAt: timestamp.nullable(), expiresAt: timestamp.nullable(),
   revokedAt: timestamp.nullable(), createdAt: timestamp,
 })
-export const createTokenSchema = z.strictObject({ name: text, expiresAt: timestamp.optional() })
+export const createTokenSchema = z.strictObject({ scope: z.enum(['full', 'cli_draft']).optional(), name: text, expiresAt: timestamp.optional() })
 export const revokeTokenSchema = z.strictObject({ tokenId: id })
 export const tokenResponseSchema = z.strictObject({ token: apiTokenSchema, plaintext: z.string().optional() })
 export const tokensResponseSchema = z.strictObject({ tokens: z.array(apiTokenSchema) })

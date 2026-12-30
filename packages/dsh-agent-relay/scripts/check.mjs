@@ -10,8 +10,8 @@ import { clientFile, renderClient } from './build-client.mjs'
 const directory = fileURLToPath(new URL('../', import.meta.url))
 const scratch = fileURLToPath(new URL('../.local/tmp/', import.meta.url))
 export const packageId = '@local/dsh-agent-relay'
-export const targetDshVersion = '0.3.0-rc.3'
-export const supportedDshRange = '>=0.3.0-rc.1 <0.4.0-0'
+export const targetDshVersion = '0.4.0-rc.1'
+export const supportedDshRange = '>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0'
 export const skills = ['relay-pack', 'relay-consume']
 const expectedPatch = [
   '- insert:', '    - id: agent-relay', "      name: '@local/dsh-agent-relay'", '    - id: agent-relay-skills',
@@ -67,7 +67,7 @@ export async function validate() {
   assert.ok(inject.includes('typert'))
   const tools = []
   const commands = []
-  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 29) },
+  apply({ effect: callback => callback(), on() {}, plugin() {}, typert: { register: model => assert.equal(model.invocations.length, 31) },
     tools: { guard() {}, register: tool => tools.push(tool.name) }, commands: { register: command => commands.push(command.name) } })
   assert.deepEqual(tools, ['relay_read_recent_turns', 'relay_list_tasks', 'relay_list_threads', 'relay_send_handoff', 'relay_pull_thread'])
   assert.deepEqual(commands, ['relay-status', 'relay-sync'])

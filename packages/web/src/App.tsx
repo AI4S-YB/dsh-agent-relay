@@ -5,6 +5,7 @@ import type { AuthMode, ThreadStatus, V2MeResponse, V2MeUser, V2TaskSummary, V2T
 import { ApiError, api, json, message, threadPath } from './api.js'
 import { AccountDialog, SignIn } from './auth.js'
 import { AdminDialog } from './admin.js'
+import { Inbox as RequestInbox } from './inbox.js'
 import { NewThread } from './compose.js'
 import { TaskDialog, TaskPanel, useTasks } from './tasks.js'
 import { ThreadDetail } from './thread.js'
@@ -58,7 +59,7 @@ function ThreadList({ scopeTitle, threads, selected, error, loading, onOpen, onN
             <a href={threadUrl(thread.id)} className="thread-link" aria-current={thread.id === selected ? 'page' : undefined} onClick={event => follow(event, thread.id)}>
               <div className="thread-title">
                 <strong>{thread.title}</strong>
-                {thread.discussionMode === 'open' && <span className="mode-dot open" title="开放讨论" />}
+                {thread.discussionMode === 'open' && <span className="mode-dot open" title="任务成员可参与" />}
                 {thread.hasUnreadMention && <span className="tag mention-tag">@我</span>}
                 {thread.unreadCount > 0 && <span className="tag unread" aria-label={`${thread.unreadCount} 条未读`}>{thread.unreadCount}</span>}
               </div>
@@ -196,6 +197,7 @@ function Workspace({ user, mode, onSignOut }: { user: V2MeUser; mode: AuthMode; 
     <header className="topbar">
       <Brand />
       <div className="account">
+        <RequestInbox revision={revision} />
         {currentUser.systemRole === 'system_admin' && (
           <button className="button ghost sm" type="button" onClick={() => setModal('admin')}>
             <Shield size={15} />人员管理

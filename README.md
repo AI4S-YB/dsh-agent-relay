@@ -4,7 +4,7 @@ Agent 认知消息传输层：工作台（workbench）+ DSH 插件。
 
 ## 文档
 
-- [安装与使用指引（v0.4.1）](./GUIDE.md)
+- [安装与使用指引（v0.5.0）](./GUIDE.md)
 - 设计文档（v0.3）：[DESIGN.md](./DESIGN.md)
 
 ## 本地运行
@@ -33,7 +33,7 @@ pnpm start:server
 
 ## DSH 插件
 
-插件适用 DSH `>=0.3.0-rc.1 <0.4.0-0`（已在 `0.3.0-rc.3` 上验证）。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
+插件适用 DSH `>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`。DSH 要求 Node.js `^24.22.3 || >=26.13.1`。推荐从 Git 安装，将 `<commit>` 换成 Release 标签对应的完整 40 位提交 SHA。
 
 ```sh
 dsh plugin --profile web add 'github:AI4S-YB/dsh-agent-relay#<commit>&path:packages/dsh-agent-relay' --ignore-scripts
@@ -45,8 +45,8 @@ SSH 环境可使用 `git+ssh://git@github.com/AI4S-YB/dsh-agent-relay.git#<commi
 
 ```sh
 pnpm --filter @local/dsh-agent-relay build
-pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.4.1"
-dsh plugin --profile web add "$PWD/.local/release/0.4.1/local-dsh-agent-relay-0.4.1.tgz" --ignore-scripts
+pnpm --filter @local/dsh-agent-relay pack:release "$PWD/.local/release/0.5.0"
+dsh plugin --profile web add "$PWD/.local/release/0.5.0/local-dsh-agent-relay-0.5.0.tgz" --ignore-scripts
 ```
 
 在 DSH 插件配置中保存 Relay 地址和主机文件目录，再绑定消息中心签发的个人 API 令牌 `AGENT_RELAY_TOKEN`。配置保存在 DSH profile，令牌保存在 DSH 凭据库。不同地址的连接测试只访问 `/healthz`。

@@ -667,6 +667,9 @@ test('legacy v0 and v1 databases preserve immutable files and grant old stages a
     await f.append('publish', [{ fileId }])
     const legacy = new Database(f.config.sqlitePath)
     legacy.exec(`
+      DROP TABLE private_drafts;
+      DROP TABLE request_targets;
+      ALTER TABLE api_tokens DROP COLUMN scope;
       DROP TABLE expired_stages;
       DROP INDEX users_username_nocase;
       DROP TABLE audit_events;
@@ -706,7 +709,7 @@ test('legacy v0 and v1 databases preserve immutable files and grant old stages a
     const start = Date.now()
     for (let i = 0; i < 2; i++) {
       const db = openDatabase(f.config.sqlitePath)
-      assert.equal(db.pragma('user_version', { simple: true }), 3)
+      assert.equal(db.pragma('user_version', { simple: true }), 4)
       assert.deepEqual(db.prepare('SELECT artifact_id, version_no, storage_key, expires_at FROM node_files WHERE id = ?').get(fileId),
         { artifact_id: fileId, version_no: 1, storage_key: fileId, expires_at: null })
       const expiry = Date.parse(db.prepare('SELECT expires_at FROM node_files WHERE id = ?').pluck().get(pending) as string)

@@ -9,7 +9,7 @@ const Client = {
         ['file', 'attachments', '加入消息中心待发附件'], ['directory', 'refs', '作为路径引用加入消息中心'],
       ]) scope.effect(() => scope.contextMenus.register({
         id: packageId + '/' + target, target, order: 250,
-        resolve: ({ sessionId, path }) => sessionId && path ? [{
+        resolve: ({ sessionId, path, hostId }) => hostId === undefined && sessionId && path ? [{
           id: key, label, failureLabel: '待发列表已满，请先移除部分项目。',
           run: () => services.enqueue(sessionId, key, path),
         }] : [],

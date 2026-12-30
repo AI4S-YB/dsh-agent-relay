@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { linkSchema } from './links.js'
-import { handoffPacketV1Schema, nodeSummarySchema, threadStatusSchema, threadNodeSchema,
+import { v2InboxResponseSchema, withdrawalSchema, handoffPacketV1Schema, nodeSummarySchema, threadStatusSchema, threadNodeSchema,
   nodeFileSchema, userSchema, pathRefSchema, threadFilesResponseSchema, versionConflictTipSchema,
   discussionModeSchema, v2MeUserSchema, v2TaskSummarySchema, v2ThreadSchema, audienceConflictDetailsSchema } from './protocol.js'
 import { tokenSchema } from './api.js'
@@ -49,7 +49,7 @@ const draftFields = {
 }
 export const handoffDraft = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('new'), taskId: threadId, title: z.string().trim().min(1).max(500), memberIds: z.array(id).max(100).optional(),
-    discussionMode: discussionModeSchema.optional(), mentions: z.array(id).max(100).optional(), ...draftFields }),
+    expectedRecipientIds: z.array(id).optional(), discussionMode: discussionModeSchema.optional(), mentions: z.array(id).max(100).optional(), ...draftFields }),
   z.strictObject({ kind: z.literal('append'), threadId, replyToSeq: seq.optional(), mentions: z.array(id).max(100).optional(),
     expectedRecipientIds: z.array(id).max(500).optional(), expectedMembershipRevision: seq.optional(), expectedMountRevision: seq.optional(),
     ...draftFields }),
@@ -87,6 +87,8 @@ export const rpc = {
   status: contract(session, { protocol: z.literal(2), configured: z.boolean(), serverUrl: origin,
     pollIntervalSeconds: z.number().int(), user: v2MeUserSchema.optional(), linkedThread: linkSchema.optional(), incompatibleServer: z.boolean().optional() }),
   listTasks: contract(session, { tasks: z.array(v2TaskSummarySchema), truncated: z.boolean() }),
+  getInbox: contract(session.extend({ tab: z.enum(['waiting','sent']) }), v2InboxResponseSchema.shape),
+  withdraw: contract(thread.extend({ nodeSeq: seq, askIndex: cursor }), withdrawalSchema.shape),
   listThreads: contract(session.extend({ status: threadStatusSchema.optional(), taskId: threadId.optional(), includeSubtree: z.boolean().optional() }), {
     threads: z.array(v2ThreadSchema), threadsTruncated: z.boolean().optional(), tasks: z.array(v2TaskSummarySchema), tasksTruncated: z.boolean(),
     users: z.array(userSchema), links: z.record(z.string(), linkSchema),
@@ -144,7 +146,7 @@ export const rpc = {
     toolResults: z.array(toolResult),
   })) }),
   postNote: contract(thread.extend({ bodyText: z.string().max(60_000).refine(value => !!value.trim()),
-    replyToSeq: seq.optional(), idempotencyKey: key.optional(), expectedRecipientIds: z.array(id).max(500).optional(),
+    replyToSeq: seq.optional(), resolveTargetIds: z.array(id).optional(), idempotencyKey: key.optional(), expectedRecipientIds: z.array(id).max(500).optional(),
     expectedMembershipRevision: seq.optional(), expectedMountRevision: seq.optional() }), { node: threadNodeSchema, autoJoined: z.boolean() }),
   prepareHandoff: contract(session.extend({ draft: handoffDraft }), { confirmationCode: key, idempotencyKey: key,
     expiresInSeconds: z.literal(300), preview: z.strictObject({ title: z.string(), discussionMode: discussionModeSchema,

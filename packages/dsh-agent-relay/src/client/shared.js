@@ -323,6 +323,13 @@ function useJob() {
   return { ...state, run }
 }
 
+function syncPreview({ thread, nodes }, since = 0) {
+  const pending = nodes.filter(n => n.seq > since)
+  const count = pending.filter(n => n.kind === 'handoff').length
+  return '#' + Math.min(since + 1,thread.latestSeq) + ' → #' + thread.latestSeq + '，' + count + ' 条交接，' +
+    thread.liveState.latestFiles.length + ' 个附件' + (pending.length > count ? '（已忽略 ' + (pending.length - count) + ' 条轻回复）' : '')
+}
+
 function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock = false }) {
   const job = useJob()
   const { configured, linked } = summary
@@ -330,6 +337,8 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
   const key = configured && linked && latest &&
     JSON.stringify([summary.serverUrl, summary.user?.id, sessionId, linked.threadId])
   const dismissedThrough = services.useDismissedProgress(key)
+  const preview = useRequest(signal => services.call('getThreadDetail', { sessionId, threadId: linked.threadId }, signal),
+    key && linked.behindCount > 0 && dismissedThrough < latest.seq ? key : null, linked?.latestSeq)
   if (!configured || !(linked?.behindCount > 0) || (latest && dismissedThrough >= latest.seq)) return null
   function sync(deliver) {
     job.run(async signal => {
@@ -343,6 +352,7 @@ function DeltaBanner({ services, sessionId, inputActions, summary, onView, dock 
   return h('section', { className: 'ar-dock', 'aria-label': '议题新增进展' }, dock ? styles : null,
     group(h('span', null, '议题「' + linked.title + '」新增 ' + linked.behindCount + ' 条交接' +
       (latest ? '（#' + latest.seq + ' ' + latest.authorDisplayName + '：' + latest.preview + '）' : '')),
+    preview.data ? h('span', { className: 'ar-meta' }, syncPreview(preview.data, linked.syncedSeq)) : null,
     button('一键同步增量（立即对齐）', () => sync('prompt'), { className: 'ar-btn-primary', disabled: job.busy }),
     button('放入输入框', () => sync('draft'), { disabled: job.busy || !inputActions }),
     button('查看', () => onView(linked.threadId), { className: 'ar-btn-ghost' }),
@@ -571,7 +581,7 @@ function createClientServices(ctx) {
     signal.throwIfAborted()
     if (activeSession() !== sessionId) throw new Error('composer_busy')
     await insertion(actions, value, span)
-    await call('ackSyncDelivery', { sessionId, ...value.pendingAck }, signal)
+    // Editing a composer draft does not deliver context to the agent.
   }
   async function files(request, signal) {
     const items = []

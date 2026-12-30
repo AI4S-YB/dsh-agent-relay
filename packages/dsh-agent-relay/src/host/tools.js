@@ -39,12 +39,25 @@ export function registerBusinessTools(ctx, runtime, defineTool) {
       approvals.set(exec.token, plan)
       const { title, discussionMode, tasks, hasHiddenTasks, recipients, viewers, willAutoJoin, taskScopeNotice,
         conclusion, excerptsCount, attachments, refs, privacyNotice } = plan.preview
-      const modeLabel = discussionMode === 'open' ? '开放讨论' : '私密讨论'
+      const packet = plan.draft.packet
+      const names = ids => ids?.map(id => ([...recipients, ...viewers].find(user => user.id === id)?.displayName ?? '本人') + ' (' + id + ')').join('、') || '无'
+      const targets = (packet.ask ?? []).flatMap(item => item.toUserIds ?? [])
+      const modeLabel = discussionMode === 'open' ? '任务成员可参与' : '仅成员可发言'
       return { kind: 'ask', reason: [
         '即将发送交接到「' + title + '」' + (plan.draft.kind === 'append' ? '（' + plan.draft.threadId + ' · ' + modeLabel + '）' : '（新议题 · ' + modeLabel + '）'),
         '所属任务：' + (tasks.map(task => task.title).join('、') || '无') + (hasHiddenTasks ? '（含未展示任务）' : ''),
-        '直属成员：' + (recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无'),
-        plan.draft.kind === 'append' ? '任务只读可见：' + (viewers.map(user => user.displayName + ' @' + user.username).join('、') || '无') : taskScopeNotice,
+        '可见范围 · 直属成员（含发送者）：' + (recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无'),
+        '任务继承可见：' + (viewers.map(user => user.displayName + ' @' + user.username).join('、') || '无'),
+        ...(taskScopeNotice ? [taskScopeNotice] : []),
+        '通知对象 · @ 提及：' + names([...new Set([...(plan.draft.mentions ?? []), ...targets])]),
+        '处理对象：' + names([...new Set(targets)]),
+        ...(packet.ask ?? []).map(item => '请求 [' + names(item.toUserIds) + '] ' + item.text),
+        ...(packet.locked ?? []).map(item => '已定边界：' + item),
+        ...(packet.openAssumptions ?? []).map(item => '待核实假设：' + item),
+        ...(packet.ruledOut ?? []).map(item => '已排除：' + item.option + ' · ' + item.rejectedBecause),
+        ...(packet.supersedes ?? []).map(item => '取代 #' + item.targetSeq + ' · ' + item.whatChanged),
+        ...(packet.excerpts ?? []).map(item => item.speaker + ' · ' + item.label + '：' +
+          item.content.slice(0, 240) + (item.content.length > 240 ? '…' : '')),
         ...(willAutoJoin ? ['注意：您当前通过任务可见，批准后将自动加入本议题直属成员。'] : []),
         '结论：' + conclusion, '摘录：' + excerptsCount + ' 条',
         ...attachments.map((file, index) => ['附件 ' + plan.attachments[index].path, file.sizeBytes + ' B',

@@ -67,6 +67,7 @@ export function SignIn({ mode, onLogin }: { mode: AuthMode; onLogin: (user: V2Me
 const tokenPath = '/api/v2/me/tokens'
 
 function TokenList() {
+  const [scope, setScope] = useState('full')
   const [tokens, setTokens] = useState<ApiToken[]>()
   const [fresh, setFresh] = useState<TokenResponse>()
   const [error, setError] = useState('')
@@ -83,14 +84,15 @@ function TokenList() {
   }, [reload])
   async function mint(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const name = field(new FormData(event.currentTarget), 'name').trim()
+    const form = event.currentTarget
+    const name = field(new FormData(form), 'name').trim()
     if (!name) { setError('请填写 Token 名称。'); return }
     setBusy(true); setError('')
     try {
-      const body = { name }
+      const body = { name, ...(scope === 'cli_draft' && { scope }) }
       const result = await api<TokenResponse>(tokenPath, json('POST', body, mutationKey(delivery.current, body)))
       setFresh(result); setTokens(current => [...(current ?? []).filter(token => token.id !== result.token.id), result.token])
-      delivery.current.mutation = undefined; event.currentTarget.reset()
+      delivery.current.mutation = undefined; form.reset()
     } catch (error) { setError(message(error)) } finally { setBusy(false) }
   }
   async function revoke(id: string) {
@@ -105,7 +107,7 @@ function TokenList() {
     {fresh && <section className="token-secret">
       <h3><KeyRound size={15} aria-hidden />{fresh.token.name}</h3>
       {fresh.plaintext ? <>
-        <p>仅展示一次，复制到 DSH 插件配置页即可连接。</p>
+        <p>{fresh.token.scope === 'cli_draft' ? '仅展示一次，请在本机使用 relay auth login 登录。' : '仅展示一次，复制到 DSH 插件配置页即可连接。'}</p>
         <code>{fresh.plaintext}</code>
         <CopyButton label="复制 Token" value={fresh.plaintext} />
       </> : <p>该 Token 已创建，首次响应的明文无法恢复。请撤销后重新创建。</p>}
@@ -121,7 +123,7 @@ function TokenList() {
             return <li key={token.id} className="entity-row">
               <div className="entity-main-col">
                 <div className="entity-main">
-                  <strong className="entity-name">{token.name}</strong>
+                  <strong className="entity-name">{token.name}</strong> <small>{token.scope}</small>
                   <span className={`pill ${token.revokedAt || expired ? 'neutral' : 'emerald'}`}>
                     {token.revokedAt ? '已撤销' : expired ? '已过期' : '有效'}
                   </span>
@@ -139,7 +141,11 @@ function TokenList() {
             </li>
           })}</ul>}
     </section>
+    {scope === 'cli_draft' && <p>使用该凭据的 Agent 可将未发布草稿（正文与最多 10 个附件）暂存至本团队服务器供你在网页确认；未发布草稿仅本人可见并于 24 小时后自动清理，但服务器运维/备份处于可信边界内。</p>}
     <form className="inline-add-bar token-mint" onSubmit={mint}>
+      <select aria-label="Token 权限" value={scope} onChange={e => setScope(e.target.value)} disabled={busy}>
+        <option value="full">完整权限</option><option value="cli_draft">CLI 草稿（30 天）</option>
+      </select>
       <input name="name" aria-label="新 Token 名称" placeholder="新 Token 名称，如 DSH 办公电脑" required disabled={busy} />
       <button className="button primary sm" disabled={busy || !tokens}><Plus size={14} />生成 Token</button>
     </form>

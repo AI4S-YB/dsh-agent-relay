@@ -1,6 +1,5 @@
 import { z } from 'zod'
 import {
-  appendNodeSchema,
   handoffPacketV1Schema,
   nodeAttachmentInputSchema,
   nodeFileSchema,
@@ -263,15 +262,6 @@ export const v2TaskDetailResponseSchema = z.strictObject({
 })
 export type V2TaskDetailResponse = z.infer<typeof v2TaskDetailResponseSchema>
 
-export const createThreadV2Schema = z.strictObject({
-  taskId: id,
-  title: text,
-  memberIds: z.array(id).optional(),
-  discussionMode: discussionModeSchema.optional(),
-  initialNode: appendNodeSchema.optional(),
-})
-export type CreateThreadV2 = z.infer<typeof createThreadV2Schema>
-
 export const updateThreadV2Schema = z.strictObject({
   title: text.optional(),
   status: threadStatusSchema.optional(),
@@ -282,7 +272,9 @@ export const updateThreadV2Schema = z.strictObject({
 )
 export type UpdateThreadV2 = z.infer<typeof updateThreadV2Schema>
 
+export const requestTargetsSchema = z.array(z.strictObject({ askIndex: z.number().int().nonnegative(), userIds: z.array(id) }))
 const v2AppendNodeFields = {
+  resolveTargetIds: z.array(id).optional(),
   attachments: z.array(nodeAttachmentInputSchema).optional(),
   expectedMemberIds: z.array(id).optional(),
   expectedRecipientIds: z.array(id).optional(),
@@ -296,6 +288,10 @@ const v2AppendNodeFields = {
 export const appendNodeV2Schema = z.discriminatedUnion('kind', [
   z.strictObject({
     ...v2AppendNodeFields,
+    requestTargets: requestTargetsSchema.optional(),
+    consumeDraftId: id.optional(),
+    expectedDraftRevision: z.number().int().positive().optional(),
+    expectedLatestHandoffSeq: z.number().int().nonnegative().optional(),
     kind: z.literal('handoff'),
     bodyText: z.string().optional(),
     packet: handoffPacketV1Schema,
@@ -345,6 +341,8 @@ export const auditActionSchema = z.enum([
   'thread.task_attached',
   'thread.task_detached',
   'thread.task_moved',
+  'request.responded',
+  'request.withdrawn',
 ])
 export type AuditActionV2 = z.infer<typeof auditActionSchema>
 
@@ -403,3 +401,28 @@ export const v2ThreadMountsResponseSchema = z.strictObject({
   mountRevision: seq,
 })
 export type V2ThreadMountsResponse = z.infer<typeof v2ThreadMountsResponseSchema>
+
+export const createThreadV2Schema = z.strictObject({
+  taskId: id,
+  title: text,
+  memberIds: z.array(id).optional(),
+  discussionMode: discussionModeSchema.optional(),
+  expectedRecipientIds: z.array(id).optional(),
+  initialNode: appendNodeV2Schema.optional(),
+})
+export type CreateThreadV2 = z.infer<typeof createThreadV2Schema>
+
+
+export const inboxQuerySchema = z.object({ tab: z.enum(['waiting','sent']).default('waiting'), limit: z.coerce.number().int().min(1).max(100).default(50) })
+export const inboxItemSchema = z.strictObject({
+  threadId: id, threadTitle: text, nodeSeq: seq, askIndex: z.number().int().nonnegative(),
+  latestHandoffSeq: seq, requesterName: text, promptText: text,
+  targets: z.array(z.strictObject({
+    id, userId: id, displayName: text, status: z.enum(['open','blocked','responded','withdrawn']),
+    replyNodeSeq: seq.nullable(), resolvedAt: z.string().nullable(),
+  })),
+})
+export const v2InboxResponseSchema = z.strictObject({
+  waitingCount: z.number().int().nonnegative(), sentOpenCount: z.number().int().nonnegative(), items: z.array(inboxItemSchema),
+})
+export type V2InboxResponse = z.infer<typeof v2InboxResponseSchema>

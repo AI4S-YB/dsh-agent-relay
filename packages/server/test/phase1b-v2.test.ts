@@ -355,6 +355,28 @@ test('AC-15 audit endpoints paginate, enforce roles, redact hidden tasks, and re
   await expectError(await adminFixture.request('/api/v2/admin/audit', { headers: { Cookie: regularCookie } }), 403, 'forbidden')
 })
 
+test('creation checks hidden ancestor viewers before publishing the initial node', async t => {
+  const f = await fixture(t)
+  const root = await createTask(f, 'Secret ancestor', 'guard-root')
+  const child = await createTask(f, 'Visible child', 'guard-child', 'leader_a', root.id)
+  const ids = Object.fromEntries((await users(f)).map(user => [user.username, user.id]))
+  for (const [task, name] of [[root, 'member_c'], [child, 'member_b']] as const) {
+    const response = await f.json(`/api/v2/tasks/${task.id}/members`, { userId: ids[name], role: 'member' },
+      { ...dev(), 'Idempotency-Key': 'guard-' + name })
+    assert.equal(response.status, 200)
+  }
+  const create = (expectedRecipientIds: string[], key: string) => f.json('/api/v2/threads', {
+    taskId: child.id, title: 'Guarded', expectedRecipientIds, initialNode: { kind: 'note', bodyText: 'First' },
+  }, { ...dev('member_b'), 'Idempotency-Key': key })
+  const stale = await expectError(await create([ids.member_b!, ids.leader_a!], 'guard-stale'), 409, 'audience_changed')
+  assert.doesNotMatch(JSON.stringify(stale), new RegExp(root.id + '|' + root.title))
+  assert.deepEqual(stale.details, { reason: 'recipients', currentMembershipRevision: 1, currentMountRevision: 1,
+    currentMemberIds: [ids.member_b], currentRecipientIds: Object.values(ids).sort() })
+  const response = await create([...Object.values(ids), ids.member_b!], 'guard-confirmed')
+  assert.equal(response.status, 201)
+  assert.equal(v2ThreadResponseSchema.parse(await response.json()).thread.latestSeq, 1)
+})
+
 test('visible child task redacts hidden parent IDs in task and thread responses', async t => {
   const f = await fixture(t)
   const root = await createTask(f, 'Hidden parent', 'redact-root')

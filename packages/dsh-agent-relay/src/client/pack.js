@@ -96,6 +96,14 @@ function FilePicker({ services, sessionId, draft, remove, importing, onFiles }) 
       h('div', { className: 'ar-tree' }, h(WorkspaceRows, { tree, result }))) : null)
 }
 
+function pickedExcerpt(source,text,content) {
+  return { ...source, content, redacted: !!source.redacted || content !== text }
+}
+function noteKey(threadId,note) { return 'note:' + threadId + ':' + note.seq }
+function noteSource(note) {
+  return { speaker: 'external', label: '同事轻回复 #' + note.seq + ' (' + note.author.displayName + ')' }
+}
+
 function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, onSent }) {
   const job = useJob()
   const importer = useJob()
@@ -116,6 +124,8 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
   const paths = attachments.map(item => item.path)
   const tray = useRequest(signal => services.call('inspectTrayFiles', { sessionId, paths, threadId }, signal),
     paths.length ? JSON.stringify([threadId, paths]) : null, revision)
+  const detail = useRequest(signal => services.call('getThreadDetail', { sessionId, threadId }, signal), threadId ?? null, revision)
+  const notes = detail.data?.nodes?.filter(n => n.kind === 'note' && n.seq > detail.data.thread.liveState.latestHandoffSeq) ?? []
   const vault = useRequest(signal => services.files({ sessionId, threadId }, signal), threadId ?? null, revision)
   const total = tray.data?.files.reduce((sum, file) => sum + (file.sizeBytes ?? 0), 0) ?? 0
   const invalid = total > 104857600 || tray.data?.files.some(file => !file.readable)
@@ -176,7 +186,7 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     const select = content => {
       const next = { ...pick }
       if (content === undefined) delete next[key]
-      else next[key] = { ...source, content, redacted: !!source.redacted || content !== text }
+      else next[key] = pickedExcerpt(source,text,content)
       edit('pick', next)
     }
     return h(React.Fragment, null,
@@ -190,7 +200,9 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     setAudienceConflict(null)
     setPreview(null)
     job.run(signal => {
-      const excerpts = Object.values(current.pick).filter(item => item.content.trim())
+      const excerpts = Object.entries(current.pick).filter(([key]) => !key.startsWith('note:') ||
+        (current.kind === 'append' && current.threadId === threadId && notes.some(n => key === noteKey(threadId,n))))
+        .map(([,item]) => item).filter(item => item.content.trim())
       const cleanRefs = current.refs.map(item => Object.fromEntries(Object.entries(item).filter(([, value]) => value.trim())))
       const optional = { excerpts, refs: cleanRefs, locked: lines(current.locked), openAssumptions: lines(current.assumptions),
         ruledOut: splitRows(current.ruledOut, '|', (option, rejectedBecause) => ({ option, rejectedBecause })),
@@ -205,6 +217,7 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
         ...(current.ask.trim() ? { ask: [{ text: current.ask, toUserIds: validMembers }] } : {}),
       }
       const destination = current.kind === 'new' ? { kind: 'new', taskId: current.taskId, title: current.title, memberIds: validMembers,
+        ...(audience ? { expectedRecipientIds: audience.currentRecipientIds } : {}),
         discussionMode: current.discussionMode ?? 'private' } :
         { kind: 'append', threadId: current.threadId, mentions: validMembers,
           ...(targetThread ? { expectedRecipientIds: effectiveRecipientIds(targetThread),
@@ -240,18 +253,22 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
       onSent(result.thread.id)
     }, () => setPreview(null))
   }
+  const namesFor = ids => ids.map(id => data?.users.find(user => user.id === id)?.displayName ?? id).join('、') || '无'
+  const selectedNames = namesFor(draft.members)
   const back = () => { setPreview(null); setConflict(null); setAudienceConflict(null) }
   if (preview) return h('section', { className: 'ar-card ar-preview-card', 'aria-label': '交接确认' },
     h('div', { className: 'ar-preview-head' },
       h('h3', null, '确认交接到「' + preview.title + '」'),
-      pill(preview.discussionMode === 'open' ? '开放讨论' : '私密讨论', preview.discussionMode === 'open' ? 'open' : 'private')),
+      pill(preview.discussionMode === 'open' ? '任务成员可参与' : '仅成员可发言', preview.discussionMode === 'open' ? 'open' : 'private')),
     h('div', { className: 'ar-preview-meta' },
       h('div', { className: 'ar-preview-row' }, h('span', null, '所属任务'),
         h('span', null, (preview.tasks.map(task => task.title).join('、') || '无') + (preview.hasHiddenTasks ? ' · 另有未展示任务' : ''))),
-      h('div', { className: 'ar-preview-row' }, h('span', null, '直属成员'),
+      h('div', { className: 'ar-preview-row' }, h('span', null, '可见范围 · 直属成员（含本人）'),
         h('span', null, preview.recipients.map(user => user.displayName + ' @' + user.username).join('、') || '无')),
-      h('div', { className: 'ar-preview-row' }, h('span', null, '任务只读可见'),
+      h('div', { className: 'ar-preview-row' }, h('span', null, '任务继承可见'),
         h('span', null, preview.viewers?.length ? preview.viewers.map(user => user.displayName).join('、') : preview.taskScopeNotice || '无'))),
+    h('p', null, '通知对象 · @ 提及：' + (draft.kind === 'append' || draft.ask.trim() ? selectedNames : '无')),
+    h('p', null, '处理对象：' + (draft.ask.trim() ? selectedNames + ' · ' + draft.ask : '无')),
     preview.willAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '确认发送后将自动加入本议题直属成员') : null,
     h('pre', null, preview.conclusion),
     h('p', { className: 'ar-meta' }, '摘录 ' + preview.excerptsCount + ' 条 · 附件 ' + preview.attachments.length + ' 个（' +
@@ -266,6 +283,7 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
     nodeSection('未复制路径引用', preview.refs.map(refText)), notice(preview.privacyNotice), notice(job.error, true),
     audience ? h('div', { className: 'ar-alert-box', role: 'alert' },
       h('p', null, (audienceReasonLabels[audience.reason] ?? '议题成员或任务范围已变更') + '，请重新核对接收范围。'),
+      h('p', null, '当前可见范围（' + audience.currentRecipientIds.length + ' 人）：' + namesFor(audience.currentRecipientIds)),
       button('重新预览核对', () => prepare(services.draftFor(sessionId)), { disabled: job.busy })) : null,
     validation ? h('div', { className: 'ar-alert-box', role: 'alert' },
       h('p', null, preview.attachments[validation.attachmentIndex].filename + ' 已有更新，请核对后重新预览。'),
@@ -312,14 +330,14 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
         h('input', { required: true, value: draft.title, maxLength: 500, 'aria-label': '议题标题',
           placeholder: '输入新议题标题…', onChange: e => edit('title', e.target.value) }),
         h('div', { className: 'ar-mode-row' }, h('span', null, '讨论模式'), h('div', { className: 'ar-segments', role: 'group', 'aria-label': '讨论模式' },
-          button('私密讨论', () => edit('discussionMode', 'private'), { 'aria-pressed': draft.discussionMode !== 'open' }),
-          button('开放讨论', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' }))),
-        h('p', { className: 'ar-mode-help' }, draft.discussionMode === 'open' ? '开放：任务可见成员可回复并自动加入。' : '私密：任务成员仅只读可见。')) :
+          button('仅成员可发言', () => edit('discussionMode', 'private'), { 'aria-pressed': draft.discussionMode !== 'open' }),
+          button('任务成员可参与', () => edit('discussionMode', 'open'), { 'aria-pressed': draft.discussionMode === 'open' }))),
+        h('p', { className: 'ar-mode-help' }, draft.discussionMode === 'open' ? '任务可见成员首次发言将自动加入直属成员。' : '任务可见成员可只读查看与下载。')) :
         h(React.Fragment, null,
           h('select', { required: true, value: draft.threadId, 'aria-label': '议题', onChange: e => changeDestination({ threadId: e.target.value }) },
             h('option', { value: '' }, '选择议题'), writableThreads.map(thread => h('option', { key: thread.id, value: thread.id }, thread.title)),
             readOnlyThreads.length ? h('optgroup', { label: '仅任务只读（不可交接）' }, readOnlyThreads.map(thread => h('option', { key: thread.id, value: thread.id, disabled: true }, thread.title))) : null),
-          appendAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '开放讨论 · 确认发送后将自动加入本议题直属成员') : null)),
+          appendAutoJoin ? h('p', { className: 'ar-autojoin-hint' }, '任务成员可参与 · 确认发送后将自动加入本议题直属成员') : null)),
     h('section', { className: 'ar-attachments' + (dragging ? ' ar-dragging' : ''), 'aria-label': '待发附件' },
       h('div', { className: 'ar-toolbar' }, h('h3', null, '待发附件'),
         pill('已选 ' + attachments.length + ' 件 · ' + (tray.loading ? '校验中' : formatBytes(total)) + ' / 100 MiB', 'size')),
@@ -372,7 +390,7 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
         return button(user.displayName + (isViewer ? ' · 任务' : ''), () => edit('members', active ? draft.members.filter(id => id !== user.id) : [...draft.members, user.id]),
           { key: user.id, title: '@' + user.username + (isViewer ? '（任务可见）' : ''), 'aria-pressed': active, className: 'ar-chip' })
       })) : null,
-    h('details', { open: !!draft.ask.trim() }, h('summary', null, '请同事处理（可选）' + (draft.ask.trim() ? ' · 已填写' : '')),
+    h('details', { open: !!draft.ask.trim() }, h('summary', null, '处理对象 · 请同事处理（可选）' + (draft.ask.trim() ? ' · 已填写' : '')),
       h('textarea', { rows: 2, value: draft.ask, 'aria-label': '请同事处理', onChange: e => edit('ask', e.target.value) })),
     h('details', { className: 'ar-refs', open: refs.length > 0 },
       h('summary', null, '外部路径引用（' + refs.length + '）'),
@@ -384,6 +402,12 @@ function Pack({ services, sessionId, currentUserId, selectedTaskId = '', data, o
       h('div', { className: 'ar-inline' },
         h('input', { value: reference, 'aria-label': '引用路径', placeholder: '引用路径（不复制内容）', onChange: e => setReference(e.target.value) }),
         button('+ 添加路径引用', () => add('refs', reference, setReference), { disabled: !reference.trim() || refs.length >= 50 }))),
+    notes.length ? h('details', null, h('summary', null, '自上次交接以来有 ' + notes.length + ' 条轻回复，勾选可带入本次交接摘录'),
+      notes.map(note => {
+        const source = noteSource(note)
+        return h('div', { key: note.id }, excerptPicker(noteKey(threadId,note), note.bodyText, source.label,
+          '查看轻回复', '编辑摘录', source))
+      })) : null,
     h('details', { className: 'ar-excerpts', onToggle: e => setExpanded(e.currentTarget.open) }, h('summary', null, '原话摘录（' + Object.keys(pick).length + '）'), notice(history.loading && '正在读取原话…'), notice(history.error, true),
       history.data?.turns.length === 0 ? notice('当前会话暂无原话。') : null,
       history.data?.turns.map((turn, index) => h('section', { key: index },

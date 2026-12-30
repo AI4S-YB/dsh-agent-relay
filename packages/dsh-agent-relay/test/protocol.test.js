@@ -1,3 +1,4 @@
+import { registerBusinessTools } from '../src/host/tools.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as shared from '../../shared/dist/index.js'
@@ -162,4 +163,38 @@ test('RPC request codecs are strict and separate root and session scope', () => 
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', taskId: 'task', title: 'T', packet } }).success, true)
   assert.equal(rpc.prepareHandoff.request.safeParse({ sessionId: 's', draft: { kind: 'new', title: 'T', packet: { ...packet, extra: 1 } } }).success, false)
   assert.equal(rpc.syncToSession.request.safeParse({ sessionId: 's', threadId: '../escape', mode: 'full', deliver: 'draft' }).success, false)
+})
+
+test('handoff approval includes notification and request targets, decisions and bounded excerpts', async () => {
+  const agent = { id: 'agent', session: { id: 'session' } }
+  const hooks = new Map()
+  const ctx = { agents: new Map([[agent.id, agent]]), on: (name, handler) => hooks.set(name, handler), effect() {} }
+  const draft = { kind: 'append', threadId: 'thread', mentions: ['c'], packet: {
+    ...packet, ask: [{ text: 'Check first', toUserIds: ['b'] }, { text: 'Check second' }],
+    excerpts: [{ speaker: 'human', label: 'Source', content: 'Original' + 'x'.repeat(500) + 'tail' }],
+  } }
+  const preview = { title: 'Title', discussionMode: 'open', tasks: [], attachments: [], refs: [],
+    recipients: [{ id: 'b', displayName: 'Bee', username: 'bee' }], viewers: [{ id: 'c', displayName: 'Cee', username: 'cee' }],
+    conclusion: packet.conclusion, excerptsCount: 1 }
+  registerBusinessTools(ctx, { prepare: async (_, draft) => ({ draft, preview }) })
+  const approval = await hooks.get('tools/pre-execute')({ agent, name: 'relay_send_handoff', token: {},
+    arguments: { draft }, signal: AbortSignal.timeout(1000) }, async () => ({ kind: 'allow' }))
+  assert.equal(approval.kind, 'ask')
+  for (const value of ['通知对象 · @ 提及：Cee (c)、Bee (b)', '处理对象：Bee (b)', 'Check first', 'Check second',
+    'Keep <limit>', 'Available', 'A · No capacity', '#1 · New premise', 'human · Source：Original']) {
+    assert.ok(approval.reason.includes(value), value)
+  }
+  assert.doesNotMatch(approval.reason, /tail/)
+})
+
+test('inbox response parity and scoped inbox actions', () => {
+  const inbox = { waitingCount:1, sentOpenCount:0, items:[{ threadId:'th', threadTitle:'Review', nodeSeq:2,
+    askIndex:0, latestHandoffSeq:2, requesterName:'A', promptText:'Ready?', targets:[{ id:'r',userId:'b',
+      displayName:'B',status:'open',replyNodeSeq:null,resolvedAt:null }] }] }
+  assert.deepEqual(protocol.v2InboxResponseSchema.parse(inbox),shared.v2InboxResponseSchema.parse(inbox))
+  assert.ok(rpc.getInbox.request.safeParse({sessionId:'s',tab:'waiting'}).success)
+  assert.ok(!rpc.getInbox.request.safeParse({sessionId:'s',tab:'all'}).success)
+  const thread = {sessionId:'s',threadId:'th'}
+  assert.ok(rpc.withdraw.request.safeParse({...thread,nodeSeq:2,askIndex:0}).success)
+  assert.ok(rpc.postNote.request.safeParse({...thread,bodyText:'done',replyToSeq:2,resolveTargetIds:['r']}).success)
 })

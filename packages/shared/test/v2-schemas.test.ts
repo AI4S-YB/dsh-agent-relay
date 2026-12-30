@@ -117,6 +117,9 @@ test('v2 thread schemas cover capabilities, mounts, details, queries, and mutati
     task, ancestors: [ref], children: [task], members: [taskMember], threads: [thread],
     threadsTruncated: false, capabilities: taskCapabilities,
   }).task, task)
+  const guarded = { taskId: ref.id, title: 'Thread one', expectedRecipientIds: ['user_1'] }
+  assert.deepEqual(createThreadV2Schema.parse(guarded), guarded)
+  assert.equal(createThreadV2Schema.safeParse({ ...guarded, audienceHash: 'unknown' }).success, false)
   assert.deepEqual(createThreadV2Schema.parse({ taskId: ref.id, title: 'Thread one' }), {
     taskId: ref.id, title: 'Thread one',
   })

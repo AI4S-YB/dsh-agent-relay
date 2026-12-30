@@ -65,7 +65,7 @@ test('ThreadDetail enforces viewer capabilities, admin status controls, owner mo
     viewers: [viewer], tasks: [{ taskId: 'task', title: 'Child', path: [{ id: 'task', title: 'Child' }] }], hasHiddenTasks: false,
     capabilities: { canView: true, canReply: false, canAppendHandoff: false, canUpload: false, canReplaceFile: false,
       canManageMembers: false, canManageMounts: false, canEditTitle: false, canChangeStatus: false, canTransferOwner: false, canChangeMode: false },
-    liveState: { activeLocked: [], activeOpenAssumptions: [], ruledOut: [], latestConclusion: 'Conclusion', latestHandoffSeq: 1 },
+    liveState: { latestFiles: [], activeLocked: [], activeOpenAssumptions: [], ruledOut: [], latestConclusion: 'Conclusion', latestHandoffSeq: 1 },
   }
   const render = thread => {
     nodes.length = 0
@@ -90,7 +90,7 @@ test('ThreadDetail enforces viewer capabilities, admin status controls, owner mo
   assert.match(admin.text(admin.detail), /结束议题/)
   assert.equal(nodes.some(node => node.props?.className === 'ar-mode-row'), false)
   const owner = render({ ...baseThread, capabilities: { ...baseThread.capabilities, canReply: true, canChangeMode: true } })
-  assert.match(owner.text(owner.detail), /讨论模式.*私密讨论.*开放讨论/)
+  assert.match(owner.text(owner.detail), /讨论模式.*仅成员可发言.*任务成员可参与/)
 })
 
 test('Pack prunes stale viewer members and keeps audience conflict recovery on created threads', async () => {
@@ -106,7 +106,7 @@ test('Pack prunes stale viewer members and keeps audience conflict recovery on c
     call: async (method, request) => { calls.push([method, request]); return method === 'prepareHandoff' ? { confirmationCode: 'code', preview: {
       title: 'Thread', discussionMode: 'private', tasks: [], hasHiddenTasks: false, recipients: [], viewers: [], taskScopeNotice: 'none',
       conclusion: 'Draft', excerptsCount: 0, attachments: [], refs: [], totalAttachmentBytes: 0,
-    } } : { outcome: 'conflict', code: 'audience_changed', createdThreadId: 'created', audienceConflict: { reason: 'members' } } },
+    } } : { outcome: 'conflict', code: 'audience_changed', createdThreadId: 'created', audienceConflict: { reason: 'members', currentRecipientIds: ['self', 'member'] } } },
   }
   let state = []
   let index = 0
@@ -161,7 +161,7 @@ test('toolView renders automatic open-discussion membership', async () => {
   })()
   assert.match(text(toolView({ phase: 'result', block: { meta: { title: 'Open', seq: 2, threadId: 'thread', autoJoined: true } } })), /已自动加入议题/)
 })
-test('client keeps draft trays separate and only acknowledges successful composer insertions', async () => {
+test('client keeps draft trays separate and never acknowledges composer insertions', async () => {
   const source = await readFile(new URL('../src/client/shared.js', import.meta.url), 'utf8')
   const calls = []
   const events = new Map()
@@ -189,7 +189,7 @@ test('client keeps draft trays separate and only acknowledges successful compose
   await assert.rejects(insert({ insertQuote: () => true }, 'b'), /composer_busy/)
   assert.equal(calls.length, 0)
   await insert({ insertText: text => text === 'handoff' })
-  assert.deepEqual(calls, [['agentRelay/ackSyncDelivery', 'a', 3]])
+  assert.deepEqual(calls, [])
   services.editDraft('a', null)
   assert.equal(services.draftFor('a').attachments.length, 0)
   assert.equal(services.draftFor('b').refs.length, 1)
@@ -565,4 +565,35 @@ test('client call preserves conflict RPC values', async () => {
     connection: { rpc: { call: async () => ({ ok: true, value: { outcome: 'conflict', code: 'audience_changed' } }) } } })
   assert.deepEqual(await services.call('commitHandoff', { sessionId: 's' }, AbortSignal.timeout(1000)),
     { outcome: 'conflict', code: 'audience_changed' })
+})
+
+test('note attribution, edit flag and delta preview', async () => {
+  const source = await Promise.all(['shared','pack'].map(name => readFile(new URL('../src/client/' + name + '.js', import.meta.url), 'utf8')))
+  const { noteSource, pickedExcerpt, syncPreview } = runInNewContext(source.join('\n') + '\n;({noteSource,pickedExcerpt,syncPreview})', { h() {} })
+  const note = { kind:'note', seq:3, author:{displayName:'Alice'}, bodyText:'original' }
+  const pick = content => pickedExcerpt(noteSource(note), note.bodyText, content)
+  assert.deepEqual({...pick('edited')}, { speaker:'external', label:'同事轻回复 #3 (Alice)', content:'edited', redacted:true })
+  assert.equal(pick('original').redacted,false)
+  assert.equal(syncPreview({thread:{latestSeq:3,liveState:{latestFiles:[{}]}},
+    nodes:[{kind:'note',seq:1},{kind:'handoff',seq:2},note]},1), '#2 → #3，1 条交接，1 个附件（已忽略 1 条轻回复）')
+})
+
+test('file and directory menus only enqueue local paths', async () => {
+  const source = await readFile(new URL('../src/client/entry.js', import.meta.url), 'utf8')
+  const menus = new Map()
+  const client = runInNewContext(source + '\n;Client', { packageId: 'relay', createClientServices: () => ({}) })
+  client.apply({
+    effect() {},
+    inject: (_, apply) => apply({
+      effect: register => register(),
+      contextMenus: { register: menu => menus.set(menu.target, menu.resolve) },
+    }),
+  })
+  for (const target of ['file', 'directory']) {
+    const resolve = menus.get(target)
+    const local = { sessionId: 'session', path: '/workspace/item' }
+    assert.equal(resolve(local).length, 1)
+    assert.equal(resolve({ ...local, hostId: undefined }).length, 1)
+    assert.equal(resolve({ ...local, hostId: 'remote-1' }).length, 0)
+  }
 })

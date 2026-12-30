@@ -46,6 +46,9 @@ function createV2Database(path: string): Database.Database {
       status TEXT NOT NULL, http_status INTEGER NOT NULL, response_json TEXT NOT NULL,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
+    CREATE TABLE api_tokens (id TEXT PRIMARY KEY);
+    CREATE TABLE node_files (id TEXT PRIMARY KEY);
+    CREATE TABLE thread_nodes (id TEXT PRIMARY KEY, thread_id TEXT, seq INTEGER, UNIQUE(thread_id, seq));
     PRAGMA user_version = 2;
   `)
   return db
@@ -69,7 +72,7 @@ test('v2 to v3 migration is sequential, backfills contacts/read state, and mount
     `)
     legacy.close()
     const db = openDatabase(path)
-    assert.equal(db.pragma('user_version', { simple: true }), 3)
+    assert.equal(db.pragma('user_version', { simple: true }), 4)
     assert.deepEqual(db.prepare('SELECT email FROM users WHERE id = ?').get('u1'), { email: 'admin@example.com' })
     assert.deepEqual(db.prepare(`SELECT contact_type, normalized_value, raw_value, verified_at FROM user_contacts`).get(), {
       contact_type: 'email', normalized_value: 'admin@example.com', raw_value: 'Admin@Example.COM', verified_at: '2024-01-01T00:00:00.000Z',
@@ -138,9 +141,9 @@ test('openDatabase rejects unsupported versions before schema changes', async ()
   const { path, cleanup } = await tempDb()
   try {
     const db = new Database(path)
-    db.pragma('user_version = 4')
+    db.pragma('user_version = 5')
     db.close()
-    assert.throws(() => openDatabase(path), /Unsupported database version 4/)
+    assert.throws(() => openDatabase(path), /Unsupported database version 5/)
     const check = new Database(path)
     assert.equal(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").get(), undefined)
     check.close()
@@ -205,7 +208,7 @@ test('authz recursive CTEs are cycle-safe and redact hidden task paths', () => {
 test('audit writer records every action and rejects sensitive metadata recursively', () => {
   const db = openDatabase(':memory:')
   seedUser(db, 'u1', 'user')
-  assert.equal(AUDIT_ACTIONS.length, 21)
+  assert.equal(AUDIT_ACTIONS.length, 23)
   const id = writeAuditEvent(db, {
     actorId: 'u1', action: 'user.updated', objectType: 'user', objectId: 'u1',
     metadata: { passwordUpdated: true, nested: [{ changed: true }] },
@@ -258,4 +261,28 @@ test('security primitives normalize identifiers, bound scrypt, rate limits, and 
   assert.throws(() => checkOriginCsrf({ method: 'POST', path: '/api/v2/tasks', origin: 'https://evil.test', publicOrigin: 'https://public.test', requestUrl: 'https://relay.test/api/v2/tasks', trustProxyHops: 0, isProduction: true }), /Origin check failed/)
   checkOriginCsrf({ method: 'POST', path: '/api/v2/tasks', origin: 'https://public.test', authorization: 'Bearer token', requestUrl: 'https://relay.test/api/v2/tasks', trustProxyHops: 0, isProduction: true })
   checkOriginCsrf({ method: 'POST', path: '/api/v2/tasks', origin: 'https://public.test', host: 'public.test', forwardedProto: 'https', requestUrl: 'http://internal/api/v2/tasks', trustProxyHops: 1, isProduction: true })
+})
+
+test('v4 upgrades existing v3 tokens and files exactly once', async () => {
+  const { path, cleanup } = await tempDb()
+  try {
+    const db = openDatabase(path)
+    db.exec(`DROP TABLE private_drafts; DROP TABLE request_targets;
+      ALTER TABLE api_tokens DROP COLUMN scope; ALTER TABLE node_files DROP COLUMN draft_only;
+      PRAGMA user_version=3;
+      INSERT INTO users(id,username,display_name,created_at) VALUES ('u','u','u','now');
+      INSERT INTO api_tokens(id,user_id,name,token_hash,created_at) VALUES ('t','u','t','hash','now');
+      INSERT INTO threads(id,title,created_by,status,live_state_json,created_at,updated_at) VALUES ('th','th','u','open','{}','now','now');
+      INSERT INTO node_files(id,thread_id,filename,storage_key,sha256,size_bytes,uploaded_by,created_at)
+        VALUES ('f','th','f','f','hash',1,'u','now');`)
+    db.close()
+    for (let i = 0; i < 2; i++) {
+      const reopened = openDatabase(path)
+      assert.equal(reopened.pragma('user_version', { simple: true }), 4)
+      assert.deepEqual(reopened.pragma('foreign_key_check'), [])
+      assert.equal(reopened.prepare('SELECT scope FROM api_tokens').pluck().get(), 'full')
+      assert.equal(reopened.prepare('SELECT draft_only FROM node_files').pluck().get(), 0)
+      reopened.close()
+    }
+  } finally { await cleanup() }
 })

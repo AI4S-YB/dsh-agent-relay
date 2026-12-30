@@ -1,3 +1,4 @@
+import { DraftReview } from './draft.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ReplaceFile } from './compose.js'
@@ -22,6 +23,11 @@ function MountControls({ thread, tasks, onChanged, onClose }: {
   const addTargets = adminTasks.filter(task => !mounted.has(task.id))
   const moveTargets = adminTasks.filter(task => task.id !== fromTaskId && !mounted.has(task.id))
   const selectedTarget = adminTasks.find(task => task.id === (addTaskId || toTaskId))
+
+  function confirmMount(id: string) {
+    const task = adminTasks.find(t => t.id === id)
+    return task && window.confirm(`确认挂载到「${task.title}」（${task.memberCount} 名成员）？所有可见任务成员（含从上级任务继承权限的成员）都将可阅读全部历史交接并下载所有历史文件。`)
+  }
 
   async function run(path: string, options: RequestInit, reset?: () => void) {
     setBusy(true); setError('')
@@ -66,7 +72,7 @@ function MountControls({ thread, tasks, onChanged, onClose }: {
           <option value="">新增挂载到目标任务…</option>
           {addTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
         </select>
-        <button className="button sm" type="button" disabled={busy || !addTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId: addTaskId }, requestKey()), () => setAddTaskId(''))}>
+        <button className="button sm" type="button" disabled={busy || !addTaskId} onClick={() => confirmMount(addTaskId) && run(`${threadPath(thread.id)}/tasks`, json('POST', { taskId: addTaskId }, requestKey()), () => setAddTaskId(''))}>
           添加挂载
         </button>
       </div>
@@ -78,7 +84,7 @@ function MountControls({ thread, tasks, onChanged, onClose }: {
           <option value="">移动到目标任务…</option>
           {moveTargets.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
         </select>
-        <button className="button sm" type="button" disabled={busy || !fromTaskId || !toTaskId} onClick={() => run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId, toTaskId }, requestKey()), () => setToTaskId(''))}>
+        <button className="button sm" type="button" disabled={busy || !fromTaskId || !toTaskId} onClick={() => confirmMount(toTaskId) && run(`${threadPath(thread.id)}/tasks/move`, json('POST', { fromTaskId, toTaskId }, requestKey()), () => setToTaskId(''))}>
           移动挂载
         </button>
       </div>
@@ -205,7 +211,7 @@ function TextItems({ title, items }: { title: string; items?: string[] }) {
 function NodeCard({ node, names, files }: { node: ThreadNode; names: Map<string, string>; files: Map<string, VaultFile> }) {
   const handoff = node.kind === 'handoff'
   return <li className={`timeline-item ${node.kind}`}>
-    <article className="node-card" aria-label={`节点 #${node.seq}`}>
+    <article id={'node-' + node.seq} className="node-card" aria-label={`节点 #${node.seq}`}>
       <header className="node-head">
         {handoff ? <GitCommitHorizontal size={16} aria-hidden /> : <MessageSquare size={15} aria-hidden />}
         <b className="node-seq">#{node.seq}</b>
@@ -236,7 +242,7 @@ function NodeCard({ node, names, files }: { node: ThreadNode; names: Map<string,
           {node.packet.excerpts.map((excerpt, index) => <div className="excerpt" key={index}>
             <div className="excerpt-head"><strong>{excerpt.label}</strong><span className={`tag speaker-${excerpt.speaker}`}>{speakerLabel[excerpt.speaker]}</span>
               {excerpt.sourceTurnSeq !== undefined && <span className="tag">turn #{excerpt.sourceTurnSeq}</span>}
-              {excerpt.redacted && <span className="tag">已脱敏</span>}
+              {excerpt.redacted && <span className="tag">已删节</span>}
             </div>
             <blockquote>{excerpt.content}</blockquote>
           </div>)}
@@ -277,6 +283,7 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
   const [title, setTitle] = useState(thread.title)
   const [editingTitle, setEditingTitle] = useState(false)
   const [mountsOpen, setMountsOpen] = useState(false)
+  useEffect(() => { document.getElementById(location.hash.slice(1))?.scrollIntoView?.() }, [thread.id])
   useEffect(() => setTitle(thread.title), [thread.title])
 
   async function saveTitle() {
@@ -284,7 +291,8 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
     try { await api(threadPath(thread.id), json('PATCH', { title })); setEditingTitle(false); onRefresh() } catch (error) { setMemberError(message(error)) }
   }
   async function removeMember(targetId: string) {
-    if (!window.confirm('确认移除该成员？')) return
+    const retained = thread.discussionMode === 'open' ? '仍可查看、下载并在发言后自动重新加入' : '仍可只读查看与下载'
+    if (!window.confirm('确认移除该成员？若通过挂载任务或上级任务继承权限，该成员' + retained + '。')) return
     setMemberError('')
     try { await api(`${threadPath(thread.id)}/members/${encodeURIComponent(targetId)}`, { method: 'DELETE' }); onRefresh() } catch (error) { setMemberError(message(error)) }
   }
@@ -296,13 +304,14 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
   async function changeMode() {
     const nextMode = thread.discussionMode === 'open' ? 'private' : 'open'
     const explanation = nextMode === 'open'
-      ? '切换为开放讨论后，所有任务可见成员都可回复，首次回复会自动加入议题成员。'
-      : '切换为私密讨论后，已加入议题的成员仍保留发言权，需手动移除。'
+      ? '切换为任务成员可参与后，所有通过任务继承可见权限的成员都可轻回复和发布交接，首次回复会自动加入议题成员。'
+      : '切换为仅成员可发言后，已加入议题的成员仍保留发言权，需手动移除。'
     if (!window.confirm(`${explanation}\n\n确认切换？`)) return
     setMemberError('')
     try { await api(threadPath(thread.id), json('PATCH', { discussionMode: nextMode })); onRefresh() } catch (error) { setMemberError(message(error)) }
   }
 
+  const draftId = new URLSearchParams(location.search).get('draft')
   const isDirectMember = thread.members.some(member => member.userId === userId)
   const viewers = thread.viewers ?? []
   const names = new Map([
@@ -336,11 +345,12 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
           <div className="detail-head-controls">
             <span className={`mode-badge ${thread.discussionMode}`}>
               {thread.discussionMode === 'open' ? <Unlock size={12} aria-hidden /> : <Lock size={12} aria-hidden />}
-              {thread.discussionMode === 'open' ? '开放讨论' : '私密讨论'}
+              {thread.discussionMode === 'open' ? '任务成员可参与' : '仅成员可发言'}
             </span>
+            <span className="muted">{thread.discussionMode === 'open' ? '任务可见成员首次发言将自动加入直属成员' : '任务可见成员可只读查看与下载'}</span>
             {thread.capabilities.canChangeMode && (
               <button className="button ghost xs" type="button" onClick={changeMode}>
-                {thread.discussionMode === 'open' ? '切换为私密讨论' : '切换为开放讨论'}
+                {thread.discussionMode === 'open' ? '切换为仅成员可发言' : '切换为任务成员可参与'}
               </button>
             )}
             <label className="status-field">
@@ -349,6 +359,7 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
                 {Object.entries(statusLabel).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
               </select>
             </label>
+            <CopyButton subtle label="复制 CLI 拉取命令" value={`relay pull ${thread.id} --since ${thread.liveState.latestHandoffSeq}`} />
             <CopyButton subtle label="复制议题 ID" value={thread.id} />
           </div>
         </div>
@@ -389,7 +400,7 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
             {viewers.length > 0 && (
               <span className="viewer-summary" title={viewers.map(v => `${v.displayName} (@${v.username})`).join('、')}>
                 <Eye size={12} aria-hidden />
-                <span>任务只读可见（{viewers.length}）：</span>
+                <span>任务继承可见（{viewers.length}）：</span>
                 <span className="viewer-names">{viewers.map(viewer => viewer.displayName).join('、')}</span>
               </span>
             )}
@@ -429,9 +440,10 @@ export function ThreadDetail({ detail, tasks, userId, error, pendingStatus, stat
         </div>
       )}
       {!archived && thread.capabilities.canReply && !isDirectMember && (
-        <p className="notice open-reply-callout">当前为开放讨论，你发送首条回复或交接后将自动加入议题成员。</p>
+        <p className="notice open-reply-callout">当前为任务成员可参与，你发送首条回复或交接后将自动加入议题成员。</p>
       )}
-      {!archived && thread.capabilities.canReply && <Composer ref={replace} targets={files ?? []} thread={thread} nodes={nodes} userId={userId} onSent={onRefresh} />}
+      {draftId && <DraftReview key={thread.id + draftId} thread={thread} id={draftId} />}
+      {!draftId && !archived && thread.capabilities.canReply && <Composer ref={replace} targets={files ?? []} thread={thread} nodes={nodes} userId={userId} onSent={onRefresh} />}
       <AuditSection title="变更审计" endpoint={`${threadPath(thread.id)}/audit`} />
     </div>
   </>

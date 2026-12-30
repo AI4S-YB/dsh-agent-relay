@@ -1,3 +1,6 @@
+import { eligible, inbox, prepareWithdrawal } from './inbox.js'
+import { inboxQuerySchema } from '@local/agent-relay-shared'
+import { checkAppend, createDraft, draftSchema, readDraft } from './drafts.js'
 import { randomUUID } from 'node:crypto'
 import { MIMEType } from 'node:util'
 import { serveStatic } from '@hono/node-server/serve-static'
@@ -18,7 +21,7 @@ import { assertAuthConfig } from './config.js'
 import type { Config } from './config.js'
 import { openDatabase } from './database.js'
 import type { RelayDatabase } from './database.js'
-import { ApiError, idempotencyKey, invalid, jsonInput, notFound, parse, unauthorized } from './http.js'
+import { ApiError, forbidden, idempotencyKey, invalid, jsonInput, notFound, parse, unauthorized } from './http.js'
 import { idempotentProtocol } from './idempotency.js'
 import { createPluginReleaseCheck } from './plugin-release.js'
 import { fileTooLarge, LocalDiskStorageDriver } from './storage.js'
@@ -71,6 +74,12 @@ export function createApp(config: Config, options: {
       c.header('Cache-Control', 'private, no-store')
       const resolved = authenticateRequest(db, auth, c)
       if (!resolved) throw unauthorized()
+      if (resolved.kind === 'bearer' && resolved.tokenScope === 'cli_draft') {
+        const route = c.req.method + ' ' + c.req.path
+        if (!/^(GET \/api\/v2\/(me|inbox|threads\/[^/]+\/(handoff-context|files\/[^/]+))|POST \/api\/v2\/(drafts|threads\/[^/]+\/files))$/.test(route))
+          throw new ApiError(403, 'token_scope_denied', 'Token scope denied')
+      }
+      if (resolved.tokenScope) c.header('X-Relay-Token-Scope', resolved.tokenScope)
       c.set('auth', resolved)
       c.set('user', publicUser(resolved.user))
       await next()
@@ -106,7 +115,9 @@ export function createApp(config: Config, options: {
         c.req.raw.signal.throwIfAborted()
         if (lengthHeader !== undefined && length !== stored.sizeBytes) throw invalid('Content-Length does not match upload')
         const file: NodeFile = { id: storageKey, threadId, nodeId: null, filename, mimeType, ...stored, uploadedBy: actor, createdAt: new Date().toISOString() }
-        const result = idempotentProtocol(db, protocol, key, `upload:${threadId}`, actor, { headers, ...stored }, 201, () => ({ file: store.insertFile(file, storageKey, protocol) }))
+        store.checkUpload(threadId, actor, stored.sizeBytes, protocol, key)
+        const draftOnly = c.get('auth').tokenScope === 'cli_draft'
+        const result = idempotentProtocol(db, protocol, key, `upload:${threadId}`, actor, { headers, ...stored, ...(draftOnly && { draftOnly }) }, 201, () => ({ file: store.insertFile(file, storageKey, protocol, draftOnly) }))
         if (result.replayed) store.checkUploadReplay(result.body.file.id)
         retained = !result.replayed
         return c.json(result.body, result.status)
@@ -289,6 +300,69 @@ export function createApp(config: Config, options: {
       const { sinceSeq = 0, kind } = parse(listNodesQuerySchema, c.req.query())
       return c.json({ nodes: store.nodes(id, sinceSeq, kind) })
     })
+    app.get('/api/v2/inbox', c => {
+      const { tab, limit } = parse(inboxQuerySchema, c.req.query())
+      if (tab === 'sent' && c.get('auth').tokenScope === 'cli_draft')
+        throw new ApiError(403, 'token_scope_denied', 'Token scope denied')
+      return c.json(inbox(db, c.get('user').id, tab, limit))
+    })
+    app.post('/api/v2/threads/:id/nodes/:seq/asks/:askIndex/withdraw', c => {
+      const { id, seq, askIndex } = c.req.param()
+      const actor = c.get('user').id
+      const withdraw = prepareWithdrawal(db, actor, id, Number(seq), Number(askIndex))
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), 'withdraw:' + id + ':' + seq + ':' + askIndex, actor, '{}', 200, withdraw)
+      return c.json(result.body, result.status)
+    })
+    app.get('/api/v2/threads/:id/handoff-context', c => {
+      const { id, title, status, discussionMode, liveState } = store.threadV2(c.req.param('id'), c.get('user').id)
+      const { sinceSeq = 0 } = parse(listNodesQuerySchema, c.req.query())
+      return c.json({ thread: { id, title, status, discussionMode, liveState, latestHandoffSeq: liveState.latestHandoffSeq },
+        handoffs: store.nodes(id, sinceSeq, 'handoff'), openRequestsForMe: inbox(db, c.get('user').id, 'waiting', Infinity, id).items })
+    })
+    app.get('/api/v2/threads/:id/files/:fileId', async c => {
+      const { id, fileId } = c.req.param()
+      if (!db.prepare(`SELECT 1 FROM node_files f JOIN thread_nodes n ON n.id=f.node_id
+        WHERE f.id=? AND f.thread_id=? AND n.kind='handoff'`).get(fileId, id)) throw notFound()
+      const file = store.downloadFile(fileId, c.get('user').id)
+      c.header('Content-Disposition', attachmentContentDisposition(file.filename))
+      c.header('Content-Type', 'application/octet-stream')
+      return c.body(await storage.get(file.storageKey, c.req.raw.signal))
+    })
+    app.post('/api/v2/drafts', async c => {
+      const { body, raw } = await jsonInput(c, draftSchema)
+      const actor = c.get('user').id
+      checkAppend(db, actor, body.threadId, 'handoff')
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), 'draft', actor, raw, 201,
+        () => createDraft(db, actor, body, config.publicOrigin ?? new URL(c.req.url).origin))
+      return c.json(result.body, result.status)
+    })
+    app.get('/api/v2/drafts/:id', async c => {
+      if (c.get('auth').kind !== 'cookie') throw forbidden('Web session required')
+      const actor = c.get('user').id
+      const { threadId, payload, files: staged, revision, expiresAt } = readDraft(db, actor, c.req.param('id'))
+      const thread = store.threadV2(threadId, actor)
+      if (c.req.query('download') === '1') {
+        const file = staged.find(f => f.fileId === (c.req.query('fileId') ?? staged[0]?.fileId))
+        if (!file) throw notFound()
+        c.header('Content-Disposition', attachmentContentDisposition(file.filename))
+        c.header('Content-Type', 'application/octet-stream')
+        c.header('X-Content-Type-Options', 'nosniff')
+        return c.body(await storage.get(file.storageKey, c.req.raw.signal))
+      }
+      const files = staged.map(({storageKey, expiresAt, ...file}) => {
+        const replaces = file.replacesFileId
+        const isCurrentTip = replaces ? !!db.prepare(`SELECT 1 FROM node_files f WHERE f.id=? AND f.thread_id=? AND f.node_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM node_files newer WHERE newer.replaces_file_id=f.id)`).get(replaces, threadId) : null
+        return { ...file, isCurrentTip }
+      })
+      const noteCount = db.prepare("SELECT count(*) FROM thread_nodes WHERE thread_id=? AND seq>? AND kind='note'")
+        .pluck().get(threadId, payload.baseLatestHandoffSeq)
+      const recipientIds = [...new Set([...thread.members.map(m => m.userId), ...(thread.viewers ?? []).map(v => v.id)])].sort()
+      return c.json({ eligibleIds: recipientIds.filter(uid => eligible(db, uid, threadId)),
+        openRequestsForMe: inbox(db, actor, 'waiting', Infinity, threadId).items, payload: {...payload, attachment: payload.attachments[0]}, revision, expiresAt, noteCount, recipientIds, isCurrentTip: files[0]?.isCurrentTip ?? null,
+        membershipRevision: thread.membershipRevision, mountRevision: thread.mountRevision, latestHandoffSeq: thread.liveState.latestHandoffSeq,
+        files, file: files[0] })
+    })
     app.post('/api/v2/threads/:id/nodes', async c => {
       const { body, raw } = await jsonInput(c, appendNodeV2Schema).catch(error => {
         if (error instanceof ApiError && Array.isArray(error.details) && error.details.some(issue => issue.path[0] === 'attachments' || issue.path[0] === 'fileIds')) {
@@ -296,7 +370,17 @@ export function createApp(config: Config, options: {
         }
         throw error
       }); const actor = c.get('user').id; const id = c.req.param('id')
-      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `append:${id}`, actor, raw, 201, () => store.appendNodeV2(id, actor, body))
+      const consume = body.kind === 'handoff' && body.consumeDraftId
+      const cookie = c.get('auth').kind === 'cookie'
+      if (consume && !cookie) throw forbidden('Web confirmation required')
+      checkAppend(db, actor, id, body.kind)
+      const result = idempotentProtocol(db, 'v2', idempotencyKey(c, true), `append:${id}`, actor, raw, 201,
+        () => store.appendNodeV2(id, actor, body, cookie),
+        consume ? ({ node, autoJoined }) => ({ seq: node.seq, autoJoined }) : undefined,
+        consume ? receipt => {
+          const { seq, autoJoined } = receipt as { seq: number; autoJoined: boolean }
+          return { node: store.nodes(id, seq - 1, 'handoff')[0], autoJoined }
+        } : undefined)
       return c.json(result.body, result.status)
     })
     app.get('/api/v2/threads/:id/files', c => c.json(store.vaultFiles(c.req.param('id'), c.get('user').id, parse(listThreadFilesQuerySchema, c.req.query()))))

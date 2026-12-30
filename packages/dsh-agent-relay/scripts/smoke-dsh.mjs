@@ -537,7 +537,7 @@ async function browserSmoke(chrome, launchUrl, thread, filesRoot, sessionId, app
     await searchFor('Smoke')
     await click('open open viewer thread', `button.classList.contains('ar-thread-card') && button.innerText.includes(${JSON.stringify(openThread.title)})`, select(panel))
     await until('render open viewer reply hint', () => evaluate(`${select(panel)}?.innerText.includes('开放') &&
-      ${select(panel)}?.innerText.includes('开放讨论 · 发送留言后将自动加入本议题直属成员')`))
+      ${select(panel)}?.innerText.includes('任务成员可参与 · 发送留言后将自动加入本议题直属成员')`))
     await evaluate(`(() => {
       const area = ${select(panel + ' textarea[aria-label="轻回复"]')}
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Smoke B open reply')
